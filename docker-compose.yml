@@ -1,0 +1,95 @@
+name: wagering
+
+x-app: &app
+  build:
+    context: .
+  image: wagering-app:local
+  environment:
+    NODE_ENV: production
+    PORT: "3000"
+    LOG_LEVEL: info
+    SERVICE_NAME: wagering-processor
+    DATABASE_HOST: postgres
+    DATABASE_PORT: "5432"
+    DATABASE_NAME: wagering
+    DATABASE_USER: wagering
+    DATABASE_PASSWORD: wagering
+    AWS_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: test
+    AWS_SECRET_ACCESS_KEY: test
+    SQS_ENDPOINT: http://sqs:4566
+    SQS_WAGER_QUEUE_NAME: wager-transactions.fifo
+    SQS_WAGER_DLQ_NAME: wager-transactions-dlq.fifo
+    SQS_MAX_RECEIVE_COUNT: "5"
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_USER: wagering
+      POSTGRES_PASSWORD: wagering
+      POSTGRES_DB: wagering
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wagering -d wagering"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  sqs:
+    image: ministackorg/ministack:1.5.44
+    environment:
+      # Without persistence a restart of the emulator drops every queue and readiness stays 503.
+      PERSIST_STATE: "1"
+      STATE_DIR: /data/ministack-state
+    volumes:
+      - sqs-data:/data
+    ports:
+      - "${SQS_HOST_PORT:-4566}:4566"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as r; r.urlopen('http://localhost:4566/_ministack/health')"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  setup:
+    <<: *app
+    command: ["bun", "run", "setup"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sqs:
+        condition: service_healthy
+
+  app:
+    <<: *app
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "${APP_HOST_PORT:-3000}:3000"
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "fetch('http://localhost:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  postgres-data:
+  sqs-data:

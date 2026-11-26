@@ -1,0 +1,14 @@
+node_modules
+.git
+decisoes
+.impeccable
+test
+**/*.spec.ts
+.env
+.env.*
+docs
+coverage
+.github
+Dockerfile
+.dockerignore
+docker-compose.yml
