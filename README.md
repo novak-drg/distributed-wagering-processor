@@ -2,7 +2,7 @@
 
 Processador distribuído de apostas (wagering), construído para o desafio técnico de Backend da Jungle Gaming. O enunciado completo está em [`docs/CHALLENGE.md`](docs/CHALLENGE.md).
 
-Hoje o repositório contém apenas a fundação: aplicação NestJS com configuração validada, logs estruturados, health checks, migrations reversíveis, criação das filas SQS, Docker Compose e CI. Não há regra de negócio implementada.
+Hoje o repositório contém a fundação (aplicação NestJS com configuração validada, logs estruturados, health checks, migrations reversíveis, criação das filas SQS, Docker Compose e CI) e o modelo de domínio, coberto por testes de unidade. Ainda não há persistência, API de transações, consumidor da fila nem worker de outbox.
 
 As decisões técnicas, as alternativas descartadas e as limitações estão em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -71,6 +71,8 @@ bun install --frozen-lockfile
 bun run test
 ```
 
+Eles cobrem a configuração, os health checks e o modelo de domínio (`Money`, `Wallet`, ledger, transações, política de referência, hash do payload, eventos, inbox e outbox), além do `src/architecture.spec.ts`, que confere as fronteiras de import do domínio.
+
 Integração, contra PostgreSQL e SQS reais em containers:
 
 ```bash
@@ -114,6 +116,12 @@ src/
   config/                    schema zod das variáveis de ambiente e módulo de configuração
   database/                  configuração do MikroORM, módulo e CLI de migrations
   messaging/sqs/             cliente SQS, módulo e criação idempotente das filas
+  messaging/domain/          InboxMessage e OutboxMessage
+  shared/                    Money, erros de domínio, backoff, JSON canônico, envelope de eventos, portas Clock e IdGenerator
+  wallet/domain/             Wallet, lançamento do ledger e evento WalletBalanceChanged
+  wagering/domain/           WagerTransaction, política de referência, códigos de falha e eventos
+  wagering/application/      cálculo do hash do payload
+  architecture.spec.ts       confere as fronteiras de import das pastas de domínio
   observability/
     logging/                 pino, adaptador de logger do Nest, correlation id, middleware HTTP
     health/                  endpoints /health/live e /health/ready
