@@ -1,0 +1,121 @@
+import {
+  CreateQueueCommand,
+  GetQueueAttributesCommand,
+  GetQueueUrlCommand,
+  QueueDoesNotExist,
+  SetQueueAttributesCommand,
+  type SQSClient,
+} from '@aws-sdk/client-sqs';
+import { type AppConfig, loadConfig } from '../../config/env.schema.ts';
+import { type AppLogger, createLogger } from '../../observability/logging/logger.ts';
+import { createSqsClient } from './sqs.client.ts';
+
+const VISIBILITY_TIMEOUT_SECONDS = 30;
+
+interface EnsuredQueue {
+  readonly url: string;
+  readonly arn: string;
+}
+
+async function findQueueUrl(client: SQSClient, queueName: string): Promise<string | undefined> {
+  try {
+    const { QueueUrl } = await client.send(new GetQueueUrlCommand({ QueueName: queueName }));
+    return QueueUrl;
+  } catch (error) {
+    if (error instanceof QueueDoesNotExist) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Creates the queue when missing, otherwise converges its mutable attributes. A plain CreateQueue
+ * on an existing queue with different attributes fails on real SQS (QueueNameExists), which would
+ * make a changed SQS_MAX_RECEIVE_COUNT break re-runs.
+ */
+async function ensureFifoQueue(
+  client: SQSClient,
+  logger: AppLogger,
+  queueName: string,
+  mutableAttributes: Record<string, string>,
+): Promise<EnsuredQueue> {
+  let url = await findQueueUrl(client, queueName);
+  const action = url ? 'updated' : 'created';
+  if (url) {
+    await client.send(
+      new SetQueueAttributesCommand({ QueueUrl: url, Attributes: mutableAttributes }),
+    );
+  } else {
+    const created = await client.send(
+      new CreateQueueCommand({
+        QueueName: queueName,
+        Attributes: { FifoQueue: 'true', ...mutableAttributes },
+      }),
+    );
+    url = created.QueueUrl;
+  }
+  if (!url) {
+    throw new Error(`SQS returned no URL for queue ${queueName}`);
+  }
+  const { Attributes } = await client.send(
+    new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: ['QueueArn'] }),
+  );
+  const arn = Attributes?.QueueArn;
+  if (!arn) {
+    throw new Error(`SQS returned no ARN for queue ${queueName}`);
+  }
+  logger.info({ queueName, queueUrl: url, action }, 'queue ensured');
+  return { url, arn };
+}
+
+export async function bootstrapQueues(
+  client: SQSClient,
+  config: Pick<AppConfig, 'sqs'>,
+  logger: AppLogger,
+): Promise<{ queue: EnsuredQueue; dlq: EnsuredQueue }> {
+  const { wagerQueueName, wagerDlqName, maxReceiveCount } = config.sqs;
+  for (const name of [wagerQueueName, wagerDlqName]) {
+    if (!name.endsWith('.fifo')) {
+      throw new Error(`FIFO queue names must end with ".fifo": ${name}`);
+    }
+  }
+
+  const dlq = await ensureFifoQueue(client, logger, wagerDlqName, {
+    ContentBasedDeduplication: 'false',
+    VisibilityTimeout: String(VISIBILITY_TIMEOUT_SECONDS),
+  });
+  const queue = await ensureFifoQueue(client, logger, wagerQueueName, {
+    ContentBasedDeduplication: 'false',
+    VisibilityTimeout: String(VISIBILITY_TIMEOUT_SECONDS),
+    RedrivePolicy: JSON.stringify({ deadLetterTargetArn: dlq.arn, maxReceiveCount }),
+  });
+  return { queue, dlq };
+}
+
+async function main(): Promise<void> {
+  let client: SQSClient | undefined;
+  try {
+    const config = loadConfig(process.env);
+    const logger = createLogger(config);
+    client = createSqsClient(config);
+    await bootstrapQueues(client, config, logger);
+    logger.info('queue bootstrap finished');
+  } catch (error) {
+    // ConfigError messages list variable names only, so they are safe to print.
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        msg: 'queue bootstrap failed',
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    process.exitCode = 1;
+  } finally {
+    client?.destroy();
+  }
+}
+
+if (import.meta.main) {
+  await main();
+}
