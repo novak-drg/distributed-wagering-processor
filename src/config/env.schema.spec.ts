@@ -1,0 +1,87 @@
+import { describe, expect, it } from 'bun:test';
+import { ConfigError, loadConfig } from './env.schema.ts';
+
+const validEnv = {
+  NODE_ENV: 'test',
+  PORT: '3000',
+  LOG_LEVEL: 'info',
+  SERVICE_NAME: 'wagering-processor',
+  DATABASE_HOST: 'localhost',
+  DATABASE_PORT: '5432',
+  DATABASE_NAME: 'wagering',
+  DATABASE_USER: 'wagering',
+  DATABASE_PASSWORD: 'super-secret-db-password',
+  AWS_REGION: 'us-east-1',
+  AWS_ACCESS_KEY_ID: 'test',
+  AWS_SECRET_ACCESS_KEY: 'super-secret-aws-key',
+  SQS_ENDPOINT: 'http://localhost:4566',
+  SQS_WAGER_QUEUE_NAME: 'wager-transactions.fifo',
+  SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
+  SQS_MAX_RECEIVE_COUNT: '5',
+};
+
+function failureOf(env: Record<string, string | undefined>): ConfigError {
+  try {
+    loadConfig(env);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error('expected loadConfig to throw');
+}
+
+describe('loadConfig', () => {
+  it('parses a valid environment into typed values', () => {
+    const config = loadConfig(validEnv);
+    expect(config.port).toBe(3000);
+    expect(config.database).toEqual({
+      host: 'localhost',
+      port: 5432,
+      name: 'wagering',
+      user: 'wagering',
+      password: 'super-secret-db-password',
+    });
+    expect(config.sqs.maxReceiveCount).toBe(5);
+    expect(config.sqs.wagerQueueName).toBe('wager-transactions.fifo');
+  });
+
+  it('names a missing and an invalid variable in one error', () => {
+    const { DATABASE_HOST: _removed, ...rest } = validEnv;
+    const error = failureOf({ ...rest, SQS_MAX_RECEIVE_COUNT: '0', PORT: 'not-a-number' });
+
+    expect(error.problems).toHaveLength(3);
+    expect(error.message).toContain('DATABASE_HOST: is required');
+    expect(error.message).toContain('SQS_MAX_RECEIVE_COUNT');
+    expect(error.message).toContain('PORT: must be an integer');
+  });
+
+  it('never prints a value', () => {
+    const error = failureOf({
+      ...validEnv,
+      LOG_LEVEL: 'leaked-log-level-value',
+      SQS_ENDPOINT: 'not a url with secret-token',
+      PORT: 'port-secret',
+    });
+
+    expect(error.message).toContain('LOG_LEVEL');
+    expect(error.message).toContain('SQS_ENDPOINT');
+    expect(error.message).toContain('PORT');
+    for (const leaked of [
+      'leaked-log-level-value',
+      'secret-token',
+      'port-secret',
+      validEnv.DATABASE_PASSWORD,
+      validEnv.AWS_SECRET_ACCESS_KEY,
+    ]) {
+      expect(error.message).not.toContain(leaked);
+    }
+  });
+
+  it('rejects empty strings and out-of-range ports', () => {
+    const error = failureOf({ ...validEnv, SERVICE_NAME: '', DATABASE_PORT: '70000' });
+    expect(error.message).toContain('SERVICE_NAME: must not be empty');
+    expect(error.message).toContain('DATABASE_PORT: must be <= 65535');
+  });
+});
