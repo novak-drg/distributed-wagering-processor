@@ -1,0 +1,17 @@
+import { type DynamicModule, Module } from '@nestjs/common';
+import { ConfigModule } from './config/config.module.ts';
+import type { AppConfig } from './config/env.schema.ts';
+import { DatabaseModule } from './database/database.module.ts';
+import { SqsModule } from './messaging/sqs/sqs.module.ts';
+import { ObservabilityModule } from './observability/observability.module.ts';
+
+@Module({})
+// biome-ignore lint/complexity/noStaticOnlyClass: Nest dynamic modules are declared as classes with a static factory.
+export class AppModule {
+  static forRoot(config: AppConfig): DynamicModule {
+    return {
+      module: AppModule,
+      imports: [ConfigModule.forRoot(config), DatabaseModule, SqsModule, ObservabilityModule],
+    };
+  }
+}

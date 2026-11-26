@@ -1,0 +1,106 @@
+import { z } from 'zod';
+
+const requiredString = z.string({ error: 'is required' }).min(1, 'must not be empty');
+
+const integerVar = (min: number, max: number) =>
+  z
+    .string({ error: 'is required' })
+    .regex(/^\d+$/, 'must be an integer')
+    .transform(Number)
+    .pipe(z.number().min(min, `must be >= ${min}`).max(max, `must be <= ${max}`));
+
+const urlVar = requiredString.refine((value) => URL.canParse(value), 'must be a valid URL');
+
+const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
+const NODE_ENVS = ['development', 'test', 'production'] as const;
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(NODE_ENVS, { error: `must be one of: ${NODE_ENVS.join(', ')}` }),
+  PORT: integerVar(1, 65535),
+  LOG_LEVEL: z.enum(LOG_LEVELS, { error: `must be one of: ${LOG_LEVELS.join(', ')}` }),
+  SERVICE_NAME: requiredString,
+  DATABASE_HOST: requiredString,
+  DATABASE_PORT: integerVar(1, 65535),
+  DATABASE_NAME: requiredString,
+  DATABASE_USER: requiredString,
+  DATABASE_PASSWORD: requiredString,
+  AWS_REGION: requiredString,
+  AWS_ACCESS_KEY_ID: requiredString,
+  AWS_SECRET_ACCESS_KEY: requiredString,
+  SQS_ENDPOINT: urlVar,
+  SQS_WAGER_QUEUE_NAME: requiredString,
+  SQS_WAGER_DLQ_NAME: requiredString,
+  // SQS accepts a maxReceiveCount between 1 and 1000.
+  SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
+});
+
+export interface AppConfig {
+  readonly nodeEnv: (typeof NODE_ENVS)[number];
+  readonly port: number;
+  readonly logLevel: (typeof LOG_LEVELS)[number];
+  readonly serviceName: string;
+  readonly database: {
+    readonly host: string;
+    readonly port: number;
+    readonly name: string;
+    readonly user: string;
+    readonly password: string;
+  };
+  readonly aws: {
+    readonly region: string;
+    readonly accessKeyId: string;
+    readonly secretAccessKey: string;
+  };
+  readonly sqs: {
+    readonly endpoint: string;
+    readonly wagerQueueName: string;
+    readonly wagerDlqName: string;
+    readonly maxReceiveCount: number;
+  };
+}
+
+export class ConfigError extends Error {
+  constructor(readonly problems: readonly string[]) {
+    super(`Invalid configuration:\n${problems.map((problem) => `  - ${problem}`).join('\n')}`);
+    this.name = 'ConfigError';
+  }
+}
+
+/**
+ * Parses the environment into a typed config. Failure reports every offending variable name with
+ * its reason in a single error; values are never included, since several variables are secrets.
+ */
+export function loadConfig(env: Record<string, string | undefined>): AppConfig {
+  const result = envSchema.safeParse(env);
+  if (!result.success) {
+    const problems = result.error.issues.map(
+      (issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`,
+    );
+    throw new ConfigError(problems);
+  }
+  const e = result.data;
+  return {
+    nodeEnv: e.NODE_ENV,
+    port: e.PORT,
+    logLevel: e.LOG_LEVEL,
+    serviceName: e.SERVICE_NAME,
+    database: {
+      host: e.DATABASE_HOST,
+      port: e.DATABASE_PORT,
+      name: e.DATABASE_NAME,
+      user: e.DATABASE_USER,
+      password: e.DATABASE_PASSWORD,
+    },
+    aws: {
+      region: e.AWS_REGION,
+      accessKeyId: e.AWS_ACCESS_KEY_ID,
+      secretAccessKey: e.AWS_SECRET_ACCESS_KEY,
+    },
+    sqs: {
+      endpoint: e.SQS_ENDPOINT,
+      wagerQueueName: e.SQS_WAGER_QUEUE_NAME,
+      wagerDlqName: e.SQS_WAGER_DLQ_NAME,
+      maxReceiveCount: e.SQS_MAX_RECEIVE_COUNT,
+    },
+  };
+}
