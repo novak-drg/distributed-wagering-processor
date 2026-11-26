@@ -1,0 +1,71 @@
+/**
+ * Stable, machine-readable reason attached to every REJECTED or FAILED transaction.
+ *
+ * A result is terminal and is replayed for the same idempotency key, so resending the same
+ * request never changes it. "Submit a new transaction" below always means a new
+ * externalTransactionId (and therefore a new idempotency key).
+ */
+export enum FailureCode {
+  /**
+   * A BET would take the balance below zero. Nothing was debited.
+   * Provider: give up on this bet; it is declined.
+   */
+  InsufficientFunds = 'INSUFFICIENT_FUNDS',
+  /**
+   * A ROLLBACK that debits (reverting a WIN or a REFUND) would take the balance below zero.
+   * Nothing was debited and the attempt stays recorded for audit.
+   * Provider: do not retry automatically; settle it through manual reconciliation.
+   */
+  ReversalInsufficientFunds = 'REVERSAL_INSUFFICIENT_FUNDS',
+  /**
+   * The referenced transaction never arrived within the reference retry limit.
+   * Provider: send the missing referenced transaction, then submit a new transaction.
+   */
+  ReferenceNotFound = 'REFERENCE_NOT_FOUND',
+  /**
+   * The reference exists but belongs to another provider, player, wallet or round.
+   * Provider: fix the reference in the payload and submit a new transaction.
+   */
+  ReferenceMismatch = 'REFERENCE_MISMATCH',
+  /**
+   * This kind cannot reference the kind of the referenced transaction
+   * (REFUND, WIN and LOSS reference only a BET; ROLLBACK references a BET, WIN or REFUND).
+   * Provider: fix the reference or the kind and submit a new transaction.
+   */
+  ReferenceKindNotAllowed = 'REFERENCE_KIND_NOT_ALLOWED',
+  /**
+   * The referenced transaction ended REJECTED or FAILED, so there is nothing to settle or revert.
+   * Provider: give up.
+   */
+  ReferenceNotProcessed = 'REFERENCE_NOT_PROCESSED',
+  /**
+   * A REFUND or ROLLBACK amount differs from the referenced amount (partial reversal is not
+   * supported). Provider: fix the amount and submit a new transaction.
+   */
+  ReferenceAmountMismatch = 'REFERENCE_AMOUNT_MISMATCH',
+  /**
+   * The referenced transaction already has a processed REFUND or ROLLBACK.
+   * Provider: give up; the reversal has already been applied.
+   */
+  ReferenceAlreadyReversed = 'REFERENCE_ALREADY_REVERSED',
+  /**
+   * The currency differs from the wallet currency or from the referenced transaction.
+   * Provider: fix the currency and submit a new transaction.
+   */
+  CurrencyMismatch = 'CURRENCY_MISMATCH',
+  /**
+   * The playerId does not own the wallet.
+   * Provider: fix the player or the wallet and submit a new transaction.
+   */
+  PlayerMismatch = 'PLAYER_MISMATCH',
+  /**
+   * Permanent infrastructure error, not a business rule. The only code used with FAILED.
+   * Nothing was applied and the record stays for audit.
+   * Provider: contact the operator; submit a new transaction once the issue is resolved.
+   */
+  InfrastructureFailure = 'INFRASTRUCTURE_FAILURE',
+}
+
+export function isInfrastructureFailure(code: FailureCode): boolean {
+  return code === FailureCode.InfrastructureFailure;
+}
