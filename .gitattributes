@@ -1,0 +1,18 @@
+# Normalize line endings: the code runs in Linux containers regardless of the host OS.
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.sql   text eol=lf
+*.ts    text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.pdf   binary
+
+# Keep lockfile diffs out of review noise and language statistics.
+bun.lock linguist-generated=true
