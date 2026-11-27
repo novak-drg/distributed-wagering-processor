@@ -268,7 +268,7 @@ describe('markProcessed with a messageId the database cannot store', () => {
   it('throws the mapper error without reaching the database', async () => {
     const message = InboxMessage.rehydrate({
       consumerName: CONSUMER,
-      messageId: 'before after',
+      messageId: 'before\u{0000}after',
       payloadHash: payloadHash(),
       receivedAt: new Date('2026-11-26T10:11:12.345Z'),
       processedAt: new Date('2026-11-26T10:11:14.567Z'),
