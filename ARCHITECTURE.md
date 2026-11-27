@@ -188,15 +188,15 @@ Todas as factories recusam texto em branco (vazio ou só espaços) com a mesma f
 
 ### Money
 
-`Money` recebe e devolve `amount` como string. O formato aceito é `^(0|[1-9]\d{0,16})(\.\d{1,2})?$`:
+`Money` recebe e devolve `amount` como string. O formato aceito é `^(0|[1-9]\d{0,16})\.\d{2}$`:
 
-- parte inteira de 1 a 17 dígitos, sem zeros à esquerda (`"0025.50"` e `"007"` são recusados);
-- parte decimal opcional, com 1 ou 2 dígitos;
-- recusados também: sinal (`+` ou `-`), espaço, string vazia, notação científica, `NaN`, `Infinity`, valor que não seja string e valor com 3 casas ou mais.
+- parte inteira de 1 a 17 dígitos, sem zeros à esquerda (`"0025.50"` e `"007.00"` são recusados);
+- parte decimal obrigatória, com exatamente 2 dígitos: `"25.00"` e `"0.00"` são aceitos; `"25"`, `"25.5"`, `"25.500"`, `"25."` e `".50"` são recusados;
+- recusados também: sinal (`+` ou `-`), espaço, string vazia, notação científica, `NaN`, `Infinity` e valor que não seja string.
 
-A saída (`toJSON`, `toString`) tem sempre 2 casas: `"25"` entra e sai `"25.00"`. A seção 6.1 lista como inválido "mais de 2 casas", não "menos de 2", e o texto também diz que o valor é serializado com escala fixa de 2. Adotamos a leitura que aceita 0, 1 ou 2 casas na entrada e normaliza a saída. A alternativa, exigir exatamente 2 casas na entrada, recusaria `"25"`, que o enunciado não proíbe. Se a avaliação preferir a leitura estrita, a mudança é uma linha no padrão.
+A entrada exige exatamente 2 casas decimais, e a saída (`toJSON`, `toString`) também tem sempre 2. A seção 6.1 diz que o `amount` é "recebido e serializado como string decimal, sempre com escala fixa de 2 casas": a escala fixa vale para o que entra, não só para o que sai. A alternativa, aceitar `"25"` e normalizar para `"25.00"`, foi descartada porque o contrato fixa a escala também na entrada.
 
-Os 17 dígitos inteiros existem para o valor caber em `numeric(19,2)` (17 inteiros mais 2 decimais), que é o tipo das colunas de dinheiro (ver "Mapeamento do `Money`"). A proibição de zeros à esquerda dá um único texto para cada valor, e faz o limite de 17 contar dígitos de verdade: sem ela, `"000000000000000001"` seria recusado por tamanho embora valha 1.
+Os 17 dígitos inteiros existem para o valor caber em `numeric(19,2)` (17 inteiros mais 2 decimais), que é o tipo das colunas de dinheiro (ver "Mapeamento do `Money`"). A escala fixa e a proibição de zeros à esquerda dão um único texto para cada valor, e a proibição faz o limite de 17 contar dígitos de verdade: sem ela, `"000000000000000001.00"` seria recusado por tamanho embora valha 1.
 
 Pontos de projeto:
 
@@ -303,7 +303,7 @@ A regra 9 da seção 7 pede códigos distintos para saldo insuficiente. `insuffi
 
 ### Política de referência
 
-`evaluateReference(tx, reference, alreadyReversed)` é uma função pura. Quem chama busca a referência por `(providerId, referenceExternalTransactionId)` e calcula `alreadyReversed` (existe outra transação `PROCESSED` do tipo `REFUND` ou `ROLLBACK` apontando para a mesma referência). A função devolve uma de três decisões:
+`evaluateReference(tx, reference, alreadyReversed)` é uma função pura. Quem chama busca a referência por `(providerId, referenceExternalTransactionId)` e, para toda transação que declara referência, calcula `alreadyReversed` (existe uma transação `PROCESSED` do tipo `REFUND` ou `ROLLBACK` apontando para a mesma referência). A função devolve uma de três decisões:
 
 - **`ACCEPT`**: pode ser aplicada.
 - **`WAIT`**: ainda não dá para decidir; a transação fica em `PENDING_REFERENCE` (regra 8 da seção 7).
@@ -320,18 +320,20 @@ A ordem das checagens é esta:
 5. O tipo da referência não é permitido: `REJECT` com `REFERENCE_KIND_NOT_ALLOWED`. `REFUND`, `WIN` e `LOSS` só referenciam `BET`; `ROLLBACK` referencia `BET`, `WIN` ou `REFUND`.
 6. `REFUND` ou `ROLLBACK` com valor diferente do da referência: `REJECT` com `REFERENCE_AMOUNT_MISMATCH`.
 7. A referência ainda não é terminal: `WAIT`. Se é terminal mas não `PROCESSED`: `REJECT` com `REFERENCE_NOT_PROCESSED`.
-8. `REFUND` ou `ROLLBACK` e `alreadyReversed` verdadeiro: `REJECT` com `REFERENCE_ALREADY_REVERSED`.
+8. `alreadyReversed` verdadeiro, para qualquer transação com referência (`WIN`, `LOSS`, `REFUND` ou `ROLLBACK`): `REJECT` com `REFERENCE_ALREADY_REVERSED`.
 9. Caso contrário: `ACCEPT`.
 
 A ordem vai do que nunca muda para o que depende de estado. Os passos 3 a 6 comparam fatos fixos das duas transações; só depois olhamos em que estado a referência está. Com isso, um pedido que nunca poderá ser aplicado (um valor errado, uma rodada diferente) é rejeitado na hora, mesmo que a referência ainda esteja pendente, e `WAIT` só aparece quando nada fixo já condenou o pedido.
 
 **Reversão única.** A regra 4 da seção 7 diz que uma referência "não pode ser revertida duas vezes pelo mesmo tipo de operação". Lida ao pé da letra, ela permitiria um `REFUND` e um `ROLLBACK` sobre a mesma `BET`, e a aposta seria creditada duas vezes, embora a tabela da seção 7 diga que cada um dos dois reverte "uma única vez". Adotamos a leitura mais restrita: uma transação aceita no máximo uma reversão `PROCESSED`, seja `REFUND` ou `ROLLBACK`. A leitura literal deixaria passar o crédito em dobro; a restrita só rejeita o que o enunciado deixa ambíguo. Garantir que duas reversões concorrentes da mesma referência não passem juntas é trabalho do banco e do lock, e não da função: o índice parcial `wager_transactions_single_reversal_key` e a trava da carteira (ver "Persistência" e "Concorrência").
 
+**Liquidação de uma `BET` revertida.** O enunciado não diz se uma `BET` estornada ainda pode ser liquidada. A decisão é nossa: um `WIN` ou `LOSS` que referencia uma `BET` com `REFUND` ou `ROLLBACK` `PROCESSED` é rejeitado com `REFERENCE_ALREADY_REVERSED`. Uma `BET` revertida deixa de existir para a liquidação: aceitar um `WIN` depois de um `REFUND` creditaria o jogador por uma aposta que já foi devolvida. O passo 8 vale, por isso, para toda transação com referência, e não só para as reversões.
+
 **Limitações da política, ditas com franqueza:**
 
-- Um `WIN` ou `LOSS` que referencia uma `BET` já revertida é aceito. O enunciado não define a liquidação de uma aposta (quantas liquidações uma `BET` aceita, se uma `BET` estornada ainda pode ser liquidada), e a regra de reversão única só se aplica a `REFUND` e `ROLLBACK`. Preferimos não inventar uma regra que o enunciado não pede.
 - `gameId` não é comparado entre a transação e a referência, porque a regra 2 da seção 7 lista provider, player, wallet, moeda e rodada, e não o jogo.
 - O valor de `WIN` e `LOSS` não é comparado com o da aposta: um prêmio não precisa ser igual à aposta.
+- A regra da `BET` revertida só cobre uma ordem. Um `REFUND` que chega depois de uma `WIN` sobre a mesma `BET` continua aceito, e quantas liquidações uma `BET` admite não é limitado. O enunciado não define a liquidação de uma aposta, e não inventamos essa regra.
 
 ### Códigos de falha
 
@@ -348,7 +350,7 @@ O resultado de uma transação é terminal, e pela regra 7 da seção 7 e pela s
 | `REFERENCE_KIND_NOT_ALLOWED`  | Este tipo não pode referenciar o tipo da transação referenciada.                                                                                             | Corrigir a referência ou o tipo e enviar uma transação nova.                     |
 | `REFERENCE_NOT_PROCESSED`     | A referência terminou `REJECTED` ou `FAILED`, então não há o que liquidar ou reverter.                                                                       | Desistir.                                                                        |
 | `REFERENCE_AMOUNT_MISMATCH`   | O valor de um `REFUND` ou `ROLLBACK` difere do da referência (reversão parcial não é suportada).                                                             | Corrigir o valor e enviar uma transação nova.                                    |
-| `REFERENCE_ALREADY_REVERSED`  | A referência já tem um `REFUND` ou `ROLLBACK` processado.                                                                                                    | Desistir: a reversão já foi aplicada.                                            |
+| `REFERENCE_ALREADY_REVERSED`  | A referência já tem um `REFUND` ou `ROLLBACK` processado, então não pode ser revertida de novo nem liquidada (um `WIN` ou `LOSS` sobre uma `BET` revertida). | Desistir: a referência (no caso de `WIN` ou `LOSS`, a aposta) já foi revertida.  |
 | `CURRENCY_MISMATCH`           | A moeda difere da moeda da referência (e, na camada de processamento, da wallet).                                                                            | Corrigir a moeda e enviar uma transação nova.                                    |
 | `PLAYER_MISMATCH`             | O `playerId` não é o dono da wallet.                                                                                                                         | Corrigir o jogador ou a wallet e enviar uma transação nova.                      |
 | `INFRASTRUCTURE_FAILURE`      | Erro permanente de infraestrutura, não regra de negócio. Nada foi aplicado; o registro fica para auditoria.                                                  | Contatar o operador e enviar uma transação nova quando o problema for resolvido. |
@@ -362,7 +364,7 @@ Hoje, `evaluateReference` produz `REFERENCE_MISMATCH`, `CURRENCY_MISMATCH`, `REF
 A seção 9 exige que o algoritmo do `payloadHash` esteja documentado. O hash serve para decidir, quando chega uma idempotency key já conhecida, se o pedido é um replay (mesmo hash) ou um conflito (hash diferente). O cálculo, em `src/wagering/application/payload-hash.ts`, é:
 
 1. Escolhe um por um os campos de negócio: `providerId`, `externalTransactionId`, `playerId`, `walletId`, `roundId`, `gameId`, `kind`, `money` e, só quando existe, `referenceExternalTransactionId`. Escolher campo a campo impede que uma propriedade extra do objeto recebido entre no hash. Antes disso, `computePayloadHash` lança `TypeError` se `providerId`, `externalTransactionId`, `playerId`, `walletId`, `roundId`, `gameId` ou `kind` estão em branco, ou se `referenceExternalTransactionId` foi informado em branco: um campo ausente sairia do JSON canônico e ainda assim geraria um hash.
-2. `money` entra como `{ "amount", "currency" }` pelo `toJSON()` do `Money`, com o valor já normalizado para 2 casas.
+2. `money` entra como `{ "amount", "currency" }` pelo `toJSON()` do `Money`, com o valor sempre em 2 casas.
 3. Serializa em JSON canônico (`canonicalJson`):
    - as chaves de cada objeto são ordenadas, em todos os níveis, pela ordem padrão de `Array.prototype.sort`;
    - a ordem dos arrays é mantida;
@@ -388,7 +390,7 @@ Exemplo do texto que vai para o SHA-256, para uma `BET` sem referência:
 
 **Fora do hash:** o header `Idempotency-Key`, o `messageId`, o `occurredAt` e o `type` da mensagem. São metadados de transporte, como a seção 9 pede. Com eles fora, a mesma operação gera o mesmo hash pela API HTTP e pela fila. A idempotency key é a chave da busca, e o hash é o que se compara depois de achá-la. Os textos dos campos não são normalizados (sem `trim`, sem mudança de caixa): `"Round-1"` e `"round-1"` são payloads diferentes.
 
-Como o valor entra normalizado, `"25"` e `"25.00"` são o mesmo payload: um provedor que reenvia o mesmo valor escrito de outro jeito recebe replay, não conflito. O domínio só compara (`matchesPayload`, igualdade de texto). O cálculo vive na camada de aplicação porque usa `node:crypto`, que o domínio não importa.
+O domínio só compara (`matchesPayload`, igualdade de texto). O cálculo vive na camada de aplicação porque usa `node:crypto`, que o domínio não importa.
 
 ### Eventos de integração
 
@@ -706,10 +708,9 @@ Todos rodam contra o PostgreSQL real do Compose, sem mocks (seção 13). Antes d
 
 - O limite de tentativas (ou TTL) da espera por referência, que a seção 7.1 manda definir e justificar, ainda não está definido. O domínio só expõe `hasExhaustedReferenceAttempts(max)` e recebe o limite de fora. Rejeitar com `REFERENCE_NOT_FOUND` ao esgotar o limite fica para a camada de processamento, que ainda não existe.
 - O backoff não tem jitter. Muitas mensagens que falharam no mesmo instante (por exemplo, numa queda do broker) tentam de novo em sincronia. A escolha foi por previsibilidade e testabilidade.
-- Um `WIN` ou `LOSS` que referencia uma `BET` já estornada é aceito, e `gameId` não é comparado com o da referência. Os dois motivos estão em "Política de referência".
+- `gameId` não é comparado com o da referência, e um `REFUND` depois de uma `WIN` sobre a mesma `BET` continua aceito. Os motivos estão em "Política de referência".
 - `PLAYER_MISMATCH`, `REFERENCE_NOT_FOUND` e `INFRASTRUCTURE_FAILURE` existem na taxonomia, mas nenhum código os emite ainda.
 - A moeda é validada só pelo formato (três letras maiúsculas), não contra a lista ISO-4217. O modelo é multi-moeda, e o desafio permite assumir só `BRL`.
-- A entrada de `Money` aceita `"25"` e normaliza para `"25.00"`; a leitura estrita da seção 6.1 (exigir 2 casas na entrada) recusaria. Ver "Money".
 - `src/architecture.spec.ts` confere as oito pastas que cobre (`shared`, as três de domínio, as três de `infrastructure/persistence` e `src/database`) por leitura do texto dos imports; uma pasta futura, como a dos casos de uso, não é coberta até ser listada no teste. Só a regra dos `*.record.ts` vale para todo o `src`. Um import só de tipo com `$` no nome ou com comentário dentro da cláusula escapa tanto das expressões regulares quanto do scanner, que ignora imports só de tipo.
 - O emulador de SQS não é a AWS. Os testes fixam o comportamento observado na versão 1.5.44 do MiniStack; latência, limites de throughput e janelas de deduplicação reais não são reproduzidos.
 - As credenciais do `docker-compose.yml` são fixas e fictícias. Servem ao ambiente local e não devem ser reaproveitadas.
