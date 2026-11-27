@@ -181,6 +181,40 @@ const LAYERS: Layer[] = [
     anchor: join(SRC, 'messaging', 'application', 'queue-message.ts'),
   },
   {
+    name: 'messaging/sqs',
+    dir: join(SRC, 'messaging', 'sqs'),
+    // The SQS adapters of the messaging ports; logging for the correlation context of a message.
+    allowedDirs: [
+      join(SRC, 'messaging', 'sqs'),
+      join(SRC, 'shared'),
+      join(SRC, 'config'),
+      join(SRC, 'observability', 'logging'),
+      join(SRC, 'messaging', 'application'),
+      join(SRC, 'messaging', 'domain'),
+    ],
+    allowedFiles: [],
+    allowedPackages: ['@aws-sdk/client-sqs', '@nestjs/', 'node:'],
+    anchor: join(SRC, 'messaging', 'sqs', 'sqs-queue-consumer.ts'),
+  },
+  {
+    name: 'wagering/messaging',
+    dir: join(SRC, 'wagering', 'messaging'),
+    allowedDirs: [
+      join(SRC, 'wagering', 'messaging'),
+      join(SRC, 'shared'),
+      join(SRC, 'wagering', 'domain'),
+      join(SRC, 'wagering', 'application'),
+      join(SRC, 'messaging', 'application'),
+    ],
+    // A queue message is validated by the rules of the HTTP body: these two files, no other HTTP.
+    allowedFiles: [
+      join(SRC, 'http', 'validation.ts'),
+      join(SRC, 'wagering', 'http', 'wager-transaction.schemas.ts'),
+    ],
+    allowedPackages: ['zod'],
+    anchor: join(SRC, 'wagering', 'messaging', 'wager-transaction-message.handler.ts'),
+  },
+  {
     name: 'http',
     dir: join(SRC, 'http'),
     allowedDirs: [join(SRC, 'http'), join(SRC, 'shared'), join(SRC, 'observability', 'logging')],
@@ -633,7 +667,7 @@ describe('findViolations for application and http', () => {
       `import { randomUUID } from 'node:crypto';`,
       `import { QueueUrls } from '../sqs/queue-urls.ts';`,
       `import { R } from '../infrastructure/persistence/mikro-orm-outbox.repository.ts';`,
-      `import { safeErrorFields } from '../../observability/logging/error-fields.ts';`,
+      `import { LOGGER } from '../../observability/logging/logger.ts';`,
       `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
     ].join('\n');
 
@@ -643,6 +677,62 @@ describe('findViolations for application and http', () => {
     expect(
       findViolations(layer('messaging/application'), messagingApplicationFile, forbidden),
     ).toHaveLength(7);
+  });
+
+  it('lets messaging/sqs import the SQS SDK, Nest, node, config, logging and messaging', () => {
+    const messagingSqsFile = join(SRC, 'messaging', 'sqs', 'x.ts');
+    const allowed = [
+      `import { SQSClient } from '@aws-sdk/client-sqs';`,
+      `import { Global, Module } from '@nestjs/common';`,
+      `import { randomUUID } from 'node:crypto';`,
+      `import { APP_CONFIG } from '../../config/config.module.ts';`,
+      `import { runWithCorrelationId } from '../../observability/logging/request-context.ts';`,
+      `import type { QueueMessage } from '../application/queue-message.ts';`,
+      `import type { OutboxMessage } from '../domain/outbox-message.ts';`,
+      `import { safeErrorFields } from '../../shared/error-fields.ts';`,
+      `import { QueueUrls } from './queue-urls.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { TRANSACTION_RUNNER } from '../../database/database.module.ts';`,
+      `import { R } from '../infrastructure/persistence/mikro-orm-outbox.repository.ts';`,
+      `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
+      `import { PollingLoop } from '../../platform/polling-loop.ts';`,
+      `import { HealthService } from '../../observability/health/health.service.ts';`,
+      `import { z } from 'zod';`,
+      `import pino from 'pino';`,
+    ].join('\n');
+
+    expect(findViolations(layer('messaging/sqs'), messagingSqsFile, allowed)).toEqual([]);
+    expect(findViolations(layer('messaging/sqs'), messagingSqsFile, forbidden)).toHaveLength(7);
+  });
+
+  it('lets wagering/messaging import its application, messaging ports and two HTTP files', () => {
+    const wageringMessagingFile = join(SRC, 'wagering', 'messaging', 'x.ts');
+    const allowed = [
+      `import { z } from 'zod';`,
+      `import { validate } from '../../http/validation.ts';`,
+      `import { toSubmitWagerTransactionBody } from '../http/wager-transaction.schemas.ts';`,
+      `import type { QueueMessage } from '../../messaging/application/queue-message.ts';`,
+      `import type { ApplyWagerTransaction } from '../application/apply-wager-transaction.contract.ts';`,
+      `import { FailureCode } from '../domain/failure-code.ts';`,
+      `import { safeErrorFields } from '../../shared/error-fields.ts';`,
+      `import { dispositionForError } from './message-disposition.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { errorBody } from '../../http/error-body.ts';`,
+      `import { presentTransaction } from '../http/wager-transaction.presenter.ts';`,
+      `import { SqsQueueConsumer } from '../../messaging/sqs/sqs-queue-consumer.ts';`,
+      `import { OutboxMessage } from '../../messaging/domain/outbox-message.ts';`,
+      `import { R } from '../infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';`,
+      `import { LOGGER } from '../../observability/logging/logger.ts';`,
+      `import { Injectable } from '@nestjs/common';`,
+      `import { SQSClient } from '@aws-sdk/client-sqs';`,
+    ].join('\n');
+
+    expect(findViolations(layer('wagering/messaging'), wageringMessagingFile, allowed)).toEqual([]);
+    expect(
+      findViolations(layer('wagering/messaging'), wageringMessagingFile, forbidden),
+    ).toHaveLength(8);
   });
 
   it('lets http import shared, logging, two database files, Nest, zod and node built-ins', () => {

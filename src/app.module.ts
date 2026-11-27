@@ -8,6 +8,7 @@ import { ObservabilityModule } from './observability/observability.module.ts';
 import { PlatformModule } from './platform/platform.module.ts';
 import { WageringModule } from './wagering/wagering.module.ts';
 import { WalletModule } from './wallet/wallet.module.ts';
+import { WorkersModule, WorkersOptionsModule } from './workers/workers.module.ts';
 
 @Module({})
 // biome-ignore lint/complexity/noStaticOnlyClass: Nest dynamic modules are declared as classes with a static factory.
@@ -17,6 +18,7 @@ export class AppModule {
       module: AppModule,
       imports: [
         ConfigModule.forRoot(config),
+        WorkersOptionsModule,
         DatabaseModule,
         SqsModule,
         ObservabilityModule,
@@ -24,6 +26,7 @@ export class AppModule {
         HttpModule,
         WalletModule,
         WageringModule,
+        WorkersModule,
       ],
     };
   }
