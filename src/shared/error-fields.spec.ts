@@ -159,6 +159,101 @@ describe('safeErrorFields', () => {
     expect(safeErrorFields(error).stack).toBe('    at first (a.ts:1:1)\n    at second (b.ts:2:2)');
   });
 
+  it.each([
+    [
+      'a message changed before the stack is read',
+      () => {
+        const error = new Error(`a\nat ${SECRET} (x:1:1)`);
+        error.message = 'changed';
+        return error;
+      },
+    ],
+    [
+      'a message prefixed after the error is built',
+      () => {
+        const error = new Error(`a\n    at ${SECRET} (x:1:1)`);
+        error.message = `context: ${error.message}`;
+        return error;
+      },
+    ],
+    [
+      'a name set by a class field',
+      () => {
+        class TimeoutError extends Error {
+          override readonly name = 'TimeoutError';
+        }
+        return new TimeoutError(`m\nat ${SECRET} (x:1:1)`);
+      },
+    ],
+    [
+      'a message changed after the stack was read',
+      () => {
+        const error = new Error(`m\n  at ${SECRET} (x:1:1)`);
+        void error.stack;
+        error.message = 'z';
+        return error;
+      },
+    ],
+    ['an AggregateError', () => new AggregateError([new Error(SECRET)], `agg\nat ${SECRET}`)],
+    ['a cause', () => new Error('top', { cause: new Error(`inner\nat ${SECRET}`) })],
+    ['a DOMException', () => new DOMException(`dom\nat ${SECRET}`, 'AbortError')],
+    [
+      'the stack of another error appended to its own',
+      () => {
+        const error = new Error(`x\nat ${SECRET}`);
+        error.stack += `\n\nCaused by: Error: y\n    at ${SECRET}2 (y:1:1)`;
+        return error;
+      },
+    ],
+    ['a line indented with a tab', () => new Error(`m\n\tat ${SECRET}`)],
+    ['an empty first line', () => new Error(`\nat ${SECRET}`)],
+    ['a message that starts with "at "', () => new Error(`at ${SECRET} (x:1:1)\nat ${SECRET}`)],
+    [
+      'a stack that is not a string',
+      () => {
+        const error = new Error(SECRET);
+        (error as { stack: unknown }).stack = 42;
+        return error;
+      },
+    ],
+  ])('keeps nothing of the message with %s', (_label, build) => {
+    const fields = safeErrorFields(build());
+
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
+    for (const line of String(fields.stack ?? '').split('\n')) {
+      expect(line === '' || line.startsWith('    at ')).toBe(true);
+    }
+  });
+
+  it('keeps the frames Bun and V8 write, and drops lines that only look like them', () => {
+    const frames = [
+      '    at <anonymous> (C:\\app\\src\\shared\\error-fields.spec.ts:12:34)',
+      '    at new Wallet (/app/src/wallet/domain/wallet.ts:73:20)',
+      '    at C:\\app\\src\\main.ts:3:7',
+      '    at map (native:1:11)',
+      '    at processTicksAndRejections (native:7:39)',
+      '    at eval (unknown)',
+      '    at anonymous (file:///app/src/main.ts:3:17)',
+      '    at Array.map (<anonymous>)',
+      '    at async Promise.all (index 0)',
+      '    at async /app/dist/main.js:10:5',
+      '    at node:internal/process/task_queues:95:5',
+      '    at Object.<anonymous> (/app/node_modules/pg/lib/client.js:707:23)',
+    ];
+    const lookalikes = [
+      `    at ${SECRET} (x:1:1)`,
+      `    at ${SECRET} 13.37 leak:1:1`,
+      `  at ${SECRET} (/app/a.ts:1:1)`,
+      `at ${SECRET} (/app/a.ts:1:1)`,
+      `    at ${SECRET}`,
+      `    at ${SECRET} (/app/a.ts:1:1) and more`,
+    ];
+    const error = new Error(SECRET);
+    error.stack = ['Error: other', ...lookalikes, ...frames].join('\n');
+
+    expect(safeErrorFields(error).stack).toBe(frames.join('\n'));
+  });
+
   it('leaves the stack out when there are no frames', () => {
     const error = new Error(SECRET);
     error.stack = `Error: ${SECRET}\n${SECRET}`;

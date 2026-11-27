@@ -31,9 +31,26 @@ function withoutHeader(error: Error, stack: string): string {
 }
 
 /**
- * The frames of the stack only: once the header is gone, the lines that start with "at " once
- * indented. The message comes first in the stack and may span several lines, some of which may
- * start with "at " themselves, so no other line is kept.
+ * Where a frame ran: a file path or URL, which holds a separator or a dot, with its line and
+ * column; or what Bun and V8 write for code with no file (native, unknown, <anonymous>, and
+ * "index N" for an element of Promise.all).
+ */
+const FRAME_LOCATION = String.raw`(?:[^\s()]*[\\/.][^\s()]*:\d+:\d+|native(?::\d+:\d+)?|unknown|<anonymous>|index \d+)`;
+
+/**
+ * A stack frame as Bun and V8 write it: four spaces and "at ", then the function and its location
+ * in parentheses, or the location alone.
+ */
+const STACK_FRAME = new RegExp(
+  String.raw`^ {4}at (?:\S[^()]* \(${FRAME_LOCATION}\)|(?:async )?${FRAME_LOCATION})$`,
+);
+
+/**
+ * The frames of the stack only: once the header is gone, the lines shaped like a frame. The
+ * message comes first in the stack and may span several lines, some of which may look like frames
+ * themselves; and when it changed after the stack was written, or a library appended the stack of
+ * another error, the header is not found. A message line passes for a frame only if it has a
+ * frame's indent and a real-looking location, so no other line is kept.
  */
 function stackFrames(error: Error): string | undefined {
   if (typeof error.stack !== 'string') {
@@ -41,7 +58,7 @@ function stackFrames(error: Error): string | undefined {
   }
   const frames = withoutHeader(error, error.stack)
     .split('\n')
-    .filter((line) => line.trimStart().startsWith('at '));
+    .filter((line) => STACK_FRAME.test(line));
   return frames.length === 0 ? undefined : frames.join('\n');
 }
 
