@@ -222,6 +222,37 @@ Há uma transação só para `demo-bet-2` e o saldo caiu uma vez (para `950.00`)
 
 Opções de `sqs:send-example`: `--wallet` e `--player` são obrigatórios; `--kind` (`BET`, `WIN`, `LOSS`, `REFUND` ou `ROLLBACK`, padrão `BET`), `--amount` (padrão `25.00`), `--currency` (padrão `BRL`), `--provider` (padrão `provider-a`), `--external` (padrão `demo-<uuid>`), `--reference` (o `externalTransactionId` da transação referenciada), `--round`, `--game` e `--repeat` (de 1 a 10, padrão 1). A `idempotencyKey` é `{provider}:{external}`. Uma opção desconhecida é recusada. Para ver o worker de referências, envie primeiro um reembolso de uma aposta que ainda não chegou (`--kind REFUND --external demo-refund-1 --reference demo-late-bet`): o `GET` da transação responde `PENDING_REFERENCE`. Depois envie a aposta (`--external demo-late-bet`): na tentativa seguinte do worker (segundos), o reembolso passa a `PROCESSED`. Se a aposta nunca chegar, a transação é rejeitada com `REFERENCE_NOT_FOUND` depois de cerca de 18,5 minutos.
 
+**Reversão de uma aposta já liquidada.** Devolver (`REFUND`) uma aposta que já tem prêmio (`WIN`) pagaria a rodada duas vezes, o prêmio e a aposta, então a API rejeita o reembolso. Para corrigir, desfaça o prêmio com um `ROLLBACK` da `WIN` e reembolse depois. A regra e o que continua aceito estão em "Reversão de uma `BET` liquidada" em [`ARCHITECTURE.md`](ARCHITECTURE.md). O exemplo usa a carteira do passo 1 (troque o `walletId` pelo `id` da sua); cada transação tem a sua `Idempotency-Key` e o seu `externalTransactionId`, e o corpo aponta a transação revertida em `referenceExternalTransactionId`:
+
+```bash
+# BET de 25.00
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:rev-bet-1' \
+  -d '{"providerId":"provider-a","externalTransactionId":"rev-bet-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","roundId":"rev-round-1","gameId":"game-1","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
+# HTTP 200, PROCESSED, saldo 25.00 abaixo do de antes
+
+# WIN de 50.00 sobre a BET
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:rev-win-1' \
+  -d '{"providerId":"provider-a","externalTransactionId":"rev-win-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","roundId":"rev-round-1","gameId":"game-1","kind":"WIN","money":{"amount":"50.00","currency":"BRL"},"referenceExternalTransactionId":"rev-bet-1"}'
+# HTTP 200, PROCESSED, saldo 25.00 acima do de antes
+
+# REFUND da BET, com a WIN de pé
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:rev-refund-1' \
+  -d '{"providerId":"provider-a","externalTransactionId":"rev-refund-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","roundId":"rev-round-1","gameId":"game-1","kind":"REFUND","money":{"amount":"25.00","currency":"BRL"},"referenceExternalTransactionId":"rev-bet-1"}'
+# HTTP 422, "status":"REJECTED", "failureCode":"REFERENCE_ALREADY_SETTLED", saldo inalterado
+
+# ROLLBACK da WIN
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:rev-rollback-1' \
+  -d '{"providerId":"provider-a","externalTransactionId":"rev-rollback-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","roundId":"rev-round-1","gameId":"game-1","kind":"ROLLBACK","money":{"amount":"50.00","currency":"BRL"},"referenceExternalTransactionId":"rev-win-1"}'
+# HTTP 200, PROCESSED, saldo 25.00 abaixo do de antes (só a BET continua debitada)
+
+# REFUND da BET de novo, com um externalTransactionId e uma Idempotency-Key novos
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:rev-refund-2' \
+  -d '{"providerId":"provider-a","externalTransactionId":"rev-refund-2","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","roundId":"rev-round-1","gameId":"game-1","kind":"REFUND","money":{"amount":"25.00","currency":"BRL"},"referenceExternalTransactionId":"rev-bet-1"}'
+# HTTP 200, PROCESSED, saldo igual ao de antes da BET
+```
+
+A rejeição fica gravada como qualquer outra, sem mover saldo. Repetir o `REFUND` rejeitado com a mesma `Idempotency-Key` devolve a mesma rejeição; por isso o segundo reembolso usa uma key nova.
+
 ## Autenticação com Keycloak (profile `auth`)
 
 Por padrão a API é aberta (`AUTH_MODE=anonymous`). Com o profile `auth`, a aplicação valida tokens de acesso emitidos por um Keycloak local (`AUTH_MODE=oidc`). O enunciado (seção 2) deixa a autenticação a critério do candidato e manda integrar um provedor de identidade em vez de escrever autenticação própria. Cada provedor de jogos é um cliente confidencial do realm `wagering` e pede o token por credenciais de cliente (`client_credentials`); o token carrega a claim `provider_id`, que o controle de acesso usa. Os clientes do realm importado são `provider-a` e `provider-b`, com os segredos de desenvolvimento `provider-a-local-secret` e `provider-b-local-secret` (só para uso local).
@@ -237,14 +268,16 @@ TOKEN=$(bun run --silent auth:token -- --client provider-a)
 
 curl -s -X POST http://localhost:3000/wallets -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","initialBalance":{"amount":"100.00","currency":"BRL"}}'
+  -d '{"playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd40","initialBalance":{"amount":"100.00","currency":"BRL"}}'
 # 201, com o "id" da carteira
 
 curl -s -X POST http://localhost:3000/wagering/transactions -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -H 'Idempotency-Key: provider-a:tx-1' \
-  -d '{"providerId":"provider-a","externalTransactionId":"tx-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","walletId":"<id da carteira>","roundId":"round-1","gameId":"game-1","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
+  -d '{"providerId":"provider-a","externalTransactionId":"tx-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd40","walletId":"<id da carteira>","roundId":"round-1","gameId":"game-1","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
 # 200 com "status":"PROCESSED"
 ```
+
+O `playerId` acima não é o da demonstração da fila (`...bd3d`): o volume do banco sobrevive a `docker compose down` e a `bun run auth:down`, e um `playerId` que já tem carteira responde `409 WALLET_ALREADY_EXISTS` (e o `id` sai vazio). Para repetir o exemplo, use um `playerId` novo ou recrie o ambiente com `docker compose down -v`.
 
 `auth:token` imprime só o `access_token` (o segredo padrão é `<client>-local-secret`; `--secret` e `--url` trocam o segredo e o endereço). O token vale 5 minutos. No PowerShell: `$TOKEN = bun run --silent auth:token -- --client provider-a` e `curl.exe -H "authorization: Bearer $TOKEN"`.
 
@@ -276,7 +309,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/health/ready
 # 200 (o readiness não depende do Keycloak)
 
 docker compose --profile auth start keycloak
-# quando o Keycloak voltar (cerca de 25 s), o mesmo GET passa a responder 200
+# quando o Keycloak voltar (de 6 a 25 s), o mesmo GET passa a responder 200
 ```
 
 Um token já vencido, de outra audiência ou de outro emissor recebe `401` mesmo com o Keycloak fora: a aplicação recusa pelas claims antes de buscar chaves.
@@ -313,7 +346,20 @@ As portas trocam com `GRAFANA_HOST_PORT` (3300), `PROMETHEUS_HOST_PORT` (9090) e
 **Roteiro de demonstração:**
 
 1. Abra `http://localhost:3300`. O dashboard mostra transações por segundo, latência, outbox lag, DLQ, conflitos de lock e retries; o painel "Instâncias raspadas" fica verde com as três instâncias e amarelo abaixo de três.
-2. Abra uma carteira e mande apostas pela API (os `curl` de "Ver a fila funcionando"). O dashboard passa a mostrar transações, latência e espera pela trava.
+2. Abra uma carteira e mande uma aposta pela API, sem token (o modo do `docker compose up` padrão e deste profile). O `playerId` é outro, que ainda não tem carteira: o volume do banco sobrevive a `down`, e um `playerId` repetido responde `409 WALLET_ALREADY_EXISTS`. Troque `<id da carteira>` pelo `id` da primeira resposta:
+
+   ```bash
+   curl -s -X POST http://localhost:3000/wallets -H 'content-type: application/json' \
+     -d '{"playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd41","initialBalance":{"amount":"1000.00","currency":"BRL"}}'
+   # 201, com o "id" da carteira
+
+   curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transactions -H 'content-type: application/json' \
+     -H 'Idempotency-Key: provider-a:obs-bet-1' \
+     -d '{"providerId":"provider-a","externalTransactionId":"obs-bet-1","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd41","walletId":"<id da carteira>","roundId":"obs-round-1","gameId":"game-1","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
+   # HTTP 200, "status":"PROCESSED", "idempotentReplay":false
+   ```
+
+   Repetir o mesmo comando (a mesma `Idempotency-Key`) devolve `"idempotentReplay":true` e não move o saldo. Para mais apostas, mude a `Idempotency-Key` e o `externalTransactionId` (`obs-bet-2`, `obs-bet-3`...). O dashboard passa a mostrar transações, latência e espera pela trava.
 3. Mande uma mensagem pela fila: `docker compose exec app bun run sqs:send-example -- --wallet <id> --player <playerId>`. No Grafana, em Explore, escolha o datasource Tempo e busque por TraceQL: o trace começa em `SendMessage wager-transactions.fifo` (a ferramenta), continua em `process wager-transactions.fifo` (o consumidor, em qualquer instância), passa por `db transaction` com os statements e termina em `DeleteMessage`. A publicação dos eventos aparece em outro trace, `SendMessageBatch wager-events.fifo`.
 4. Do log ao trace: `docker compose logs app | grep '"msg":"wager transaction handled"'`, copie o `traceId` da linha e cole na busca do Tempo.
 
@@ -357,7 +403,7 @@ O plano padrão roda, para cada grupo de instâncias (uma e três), quatro cená
 | `--log-level info\|warn`               | nível de log das instâncias (padrão `info`, o do Compose)       |
 | `--out <pasta>`                        | onde gravar o relatório (padrão `load-results`)                 |
 
-Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os quatro cenários, uma e três instâncias) levou de 1 min 46 s a 2 min 13 s em quatro execuções. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 527 s (cerca de 9 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
+Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os quatro cenários, uma e três instâncias) levou de 1 min 27 s a 2 min 13 s em cinco execuções. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 527 s (cerca de 9 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
 
 Cada execução grava `load-results/<data>-<id>/` (ignorada pelo git) com `report.md` (ambiente, metodologia, tabela-resumo e uma seção por bloco), `report.json` (os mesmos dados) e `instances/<nome>.log` (a saída de cada instância). No fim de cada repetição o comando espera o sistema ficar quieto e confere, no banco da execução: saldo igual ao ledger, cadeia de versões sem buraco, nenhum débito duplicado, nenhum saldo negativo, outbox publicada, livros de partidas dobradas fechados e o que cada cliente viu contra o que ficou gravado. O código de saída é `0` se tudo passou, `1` se alguma conferência falhou ou um bloco não rodou, `2` para argumento inválido e `130` se foi interrompido. A execução **nunca falha por ser lenta**: não há meta de desempenho, só de corretude.
 
