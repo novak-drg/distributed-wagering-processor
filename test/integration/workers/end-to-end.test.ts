@@ -23,7 +23,7 @@ import {
 } from './support.ts';
 
 // Balances and amounts these tests expect: no log line may hold them.
-markSensitiveAmount('75.00');
+markSensitiveAmount('75.00', '115.00');
 
 // The application as it runs in the Compose file, workers included: a wallet opened over HTTP, a
 // message on the wager queue, the transaction read back over HTTP and its events on the events queue.
@@ -141,8 +141,49 @@ describe('the application with its workers', () => {
     expect(await world.queues.counts('dlq')).toEqual({ visible: 0, notVisible: 0 });
   });
 
+  it('acks a REFUND of a settled BET as a business rejection, moving nothing', async () => {
+    const wallet = await openWalletViaApi(ctx, '100.00');
+    const placed = await sendWager(world, wallet);
+    await waitForStatus(ctx, placed.message, 'PROCESSED');
+    const win = await sendWager(world, wallet, {
+      data: {
+        kind: 'WIN',
+        money: { amount: '40.00', currency: 'BRL' },
+        referenceExternalTransactionId: placed.message.data.externalTransactionId,
+      },
+    });
+    await waitForStatus(ctx, win.message, 'PROCESSED');
+    world.secretAmounts.add('115.00');
+    const before = await ctx.api.get(`/wallets/${wallet.id}`);
+
+    const refund = await sendWager(world, wallet, {
+      data: {
+        kind: 'REFUND',
+        referenceExternalTransactionId: placed.message.data.externalTransactionId,
+      },
+    });
+
+    const transaction = await waitForStatus(ctx, refund.message, 'REJECTED');
+    expect(transaction).toMatchObject({
+      kind: 'REFUND',
+      failureCode: 'REFERENCE_ALREADY_SETTLED',
+      balance: { amount: '115.00', currency: 'BRL' },
+    });
+    await waitUntilEmpty(world.queues, 'queue');
+    expect(await world.queues.counts('dlq')).toEqual({ visible: 0, notVisible: 0 });
+    expect(
+      linesWith(ctx, 'queue message handled', { brokerMessageId: refund.brokerMessageId }),
+    ).toEqual([expect.objectContaining({ level: 'info', disposition: 'ACK', reason: 'REJECTED' })]);
+    expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toEqual(before.body);
+    const rejected = await ctx.db.sql<{ event_type: string }>(
+      `SELECT event_type FROM outbox_messages WHERE payload -> 'data' ->> 'transactionId' = ?`,
+      [String(transaction.transactionId)],
+    );
+    expect(rejected).toEqual([{ event_type: 'WagerTransactionRejected' }]);
+  });
+
   it('logs nothing sensitive and leaves every wallet consistent', async () => {
     expect(expectNoSensitiveLogs(ctx)).toBeGreaterThan(0);
-    expect(await expectEveryWalletConsistent(ctx)).toBe(2);
+    expect(await expectEveryWalletConsistent(ctx)).toBe(3);
   });
 });
