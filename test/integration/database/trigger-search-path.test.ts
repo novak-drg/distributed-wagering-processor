@@ -284,7 +284,10 @@ describe('the migration that pins the functions created before the house ledger'
   it('down resets exactly the functions it pinned, and up pins them again', async () => {
     expect(await unpinned()).toEqual([]);
 
-    const reverted = await db.orm.migrator.down();
+    // By name: later migrations stay applied.
+    const reverted = await db.orm.migrator.down(
+      Migration20261127101345_pin_trigger_function_search_path.name,
+    );
 
     expect(reverted.map((migration) => migration.name)).toEqual([
       Migration20261127101345_pin_trigger_function_search_path.name,
