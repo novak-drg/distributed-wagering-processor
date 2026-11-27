@@ -8,7 +8,11 @@ import { pollUntil } from '../support/poll.ts';
 import { SqsProxy } from '../support/proxies.ts';
 import { createTestQueues, type TestQueues } from '../support/queues.ts';
 import { wagerMessage } from '../support/wager-messages.ts';
-import { newWallet, transactionsOf } from '../wagering-application/support.ts';
+import {
+  expectEveryWalletIntact,
+  newWallet,
+  transactionsOf,
+} from '../wagering-application/support.ts';
 import { CorrelatedLogger, createConsumerHarness, TEST_CONSUMER_OPTIONS } from './support.ts';
 
 // stop() while SQS stops answering: the consumer reaches SQS through a proxy on which
@@ -97,6 +101,7 @@ describe('stopping the consumer while SQS hangs', () => {
       expect(proxy.callsOf('ChangeMessageVisibility').length).toBeGreaterThanOrEqual(1);
       // The first message was applied before its delete hung; the others were never handled.
       expect((await transactionsOf(db, wallet.id)).map((tx) => tx.status)).toEqual(['PROCESSED']);
+      expect(await expectEveryWalletIntact(db)).toBe(1);
     } finally {
       await consumer.stop();
       client.destroy();

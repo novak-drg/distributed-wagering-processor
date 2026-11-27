@@ -6,6 +6,7 @@ import { ApiClient, CURRENCY, GAME, IDEMPOTENCY_KEY, PROVIDER, ROUND } from '../
 import { markGeneratedAmounts, markGeneratedTexts, newId } from '../support/fixtures.ts';
 import { pollUntil } from '../support/poll.ts';
 import { newTraceparent } from '../support/tracing.ts';
+import { expectEveryWalletIntact } from '../wagering-application/support.ts';
 import { createWorld, type World } from '../workers/support.ts';
 
 // The real entry point in a child process, with tracing on and a collector that takes every
@@ -155,6 +156,7 @@ describe('an instance whose collector answers nothing', () => {
     const read = await api.get(`/wallets/${wallet.id}`);
     expect(read.status).toBe(200);
     expect(read.body.balance).toEqual({ amount: '70.00', currency: CURRENCY });
+    expect(await expectEveryWalletIntact(world.db)).toBe(1);
 
     expect(instance.running).toBe(true);
     expect(instance.rawStdout).toEqual([]);

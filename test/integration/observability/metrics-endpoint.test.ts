@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { SendMessageCommand } from '@aws-sdk/client-sqs';
 import { UnauthenticatedError } from '../../../src/http/auth/auth-errors.ts';
@@ -17,7 +17,7 @@ import {
   openWalletViaApi,
   submit,
 } from '../api/support.ts';
-import { LogCapture, type RunningApp, startApp } from '../support/app-factory.ts';
+import { LogCapture, type RunningApp, startApp, workersOptions } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
 import { newId } from '../support/fixtures.ts';
@@ -25,10 +25,20 @@ import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.t
 import { pollUntil } from '../support/poll.ts';
 import { type ParsedFamily, parsePrometheusText, sampleValue } from '../support/prometheus-text.ts';
 import { createTestQueues, type TestQueues } from '../support/queues.ts';
+import { expectEveryWalletIntact } from '../wagering-application/support.ts';
+import {
+  createWorld,
+  sendWager,
+  startWorkersApp,
+  type World,
+  waitForStatus,
+} from '../workers/support.ts';
 
 // GET /metrics of the real application, workers off, over a database and queues of this file:
 // the format and headers, the counters and histogram counts each request moves, a lock conflict
 // seen as a wait, and the gauges against what SQL and the queues hold.
+
+setDefaultTimeout(60_000);
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-/i;
 
@@ -389,5 +399,88 @@ describe('GET /metrics with an authenticator that refuses everything', () => {
     expect(sampleValue(families, 'metrics_source_up', { source: 'postgres' })).toBe(1);
     expect(sampleValue(families, 'metrics_source_up', { source: 'sqs' })).toBe(1);
     expect(guarded.status).toBe(401);
+  });
+});
+
+describe('GET /metrics of an application whose consumer worker is on', () => {
+  let world: World;
+  let consuming: ApiContext | undefined;
+
+  beforeAll(async () => {
+    world = await createWorld();
+    try {
+      consuming = await startWorkersApp(
+        world,
+        workersOptions({ consumer: { enabled: true, waitTimeSeconds: 1 } }),
+      );
+    } catch (error) {
+      await world.close();
+      throw error;
+    }
+  });
+
+  afterAll(async () => {
+    try {
+      markSensitiveText(...world.secretTexts);
+      markSensitiveAmount(...world.secretAmounts);
+      await consuming?.close();
+    } finally {
+      await world?.close();
+    }
+  });
+
+  it('times a message handled from the queue, by disposition, with no id as a label', async () => {
+    const app = consuming as ApiContext;
+    const handled = (scraped: Scrape, labels: Record<string, string> = { disposition: 'ACK' }) =>
+      sampleValue(scraped.families, 'queue_message_handling_seconds_count', labels) ?? 0;
+    const before = await scrape(app.app.baseUrl);
+    expect(handled(before)).toBe(0);
+    expect(
+      sampleValue(before.families, 'queue_message_handling_seconds_sum', { disposition: 'ACK' }) ??
+        0,
+    ).toBe(0);
+
+    const wallet = await openWalletViaApi(app, '100.00');
+    const { message } = await sendWager(world, wallet);
+    await waitForStatus(app, message, 'PROCESSED');
+    // The duration is observed after the ack, so the count may trail the status a little.
+    const after = await pollUntil(
+      'the handling of the queue message observed',
+      async () => {
+        const scraped = await scrape(app.app.baseUrl);
+        return handled(scraped) === 1 ? scraped : undefined;
+      },
+      { timeoutMs: 10_000, intervalMs: 50 },
+    );
+
+    expect(handled(after, { disposition: 'RETRY' })).toBe(0);
+    expect(handled(after, { disposition: 'DEAD_LETTER' })).toBe(0);
+    const sum = sampleValue(after.families, 'queue_message_handling_seconds_sum', {
+      disposition: 'ACK',
+    }) as number;
+    expect(sum).toBeGreaterThan(0);
+    expect(sum).toBeLessThan(10);
+    expect(
+      sampleValue(after.families, 'queue_message_handling_seconds_bucket', {
+        disposition: 'ACK',
+        le: '+Inf',
+      }),
+    ).toBe(1);
+
+    // Only the disposition (and the bucket bound) label the series: no id, player, key or amount.
+    const family = after.families.find(
+      (candidate) => candidate.name === 'queue_message_handling_seconds',
+    );
+    expect(family?.type).toBe('histogram');
+    const labelNames = new Set(family?.samples.flatMap((sample) => Object.keys(sample.labels)));
+    expect([...labelNames].sort()).toEqual(['disposition', 'le']);
+    for (const sample of family?.samples ?? []) {
+      expect(['ACK', 'RETRY', 'DEAD_LETTER']).toContain(sample.labels.disposition as string);
+    }
+    expect(after.text).not.toMatch(UUID);
+    for (const secret of world.secretTexts) {
+      expect(after.text.includes(secret)).toBe(false);
+    }
+    await expectEveryWalletIntact(world.db);
   });
 });
