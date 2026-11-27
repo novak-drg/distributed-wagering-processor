@@ -342,7 +342,10 @@ describe('after a unique violation the request is re-read in a new transaction',
 
     expect(error).toBeInstanceOf(DuplicateTransactionError);
     expect(await tablesSnapshot(db)).toEqual(before);
-    expect(harness.logger.lines).toEqual([]);
+    // An error, not an outcome: its failure line only.
+    expect(harness.logger.lines.map(({ level, message }) => [level, message])).toEqual([
+      ['warn', 'wager transaction failed'],
+    ]);
   });
 });
 
@@ -360,7 +363,7 @@ describe('collisions the wallet lock makes unreachable become a transient failur
     // A lookup that misses the first reversal, so only the partial unique index can stop this one.
     const real = new MikroOrmWagerTransactionRepository(db.runner);
     const blind = createHarness(db, {
-      transactions: { ...bound(real), hasProcessedReversal: async () => false },
+      transactions: { ...bound(real), findReversalState: async () => 'NONE' },
     });
     const before = await tablesSnapshot(db);
 
@@ -371,7 +374,10 @@ describe('collisions the wallet lock makes unreachable become a transient failur
     expect(error).toBeInstanceOf(TransientFailureError);
     expect(error).toMatchObject({ reason: 'SERIALIZATION_FAILURE', code: 'REVERSAL' });
     expect(await tablesSnapshot(db)).toEqual(before);
-    expect(blind.logger.lines).toEqual([]);
+    // An error, not an outcome: its failure line only.
+    expect(blind.logger.lines.map(({ level, message }) => [level, message])).toEqual([
+      ['warn', 'wager transaction failed'],
+    ]);
     // No outcome is counted; the run is still timed.
     const { counters, histograms } = blind.metrics.snapshot();
     expect(counters).toEqual({});
@@ -411,7 +417,10 @@ describe('collisions the wallet lock makes unreachable become a transient failur
       code: 'CONCURRENT_MODIFICATION',
     });
     expect(await tablesSnapshot(db)).toEqual(before);
-    expect(harness.logger.lines).toEqual([]);
+    // An error, not an outcome: its failure line only.
+    expect(harness.logger.lines.map(({ level, message }) => [level, message])).toEqual([
+      ['warn', 'wager transaction failed'],
+    ]);
   });
 });
 

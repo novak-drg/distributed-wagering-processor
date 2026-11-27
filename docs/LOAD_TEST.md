@@ -4,6 +4,8 @@ Este documento é a análise escrita à mão do teste de carga: como rodar, em q
 
 A execução de referência está guardada, sem edição de conteúdo, em [`load-test/2026-11-27-reference.md`](load-test/2026-11-27-reference.md) (o relatório gerado, com todas as tabelas por repetição) e [`load-test/2026-11-27-reference.json`](load-test/2026-11-27-reference.json) (os mesmos dados, para comparar com outra execução). O Biome apenas reformatou as tabelas e o JSON. Os logs das instâncias (82 MB) não estão no repositório. O relatório fala em `report.json`: é o arquivo que aqui se chama `2026-11-27-reference.json`.
 
+**A execução de referência é anterior ao estado final do repositório.** Ela foi feita no commit `e13f395`, e os números abaixo não foram medidos de novo desde então. No caminho medido mudou o seguinte: um `REFUND` ou `ROLLBACK` de uma `BET` passou a ler, com a carteira travada, as liquidações dela (uma consulta a mais, que no plano padrão só o cenário `mixed` exerce, com os `REFUND`), e o índice parcial novo que atende essa consulta (a sétima migration) recebe uma entrada por `WIN` ou `LOSS` processada; a leitura do estado da reversão de uma referência (`findReversalState`) passou a ser uma consulta com duas buscas pelo mesmo índice, no lugar de uma contagem; uma execução que termina em exceção ganhou uma linha de log (`wager transaction failed`), que não é escrita numa execução sem falhas como a de referência; e o encerramento da instância passou a esperar a última linha de log, o que não entra na medição.
+
 Onde está cada item pedido pelo enunciado:
 
 | Item                           | Onde                                                                                                   |
@@ -24,12 +26,12 @@ Pré-requisitos: Bun, Docker, `bun install`, e o PostgreSQL e o MiniStack de pé
 ```bash
 bun run infra:up
 bun run test:load                    # plano padrão, cerca de 9 minutos
-bun run test:load -- --quick         # 1 repetição de 4 s, cerca de 1,5 a 2 minutos
+bun run test:load -- --quick         # 1 repetição de 4 s, de 1 min 27 s a 2 min 13 s
 bun run test:load -- --scenarios distinct,hot --instances 3 --concurrency 64
 ```
 
 - O comando sobe as próprias instâncias da aplicação (o `src/main.ts` real, como processos no host), cria um banco só para a execução e filas só para a execução, e apaga tudo no fim. O banco `wagering` e as filas `wager-*.fifo` do Compose não recebem nenhuma linha. Uma execução interrompida à força pode deixar um banco `wagering_test_*` e filas `it-*`, que podem ser apagados.
-- **Duração.** O plano padrão levou 527 s (cerca de 9 minutos) na referência. O `--quick` levou 91 s numa execução do desenvolvimento, daí o "1,5 a 2 minutos".
+- **Duração.** O plano padrão levou 527 s (cerca de 9 minutos) na referência. O `--quick` completo (os quatro cenários, uma e três instâncias) levou de 1 min 27 s a 2 min 13 s em cinco execuções.
 - **Onde fica o relatório.** `load-results/<data>-<id>/` (ignorada pelo git): `report.md`, `report.json` e `instances/*.log` (o `stdout` e o `stderr` de cada instância). O caminho do `report.md` é a penúltima linha do console.
 - **Código de saída.** 0 se todas as conferências de corretude passaram; 1 se alguma falhou ou se um bloco não rodou; 2 para argumento inválido. A execução nunca falha por ser lenta.
 - **Não rode junto** com `test:integration` ou `test:processes`: três instâncias de 20 conexões mais o gerador chegam a cerca de 80 das 100 conexões do PostgreSQL, e as suítes disputariam CPU e a medição.
@@ -54,14 +56,14 @@ Da seção 2 do relatório de referência (execução `a8300cb8`, commit `e13f39
 | Consumidor da fila         | 10 mensagens por recebimento, espera longa de 5 s                                           |
 | Ida e volta ao banco       | 0,73 ms (mediana de `SELECT 1` a partir do gerador)                                         |
 
-O gerador de carga, as instâncias, o PostgreSQL e o MiniStack rodam **na mesma máquina** e disputam a mesma CPU. A máquina não estava parada: havia 23 containers rodando (outros projetos, em sua maioria ociosos, e um Supabase de outro projeto no ar), e o host marcou de 29,8% a 72,4% de CPU durante as janelas medidas. No bloco de 1 cliente, o host marcava de 33% a 35% da máquina enquanto o gerador usava de 1,7% a 3,7% de um núcleo e a instância de 35% a 45% de um núcleo: a maior parte dessa CPU não era do teste. **O relatório não separa** quanto vinha do PostgreSQL e do MiniStack do próprio teste, do Docker Desktop e do resto da máquina.
+O gerador de carga, as instâncias, o PostgreSQL e o MiniStack rodam **na mesma máquina** e disputam a mesma CPU. A máquina não estava parada: havia 23 containers rodando durante a medição, em sua maioria ociosos, o que acrescenta ruído, e o host marcou de 29,8% a 72,4% de CPU durante as janelas medidas. No bloco de 1 cliente, o host marcava de 33% a 35% da máquina enquanto o gerador usava de 1,7% a 3,7% de um núcleo e a instância de 35% a 45% de um núcleo: a maior parte dessa CPU não era do teste. **O relatório não separa** quanto vinha do PostgreSQL e do MiniStack do próprio teste, do Docker Desktop e do resto da máquina.
 
 ## Metodologia
 
 A seção 3 do relatório descreve cada número com precisão. O resumo, com o porquê:
 
 - **Ferramenta: um script em Bun**, sem k6. Nada a instalar (o Bun já é exigido pelo projeto), a mesma linguagem e o mesmo suporte de teste do projeto, e a conferência de corretude, que é metade do valor do experimento, roda no mesmo processo que gerou a carga. O gerador foi medido contra um servidor de eco: sustenta cerca de 51 mil req/s, muito acima do que a aplicação alcança, e usou de 1,7% a 25,6% de um núcleo durante as janelas medidas da referência, então não é o gargalo. Alternativa descartada: k6 em container, que não confere o banco sem um binário compilado com extensão.
-- **Instâncias, banco e filas da própria execução**, não o Compose. A conferência vale para o banco inteiro (sem dado de outra execução) e a carga não suja o banco do avaliador, cujas tabelas do ledger só crescem.
+- **Instâncias, banco e filas da própria execução**, não o Compose. A conferência vale para o banco inteiro (sem dado de outra execução) e a carga não suja o banco do Compose, cujas tabelas do ledger só crescem.
 - **Laço fechado.** Cada cliente manda um pedido, espera a resposta e manda o próximo, sem pausa. A concorrência máxima é 64, o limite medido do gerador no Windows: com 96 ou 128 pedidos simultâneos ele esgota as portas efêmeras.
 - **Quatro cenários**, cada um com a sua conferência de corretude:
   - `distinct`: carteiras distintas, nunca dois pedidos em voo na mesma carteira, `BET 1.00`. Mede a vazão sem disputa.
@@ -119,13 +121,13 @@ Não há ainda um número do CI (Linux) ao lado destes: quando houver, é de out
 | 4: mixed, 1×32           | 3842 a 4399           | 15,15 a 17,24 | 5,4% a 7,3%    | 0%              | 0%                                 |
 | 8: mixed, 3×64           | 7837 a 8533           | 37,38 a 41,13 | 23% a 26%      | 0%              | 0%                                 |
 
-O que passa da linha de base é disputa pela trava: cerca de 190 a 210 ms de média na carteira quente com 1 instância, 640 a 770 ms com 3 instâncias. Com 3 instâncias os 64 clientes duplicam a fila na mesma carteira, então o p50 dobra (661 ms contra 333 ms), mas a **cauda cresce mais que isso**: o p99 foi de 407 ms para 1708 ms (4,2 vezes) e o máximo de uma repetição chegou a 2,57 s. O PostgreSQL não concede a trava de linha em ordem de chegada, o que alarga a cauda (**inferido** a partir do comportamento conhecido do PostgreSQL e de medições preliminares; este relatório não mede a ordem de concessão). Essa cauda não encostou no `lock_timeout` de 5 s: não houve `LOCK_TIMEOUT`.
+O que passa da linha de base é disputa pela trava: cerca de 190 a 210 ms de média na carteira quente com 1 instância, 640 a 770 ms com 3 instâncias. Com 3 instâncias os 64 clientes duplicam a fila na mesma carteira, então o p50 dobra (661 ms contra 333 ms), mas a **cauda cresce mais que isso**: o p99 foi de 407 ms para 1708 ms (4,2 vezes) e o máximo de uma repetição chegou a 2,57 s. O PostgreSQL não concede a trava de linha em ordem de chegada, o que alarga a cauda (**inferido** a partir do comportamento conhecido do PostgreSQL; este relatório não mede a ordem de concessão). Essa cauda não encostou no `lock_timeout` de 5 s: não houve `LOCK_TIMEOUT`.
 
 Ressalva: parte da espera de um pedido na carteira quente é pela **conexão do pool** (20 por instância, com 32 clientes numa instância 12 esperam por uma conexão), e nenhuma métrica separa as duas esperas. A latência do cliente soma as duas; `wallet_lock_wait_seconds` enxerga só a da trava. Na carteira quente com 1 instância, a espera de trava média foi de cerca de 200 ms e o p50 do cliente de 333 ms; a diferença é pool mais serviço, sem decomposição.
 
 ### Latência
 
-Com 1 cliente (sem fila), o p50 foi de 14,10 ms e o p99 de 19,49 ms, com a instância usando de 35% a 45% de um núcleo: um pedido sozinho passa a maior parte do tempo esperando o banco (**inferido**; a ida e volta é de 0,73 ms e, pela contagem feita no código numa versão anterior, um pedido faz cerca de uma dezena delas), não executando CPU. Saturada, a instância gasta cerca de 2,5 ms de CPU por pedido (105% ÷ 416 req/s, incluindo os workers de fundo e o log em `info`). Nos blocos saturados a latência é essencialmente a fila de clientes (`C ÷ X`, seção anterior) e não o custo do pedido.
+Com 1 cliente (sem fila), o p50 foi de 14,10 ms e o p99 de 19,49 ms, com a instância usando de 35% a 45% de um núcleo: um pedido sozinho passa a maior parte do tempo esperando o banco (**inferido**; a ida e volta é de 0,73 ms e, pela contagem de statements por pedido, feita no código e não repetida sobre a versão final, um pedido faz cerca de uma dezena delas), não executando CPU. Saturada, a instância gasta cerca de 2,5 ms de CPU por pedido (105% ÷ 416 req/s, incluindo os workers de fundo e o log em `info`). Nos blocos saturados a latência é essencialmente a fila de clientes (`C ÷ X`, seção anterior) e não o custo do pedido.
 
 ### Conflitos de concorrência
 
@@ -162,15 +164,15 @@ A leitura, separando o que está medido do que não está:
 - **Taxas, por conta a partir dos números do relatório** (eventos da janela ÷ 8 s, menos o crescimento dos pendentes): em `distinct` com 1 instância o publisher publicou cerca de 170 a 195 eventos/s durante a janela, e depois dela, com a instância livre das requisições, esvaziou os pendentes a cerca de 500 a 550 eventos/s. Que o publisher fique mais lento enquanto a instância atende pedidos é compatível com os dois dividirem uma thread de JavaScript (**inferido**).
 - **Carteira quente com 1 instância:** os pendentes cresceram mesmo com uma produção baixa (cerca de 175 a 195 eventos/s, e uma publicação de cerca de 70 eventos/s pela mesma conta), e o relatório **não** a marca como limitada pelo emulador, porque tem só de 1400 a 1550 eventos. Hipótese, **não testada**: com 32 clientes e 20 conexões por instância, a passada do publisher espera uma conexão atrás dos pedidos que aguardam a trava. Com 3 instâncias (21 clientes por instância, abaixo do pool) isso não aparece: o p99 é de 499 ms.
 
-**O limite do emulador.** O MiniStack reconstrói o cache de deduplicação das mensagens enviadas nos últimos 5 minutos a cada envio a uma fila FIFO. O custo de um envio cresce então com as mensagens enviadas há pouco: medido, um lote de 10 levou 2,6 ms numa fila nova, 28 ms depois de 20 mil mensagens enviadas e 110 ms depois de 40 mil (medição do emulador feita durante o desenvolvimento; a leitura do código dele confirma que o cache é reconstruído a cada envio). Isso é um limite do **emulador**, e por isso:
+**O limite do emulador.** O MiniStack reconstrói o cache de deduplicação das mensagens enviadas nos últimos 5 minutos a cada envio a uma fila FIFO. O custo de um envio cresce então com as mensagens enviadas há pouco: medido, um lote de 10 levou 2,6 ms numa fila nova, 28 ms depois de 20 mil mensagens enviadas e 110 ms depois de 40 mil (medição do emulador feita à parte e não guardada no repositório; a leitura do código dele confirma que o cache é reconstruído a cada envio). Isso é um limite do **emulador**, e por isso:
 
-- O teste **recria a fila de eventos entre as repetições** de um grupo, quando toda a outbox já foi publicada, com o mesmo nome, os mesmos atributos e a mesma URL (a recriação levou de 15 ms a 70 ms por repetição na referência). Sem isso, a repetição seguinte começa com o cache da anterior ainda dentro dos 5 minutos: num teste feito durante o desenvolvimento, só com o bloco `distinct` de 3 instâncias, o lag p99 das repetições 2 e 3 subiu de 46–54 s para 200–219 s, e a execução de 165 s para 498 s. Nada consome a fila de eventos durante a carga; os eventos são conferidos evento a evento pela tabela `outbox_messages`.
+- O teste **recria a fila de eventos entre as repetições** de um grupo, quando toda a outbox já foi publicada, com o mesmo nome, os mesmos atributos e a mesma URL (a recriação levou de 15 ms a 70 ms por repetição na referência). Sem isso, a repetição seguinte começa com o cache da anterior ainda dentro dos 5 minutos: num teste à parte, não guardado no repositório, só com o bloco `distinct` de 3 instâncias, o lag p99 das repetições 2 e 3 subiu de 46–54 s para 200–219 s, e a execução de 165 s para 498 s. Nada consome a fila de eventos durante a carga; os eventos são conferidos evento a evento pela tabela `outbox_messages`.
 - **Dentro de uma repetição de alta escrita, o lag ainda inclui o limite do emulador.** As linhas com mais de 5000 eventos na janela dizem "inclui o limite do emulador" no relatório; o limiar é aproximado. É a razão de o `distinct` com 3 instâncias ter lag de 40 a 52 s, enquanto o `hot` com 3 instâncias, com poucos eventos, tem 0,5 s. Os três publishers das instâncias dividem um único emulador.
 - **Com o SQS real** (**inferido**, não medido): o envio a uma fila FIFO não teria esse custo que cresce com as mensagens recentes, então o lag em alta escrita seria menor que o medido aqui. O limite passaria a ser o do próprio publisher (lote de 10, uma passada por vez em cada instância) e as cotas de vazão da fila FIFO, que não foram consultadas nem medidas neste trabalho. Por isso o número de lag em alta escrita deste relatório não deve ser extrapolado para a AWS, para cima nem para baixo.
 
 ### O publisher em lote
 
-Cada passada do publisher reivindica até 10 eventos, envia o lote ao SQS e marca todos como publicados. A passada marca o lote num único statement (`UPDATE ... FROM (VALUES ...)`) em vez de um por evento: de 14 statements por passada cheia (contagem feita sobre o código antigo, **inferida**) para 5 (medido por um log de queries numa passada real). O relatório de referência já roda com essa mudança, então ele não tem um "antes".
+Cada passada do publisher reivindica até 10 eventos, envia o lote ao SQS e marca todos como publicados. A passada marca o lote num único statement (`UPDATE ... FROM (VALUES ...)`) em vez de um por evento: de 14 statements por passada cheia (contagem feita sobre o código anterior à mudança, **inferida**) para 5 (medido por um log de queries numa passada real). O relatório de referência já roda com essa mudança, então ele não tem um "antes".
 
 O ganho foi medido à parte, em execuções `--quick` (1 repetição, janela de 4 s), duas de cada lado, numa máquina com outras suítes rodando, antes e depois da mudança:
 
@@ -195,19 +197,8 @@ Depois de cada repetição o gerador espera o sistema ficar quieto (outbox publi
 ## Limitações e o que os números não dizem
 
 - **Uma máquina só.** Gerador, instâncias, PostgreSQL e MiniStack disputam a mesma CPU, num Windows com Docker Desktop no meio: o PostgreSQL e o MiniStack passam pela virtualização e pelo encaminhamento de portas, o que soma ao tempo de ida e volta (0,73 ms). Não foi medido o efeito disso nem a diferença para Linux sem Docker Desktop.
-- **A máquina não estava parada** (ver "Ambiente"), e a ocupação mudou entre os blocos (o host marcou de 29,8% a 72,4%). O mesmo bloco `distinct` com 1 instância e 32 clientes, em execuções `--quick` do desenvolvimento (versões próximas do código, janela de 4 s, outros momentos, não guardadas no repositório), deu de 555 a 686 req/s, contra 416 na referência. Essas execuções diferem da referência também no plano e no código, então a diferença (até 1,6 vez) só indica o peso do estado da máquina, sem medi-lo. Os números absolutos valem para esta execução; não são uma capacidade do sistema.
+- **A máquina não estava parada** (ver "Ambiente"), e a ocupação mudou entre os blocos (o host marcou de 29,8% a 72,4%). O experimento não separa o peso disso nos números, então os números absolutos valem para esta execução; não são uma capacidade do sistema.
 - **O emulador não é o SQS.** O que ele sustenta, e o custo que ele tem por envio, não dizem nada da AWS. As conclusões sobre a fila e o outbox lag valem para o emulador.
-- **Diferença para as medições preliminares.** Antes de existir o teste, foi medida a aplicação da época, que ainda não tinha mensageria, métricas nem partidas dobradas. Os números dela são maiores:
-
-  | Bloco          | Medição preliminar       | Referência               |
-  | -------------- | ------------------------ | ------------------------ |
-  | distinct, 1×1  | 109 req/s, p50 9,01 ms   | 69 req/s, p50 14,10 ms   |
-  | distinct, 1×32 | 819 req/s, p50 38,69 ms  | 416 req/s, p50 76,77 ms  |
-  | distinct, 3×64 | 1938 req/s, p50 32,30 ms | 1131 req/s, p50 55,15 ms |
-  | hot, 1×32      | 130 req/s, p50 233 ms    | 94 req/s, p50 333 ms     |
-  | hot, 3×64      | 125 req/s, p50 386 ms    | 90 req/s, p50 661 ms     |
-
-  A medição preliminar não é comparável com a referência: era outra versão do código (sem mensageria, sem métricas, sem partidas dobradas, que acrescentam trabalho a cada transação) e outro momento da máquina (a ida e volta ao banco era de 0,56 ms, contra 0,73 ms agora). A queda é de 1,4 a 2 vezes, e ela **não foi decomposta**: a versão antiga não foi rodada de novo na máquina de hoje, então não se sabe quanto vem do código novo e quanto da máquina. O tempo de trava da carteira quente passou de 7 a 8 ms (preliminar) para 10 a 13 ms por transação; que isso seja trabalho a mais por transação é **inferido**.
 - **Janelas curtas.** 8 s por repetição e 3 repetições não mostram efeitos de longo prazo: autovacuum, crescimento de índices, a outbox que nunca apaga linhas publicadas, a fila de eventos que o emulador acumula. O banco terminou a execução com 194734 linhas de outbox, mas isso não é uma execução de horas.
 - **Carga simples.** Uma moeda, valores fixos, e no máximo 64 clientes por execução (o limite do gerador no Windows). Nada de rede entre zonas, disco de produção, réplicas, nem a aplicação dentro de container (as instâncias são processos no host).
 - **O laço fechado** não mede sobrecarga aberta (ver acima), e as caudas sob saturação são otimistas.

@@ -141,7 +141,10 @@ describe('atomicity: a database failure after the writes leaves nothing', () => 
       // Inbox, transaction, wallet, ledger and outbox all as they were.
       expect(await tablesSnapshot(db)).toEqual(before);
       expect(await inboxRow(db, messageId)).toBeUndefined();
-      expect(harness.logger.lines).toEqual([]);
+      // An error, not an outcome: its failure line only.
+      expect(harness.logger.lines.map(({ level, message }) => [level, message])).toEqual([
+        ['warn', 'wager transaction failed'],
+      ]);
 
       const redelivery = await harness.useCase.execute(cmd, queueContext(messageId));
 

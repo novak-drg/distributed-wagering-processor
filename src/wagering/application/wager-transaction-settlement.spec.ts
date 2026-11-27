@@ -6,7 +6,11 @@ import { SystemLedgerEntry } from '../../wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../wallet/domain/wallet.ts';
 import { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
 import { FailureCode } from '../domain/failure-code.ts';
-import { NO_SETTLEMENTS, type UnreversedSettlements } from '../domain/reference-policy.ts';
+import {
+  NO_SETTLEMENTS,
+  type ReversalState,
+  type UnreversedSettlements,
+} from '../domain/reference-policy.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
@@ -82,6 +86,10 @@ interface ReferenceReads {
   readonly settlements?: UnreversedSettlements;
   /** The ids findUnreversedSettlements was asked about, in order. */
   readonly settlementLookups?: string[];
+  /** What findReversalState answers; NONE by default. */
+  readonly reversal?: ReversalState;
+  /** The ids findReversalState was asked about, in order. */
+  readonly reversalLookups?: string[];
 }
 
 /** Answers the reads settle makes; every other method fails the test. */
@@ -97,7 +105,10 @@ function transactions(
     findByIdempotencyKey: unexpected,
     findDuePendingReferences: unexpected,
     findByProviderAndExternalId: async () => found,
-    hasProcessedReversal: async () => false,
+    findReversalState: async (referenceTransactionId) => {
+      reads.reversalLookups?.push(referenceTransactionId);
+      return reads.reversal ?? 'NONE';
+    },
     findUnreversedSettlements: async (betTransactionId) => {
       reads.settlementLookups?.push(betTransactionId);
       return reads.settlements ?? NO_SETTLEMENTS;
@@ -339,6 +350,77 @@ describe('WagerTransactionSettlement.settle: a reversal of a settled BET', () =>
     );
 
     expect(settlementLookups).toEqual([]);
+  });
+});
+
+describe('WagerTransactionSettlement.settle: the reversal of the reference', () => {
+  it('a WIN of a BET whose REFUND a ROLLBACK undid is credited, after one lookup of the BET', async () => {
+    const tx = transaction(WagerTransactionKind.Win, true);
+    const reversalLookups: string[] = [];
+
+    const result = await settlement(reference(WagerTransactionKind.Bet), {
+      reversal: 'UNDONE',
+      reversalLookups,
+    }).settle(tx, wallet(), NOW);
+    const movement = settledMovement(result);
+
+    expect(tx.status).toBe(WagerTransactionStatus.Processed);
+    expect(tx.referenceTransactionId).toBe('reference-1');
+    expect(tx.observedBalance?.toJSON()).toEqual({ amount: '125.00', currency: 'BRL' });
+    expect(movement?.entry.direction).toBe(LedgerDirection.Credit);
+    expect(movement?.counterpart.account).toBe(SystemAccount.Payouts);
+    expect(reversalLookups).toEqual(['reference-1']);
+  });
+
+  it('a LOSS of a BET whose REFUND a ROLLBACK undid is processed without moving', async () => {
+    const tx = transaction(WagerTransactionKind.Loss, true);
+
+    const result = await settlement(reference(WagerTransactionKind.Bet), {
+      reversal: 'UNDONE',
+    }).settle(tx, wallet(), NOW);
+
+    expect(result).toEqual({ type: 'DECIDED' });
+    expect(tx.status).toBe(WagerTransactionStatus.Processed);
+    expect(tx.observedBalance?.toJSON()).toEqual({ amount: '100.00', currency: 'BRL' });
+  });
+
+  it.each([
+    ['a REFUND', WagerTransactionKind.Refund, 'UNDONE'],
+    ['a ROLLBACK', WagerTransactionKind.Rollback, 'UNDONE'],
+    ['a WIN', WagerTransactionKind.Win, 'STANDING'],
+    ['a LOSS', WagerTransactionKind.Loss, 'STANDING'],
+    ['a REFUND', WagerTransactionKind.Refund, 'STANDING'],
+  ] as const)(
+    '%s of a BET whose reversal is %s is rejected as REFERENCE_ALREADY_REVERSED, moving nothing',
+    async (_label, kind, reversal) => {
+      const tx = transaction(kind, true);
+
+      const result = await settlement(reference(WagerTransactionKind.Bet), { reversal }).settle(
+        tx,
+        wallet(),
+        NOW,
+      );
+
+      expect(result).toEqual({ type: 'DECIDED' });
+      expect(tx.status).toBe(WagerTransactionStatus.Rejected);
+      expect(tx.failureCode).toBe(FailureCode.ReferenceAlreadyReversed);
+      expect(tx.observedBalance?.toJSON()).toEqual({ amount: '100.00', currency: 'BRL' });
+    },
+  );
+
+  it.each([
+    ['a WIN without a reference', WagerTransactionKind.Win, false],
+    ['a WIN whose BET is not stored yet', WagerTransactionKind.Win, true],
+  ] as const)('%s never looks the reversal up', async (_label, kind, withReference) => {
+    const reversalLookups: string[] = [];
+
+    await settlement(undefined, { reversal: 'STANDING', reversalLookups }).settle(
+      transaction(kind, withReference),
+      wallet(),
+      NOW,
+    );
+
+    expect(reversalLookups).toEqual([]);
   });
 });
 

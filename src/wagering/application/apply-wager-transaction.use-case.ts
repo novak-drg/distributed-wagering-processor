@@ -5,6 +5,7 @@ import type { OutboxRepository } from '../../messaging/domain/outbox-repository.
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { isBlank } from '../../shared/blank.ts';
 import type { Clock } from '../../shared/clock.ts';
+import { safeErrorFields } from '../../shared/error-fields.ts';
 import {
   ConcurrentModificationError,
   DuplicateTransactionError,
@@ -140,9 +141,11 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     try {
       let outcome: ApplyWagerTransactionOutcome;
       try {
-        outcome = await this.runner.run(() => this.apply(tx, context, delivery));
+        outcome = await this.run(tx, context, delivery);
       } catch (error) {
-        outcome = await this.recover(error, tx);
+        durationMs = performance.now() - startedAt;
+        this.recordFailure(error, command, context, durationMs);
+        throw error;
       }
       durationMs = performance.now() - startedAt;
       this.record(outcome, command, context, durationMs);
@@ -194,6 +197,19 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     return tx;
   }
 
+  /** The SQL transaction, or what recover makes of the error once it rolled back. */
+  private async run(
+    tx: WagerTransaction,
+    context: ApplyContext,
+    delivery: InboxMessage | undefined,
+  ): Promise<ApplyWagerTransactionOutcome> {
+    try {
+      return await this.runner.run(() => this.apply(tx, context, delivery));
+    } catch (error) {
+      return await this.recover(error, tx);
+    }
+  }
+
   /** The body of the SQL transaction, in the statement order the schema demands. */
   private async apply(
     tx: WagerTransaction,
@@ -225,18 +241,18 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     // committed; and even without a wallet, so a known key still answers as replay or conflict.
     const existing = await this.transactions.findByIdempotencyKey(tx.idempotencyKey);
     if (existing !== undefined) {
-      if (!existing.matchesPayload(tx.payloadHash)) {
-        return IDEMPOTENCY_CONFLICT;
-      }
-      await this.finishDelivery(delivery, appliedAt);
-      return { type: 'RESULT', transaction: existing, idempotentReplay: true };
+      return this.underSameKey(existing, tx, delivery, appliedAt);
     }
     const sameExternal = await this.transactions.findByProviderAndExternalId(
       tx.providerId,
       tx.externalTransactionId,
     );
     if (sameExternal !== undefined) {
-      return EXTERNAL_TRANSACTION_CONFLICT;
+      // Each statement reads its own snapshot and the lock covers this wallet only: a request on
+      // another wallet under this key may have committed between the two reads.
+      return sameExternal.idempotencyKey === tx.idempotencyKey
+        ? this.underSameKey(sameExternal, tx, delivery, appliedAt)
+        : EXTERNAL_TRANSACTION_CONFLICT;
     }
     if (wallet === undefined) {
       // The foreign key keeps a transaction of a missing wallet out, so nothing is recorded.
@@ -260,6 +276,20 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     );
     await this.finishDelivery(delivery, appliedAt);
     return { type: 'RESULT', transaction: tx, idempotentReplay: false };
+  }
+
+  /** A stored transaction under the key of this request: a replay of the same payload, or a conflict. */
+  private async underSameKey(
+    stored: WagerTransaction,
+    tx: WagerTransaction,
+    delivery: InboxMessage | undefined,
+    appliedAt: Date,
+  ): Promise<ApplyWagerTransactionOutcome> {
+    if (!stored.matchesPayload(tx.payloadHash)) {
+      return IDEMPOTENCY_CONFLICT;
+    }
+    await this.finishDelivery(delivery, appliedAt);
+    return { type: 'RESULT', transaction: stored, idempotentReplay: true };
   }
 
   /**
@@ -372,5 +402,29 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     }
     fields.durationMs = durationMs;
     this.logger.info(fields, 'wager transaction handled');
+  }
+
+  /**
+   * One line for a run that ended in an error, so a burst of lock timeouts names the wallet. The
+   * error only through safeErrorFields; no playerId, amount, balance or key. Counts nothing.
+   */
+  private recordFailure(
+    error: unknown,
+    command: SubmitWagerTransactionCommand,
+    context: ApplyContext,
+    durationMs: number,
+  ): void {
+    this.logger.warn(
+      {
+        walletId: command.walletId,
+        providerId: command.providerId,
+        externalTransactionId: command.externalTransactionId,
+        kind: command.kind,
+        ...(context.inbox === undefined ? {} : { messageId: context.inbox.messageId }),
+        durationMs,
+        ...safeErrorFields(error),
+      },
+      'wager transaction failed',
+    );
   }
 }

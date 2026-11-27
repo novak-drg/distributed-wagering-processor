@@ -9,7 +9,11 @@ import {
   type DuplicateTransactionConflict,
   DuplicateTransactionError,
 } from '../../../shared/errors.ts';
-import { NO_SETTLEMENTS, type UnreversedSettlements } from '../../domain/reference-policy.ts';
+import {
+  NO_SETTLEMENTS,
+  type ReversalState,
+  type UnreversedSettlements,
+} from '../../domain/reference-policy.ts';
 import type { WagerTransaction } from '../../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../domain/wager-transaction-repository.ts';
@@ -32,9 +36,15 @@ const UPDATABLE_STATUSES = [
   WagerTransactionStatus.PendingReference,
 ];
 
-// Same predicate as the partial unique index wager_transactions_single_reversal_key, which keeps a
-// transaction from being reversed twice.
-const REVERSAL_KINDS = [WagerTransactionKind.Refund, WagerTransactionKind.Rollback];
+// The outer lookup has the predicate of wager_transactions_single_reversal_key, which keeps it at one
+// row at most: the reversal of the reference. The inner one, the ROLLBACK that undoes that reversal,
+// is served by the same index. No row means no reversal.
+const REVERSAL_STATE_SQL = `SELECT EXISTS (
+         SELECT 1 FROM wager_transactions u
+          WHERE u.reference_transaction_id = r.id AND u.kind = ? AND u.status = ?) AS undone
+  FROM wager_transactions r
+ WHERE r.reference_transaction_id = ?
+   AND r.kind IN (?, ?) AND r.status = ?`;
 
 // The outer lookup matches wager_transactions_settlement_reference_idx and the inner one
 // wager_transactions_single_reversal_key. An aggregate without GROUP BY always returns one row.
@@ -136,18 +146,23 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     return this.findOne({ providerId, externalTransactionId });
   }
 
-  async hasProcessedReversal(referenceTransactionId: string): Promise<boolean> {
+  async findReversalState(referenceTransactionId: string): Promise<ReversalState> {
     if (!isUuid(referenceTransactionId)) {
-      return false;
+      return 'NONE';
     }
     const em = this.runner.entityManager();
-    // The partial unique index holds at most one matching row, so this count is 0 or 1.
-    const count = await em.count(WagerTransactionRecord, {
+    const [row] = await em.execute<{ undone: boolean }[]>(REVERSAL_STATE_SQL, [
+      WagerTransactionKind.Rollback,
+      WagerTransactionStatus.Processed,
       referenceTransactionId,
-      kind: { $in: REVERSAL_KINDS },
-      status: WagerTransactionStatus.Processed,
-    });
-    return count > 0;
+      WagerTransactionKind.Refund,
+      WagerTransactionKind.Rollback,
+      WagerTransactionStatus.Processed,
+    ]);
+    if (row === undefined) {
+      return 'NONE';
+    }
+    return row.undone ? 'UNDONE' : 'STANDING';
   }
 
   async findUnreversedSettlements(betTransactionId: string): Promise<UnreversedSettlements> {
