@@ -2,7 +2,7 @@
 
 Processador distribuído de apostas (wagering), construído para o desafio técnico de Backend da Jungle Gaming. O enunciado completo está em [`docs/CHALLENGE.md`](docs/CHALLENGE.md).
 
-Hoje o repositório contém a aplicação NestJS (configuração validada, logs estruturados, health checks, migrations reversíveis, Docker Compose e CI), o modelo de domínio, a persistência (schema do PostgreSQL, repositórios e estratégia transacional), os casos de uso e a API HTTP (carteiras, transações com `Idempotency-Key`, ledger e reconciliação) e a mensageria: um consumidor da fila SQS de transações, um publisher da outbox para a fila de eventos e um worker que reprocessa as transações que esperam uma referência. Os três rodam em toda instância, junto com a API. Ainda não há `/metrics` (as métricas são contadas em memória), autenticação real, teste de carga nem provas com várias instâncias em processos separados.
+Hoje o repositório contém a aplicação NestJS (configuração validada, logs estruturados, health checks, migrations reversíveis, Docker Compose e CI), o modelo de domínio, a persistência (schema do PostgreSQL, repositórios e estratégia transacional), os casos de uso e a API HTTP (carteiras, transações com `Idempotency-Key`, ledger e reconciliação) e a mensageria: um consumidor da fila SQS de transações, um publisher da outbox para a fila de eventos e um worker que reprocessa as transações que esperam uma referência. Os três rodam em toda instância, junto com a API. A correção com várias instâncias é provada com processos de verdade: três instâncias da aplicação sobre o mesmo banco e as mesmas filas, um processo morto por `SIGKILL` depois do commit e antes do ack, o publisher da outbox morto, o reinício com consistência final e, no Linux, o `SIGTERM` real (`bun run test:processes`). Ainda não há `/metrics` (as métricas são contadas em memória), autenticação real nem teste de carga.
 
 As decisões técnicas, as alternativas descartadas e as limitações estão em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -26,6 +26,28 @@ docker compose down -v
 As portas publicadas no host podem ser trocadas com `APP_HOST_PORT` (padrão 3000), `POSTGRES_HOST_PORT` (padrão 5432) e `SQS_HOST_PORT` (padrão 4566).
 
 `docker compose stop app` envia `SIGTERM`: o consumidor termina ou devolve à fila as mensagens em andamento, o publisher e o worker terminam a passada em curso, e só então a aplicação fecha o banco. O Compose espera até 30 s (`stop_grace_period`).
+
+### Três instâncias
+
+Para ver a mesma imagem rodando três vezes sobre o mesmo banco e as mesmas filas, suba também as réplicas do profile `replicas`:
+
+```bash
+docker compose --profile replicas up -d --build --wait
+```
+
+As três respondem em `localhost:3000` (`app`), `localhost:3001` (`app-2`) e `localhost:3002` (`app-3`); as portas do host podem ser trocadas com `APP_HOST_PORT`, `APP_2_HOST_PORT` e `APP_3_HOST_PORT`. Cada instância roda a API e os três workers. Para ver de qual container veio cada linha de log:
+
+```bash
+docker compose logs app app-2 app-3
+```
+
+Para derrubar, use o mesmo profile; sem ele, as réplicas continuam de pé:
+
+```bash
+docker compose --profile replicas down
+```
+
+O `docker compose up` sem o profile continua subindo só uma instância (`app`). Por que um profile e não `--scale`, e o que os testes provam com várias instâncias, está em "Várias instâncias e falhas, com processos" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Como verificar
 
@@ -116,6 +138,7 @@ Opções de `sqs:send-example`: `--wallet` e `--player` são obrigatórios; `--k
 | `bun run typecheck`        | Verifica os tipos com `tsc --noEmit`.                                                                  |
 | `bun run test`             | Testes unitários (`src/**/*.spec.ts`), sem infraestrutura.                                             |
 | `bun run test:integration` | Testes de integração (`test/integration`), exigem a infraestrutura rodando.                            |
+| `bun run test:processes`   | Testes com processos de verdade (`test/processes`), exigem PostgreSQL e SQS rodando.                   |
 | `bun run check`            | Lint, typecheck e testes unitários em sequência.                                                       |
 | `bun run db:migrate`       | Aplica as migrations pendentes.                                                                        |
 | `bun run db:rollback`      | Reverte a última migration aplicada.                                                                   |
@@ -149,6 +172,17 @@ bun run test:integration
 ```
 
 Os testes de integração usam as portas publicadas do Compose (`POSTGRES_HOST_PORT` e `SQS_HOST_PORT`, se definidas). Os testes de persistência, de casos de uso, de API e de mensageria criam um banco próprio para cada arquivo de teste (`wagering_test_...`), aplicam as migrations nele e o apagam no fim, então o usuário do banco precisa poder criar bancos (o do Compose pode) e o banco `wagering` não é alterado por eles. Os que usam o SQS criam filas próprias, com nome único, e as removem ao final: não tocam nas filas do projeto.
+
+Com processos de verdade, várias instâncias da aplicação sobre o mesmo banco e as mesmas filas:
+
+```bash
+bun run infra:up
+bun run test:processes
+```
+
+Os testes de `test/processes` sobem a aplicação real em processos separados (três ao mesmo tempo, em vários cenários), matam processos com `SIGKILL` em pontos escolhidos (depois do commit e antes do ack, com o lote de eventos preso) e conferem que as carteiras terminam iguais ao ledger. Exigem só o PostgreSQL e o SQS do Compose no ar (`bun run infra:up`): cada arquivo cria o seu banco e as suas filas, como os de integração, e os apaga ao final. Não rode `bun run test:processes` junto com `bun run test:integration` na mesma máquina: três instâncias abrem até 60 conexões (20 de pool cada), o que, com as dos testes, fica perto do limite de 100 do PostgreSQL. A execução inteira leva cerca de 39 s no Windows (20 testes em 6 arquivos, medidos duas vezes seguidas).
+
+O `SIGTERM` gracioso só é testado no Linux (o CI): no Windows o Bun encerra o processo filho na hora, e esses testes aparecem como pulados. Para ver o encerramento gracioso numa máquina Windows, use o Compose (`docker compose stop app`). Como cada teste funciona, o que prova e o que não cobre está em "Várias instâncias e falhas, com processos" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Variáveis de ambiente
 
@@ -201,7 +235,8 @@ src/
     health/                  endpoints /health/live e /health/ready
 migrations/                  migrations escritas à mão em SQL (up e down)
 test/integration/            testes contra PostgreSQL e SQS reais
+test/processes/              testes com várias instâncias da aplicação em processos separados, mortes por SIGKILL e SIGTERM real
 docs/CHALLENGE.md            enunciado do desafio
 Dockerfile, docker-compose.yml, biome.json, tsconfig.json, .env.example
-.github/workflows/ci.yml     lint, typecheck, testes unitários e de integração
+.github/workflows/ci.yml     lint, typecheck, testes unitários, de integração e de processos, e as réplicas do Compose
 ```
