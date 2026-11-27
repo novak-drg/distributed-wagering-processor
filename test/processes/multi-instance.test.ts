@@ -13,6 +13,7 @@ import {
   type WalletView,
 } from '../integration/api/support.ts';
 import { newId } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import type { SqsCall } from '../integration/support/proxies.ts';
 import { wagerMessage } from '../integration/support/wager-messages.ts';
@@ -122,8 +123,11 @@ async function openWalletOn(
   finalBalance: string,
   expectations: ScenarioExpectations,
 ): Promise<WalletView> {
+  const playerId = `player-${newId()}`;
+  markSensitiveText(playerId);
+  markSensitiveAmount(balance, finalBalance);
   const response = await env.api(instance).post('/wallets', {
-    playerId: `player-${newId()}`,
+    playerId,
     initialBalance: money(balance),
   });
   expect(response.status).toBe(201);

@@ -3,6 +3,7 @@ import { SendMessageBatchCommand } from '@aws-sdk/client-sqs';
 import { WAGER_TRANSACTIONS_CONSUMER } from '../../src/wagering/messaging/wager-transaction-message.handler.ts';
 import type { LogRecord } from '../integration/support/app-factory.ts';
 import { newId } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import type {
   HeldCall,
@@ -149,8 +150,11 @@ async function killAtOnce(instance: Instance, taken: Taken): Promise<void> {
 }
 
 async function openWalletThrough(instance: Instance, balance: string): Promise<WalletRef> {
+  const playerId = `player-${newId()}`;
+  markSensitiveText(playerId);
+  markSensitiveAmount(balance);
   const response = await env.api(instance.name).post('/wallets', {
-    playerId: `player-${newId()}`,
+    playerId,
     initialBalance: { amount: balance, currency: CURRENCY },
   });
   expect(response.status).toBe(201);

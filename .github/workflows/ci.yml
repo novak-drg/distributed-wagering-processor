@@ -75,6 +75,13 @@ jobs:
             echo "GET :${port}/health/ready -> ${status}"
             test "${status}" = "200"
           done
+      - name: Metrics format checked by promtool
+        run: |
+          for port in 3000 3001 3002; do
+            curl -sf "http://localhost:${port}/metrics" -o "metrics-${port}.txt"
+            test -s "metrics-${port}.txt"
+            docker run --rm -i --entrypoint promtool prom/prometheus:v3.16.0 check metrics < "metrics-${port}.txt"
+          done
       - name: Compose logs
         if: failure()
         run: docker compose --profile replicas logs --no-color
