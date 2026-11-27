@@ -53,6 +53,9 @@ const FAILURE_BY_MESSAGE: ReadonlyMap<string, TransientFailure> = new Map([
     'Client has encountered a connection error and is not queryable',
     { reason: 'CONNECTION', code: 'CONNECTION_LOST' },
   ],
+  // pg: no answer within query_timeout, with the connection still open (the server or the network
+  // went silent). A plain Error, or a DriverException when it failed a statement of a transaction.
+  ['Query read timeout', { reason: 'CONNECTION', code: 'QUERY_TIMEOUT' }],
 ]);
 
 function codeOf(error: Error): string | undefined {

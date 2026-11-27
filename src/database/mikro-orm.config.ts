@@ -23,7 +23,24 @@ export const POOL_MAX_CONNECTIONS = 20;
  */
 export const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
 
-export function buildMikroOrmOptions(config: AppConfig) {
+/**
+ * How long `pg` waits for the answer to one query before it fails it with "Query read timeout",
+ * so a server or network that goes silent without closing the connection cannot hang a caller.
+ * Above the statement timeout of a transaction (15 s), so a slow statement still fails on the
+ * server as STATEMENT_TIMEOUT first. A transaction caught by it fails after twice this time: the
+ * query, then its ROLLBACK.
+ */
+export const QUERY_TIMEOUT_MS = 20_000;
+
+/** Idle time before TCP keepalive probes a pooled connection the network may have dropped. */
+export const KEEPALIVE_INITIAL_DELAY_MS = 10_000;
+
+export interface MikroOrmOptionsOverrides {
+  /** Replaces QUERY_TIMEOUT_MS, for tests that wait for it. */
+  readonly queryTimeoutMs?: number;
+}
+
+export function buildMikroOrmOptions(config: AppConfig, overrides: MikroOrmOptionsOverrides = {}) {
   return defineConfig({
     driver: PostgreSqlDriver,
     host: config.database.host,
@@ -34,8 +51,14 @@ export function buildMikroOrmOptions(config: AppConfig) {
     // A wrong DATABASE_NAME must fail, not silently create an empty database on connect.
     ensureDatabase: false,
     pool: { max: POOL_MAX_CONNECTIONS },
-    // Merged into the options of the `pg` Pool; MikroORM's own pool settings have no wait timeout.
-    driverOptions: { connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS },
+    // Merged into the options of the `pg` Pool (pg 8.23: lib/connection-parameters.js and
+    // lib/client.js read these names); MikroORM's own pool settings have no wait timeout.
+    driverOptions: {
+      connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS,
+      query_timeout: overrides.queryTimeoutMs ?? QUERY_TIMEOUT_MS,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: KEEPALIVE_INITIAL_DELAY_MS,
+    },
     entities: [
       WalletRecord,
       WalletLedgerEntryRecord,

@@ -72,6 +72,7 @@ const MESSAGE_ROWS: ReadonlyArray<readonly [string, TransientFailureReason, stri
     'CONNECTION',
     'CONNECTION_LOST',
   ],
+  ['Query read timeout', 'CONNECTION', 'QUERY_TIMEOUT'],
 ];
 
 describe('classifyTransientFailure by SQLSTATE', () => {
