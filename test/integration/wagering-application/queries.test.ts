@@ -6,11 +6,19 @@ import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transac
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
-import { command, createHarness, newWallet, PROVIDER } from './support.ts';
+import {
+  command,
+  createHarness,
+  expectWalletIntact,
+  newWallet,
+  PROVIDER,
+  type WalletRef,
+} from './support.ts';
 
 // WagerTransactionQueries over the real repository: each read in its own runner transaction.
 
 let db: TestDatabase;
+let wallet: WalletRef;
 let queries: WagerTransactionQueriesService;
 let runs = 0;
 let bet: WagerTransaction;
@@ -30,7 +38,7 @@ beforeAll(async () => {
   );
 
   const harness = createHarness(db);
-  const wallet = await newWallet(db, '100.00');
+  wallet = await newWallet(db, '100.00');
   const context = { correlationId: 'correlation-queries' };
   const placed = await harness.useCase.execute(command(wallet), context);
   if (placed.type !== 'RESULT') {
@@ -132,5 +140,11 @@ describe('byProviderAndExternalId', () => {
     );
 
     expect(value).toBeUndefined();
+  });
+});
+
+describe('the wallet behind the transactions', () => {
+  it('has a stored balance that matches its ledger', async () => {
+    await expectWalletIntact(db, wallet.id);
   });
 });
