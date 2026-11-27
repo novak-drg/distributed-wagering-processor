@@ -39,6 +39,14 @@ const LOCK_WAIT_THRESHOLDS_SECONDS = [0.005, 0.05, 0.5, 2.5] as const;
 
 const LOCK_WAIT_LABEL = 'espera por trava medida na instância (inclui fila do laço de eventos)';
 
+/**
+ * Events of a window above which the emulator's send cost is a sizeable part of their outbox lag:
+ * MiniStack rebuilds the queue's deduplication cache on every send, about 6 ms per batch of 10
+ * once some 5 000 messages were sent to it.
+ */
+const EMULATOR_BOUND_EVENTS = 5_000;
+const EMULATOR_BOUND = 'inclui o limite do emulador';
+
 const SCENARIO_LABELS: Readonly<Record<ScenarioName, string>> = {
   distinct: 'carteiras distintas (distinct)',
   hot: 'carteira quente (hot)',
@@ -134,6 +142,20 @@ function errorRateCell(rep: RepetitionReport): string {
     return percent(rep.errorRate);
   }
   return rep.latency?.count === 0 ? NO_SAMPLE : NOT_MEASURED;
+}
+
+/** Whether the repetition's window had enough events for the emulator to bound their lag. */
+const emulatorBound = (rep: RepetitionReport): boolean =>
+  isNumber(rep.outbox.lag?.count) && rep.outbox.lag.count > EMULATOR_BOUND_EVENTS;
+
+/** How long recreating the events queue before the repetition took. */
+function recreateCell(rep: RepetitionReport): string {
+  if (rep.eventsQueueRecreateMs === undefined) {
+    return `${NOT_APPLICABLE} (primeira do grupo)`;
+  }
+  return isNumber(rep.eventsQueueRecreateMs)
+    ? decimal(rep.eventsQueueRecreateMs, 1)
+    : 'não recriada (havia evento sem publicar)';
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,6 +385,7 @@ function methodology(report: LoadReport): string[] {
   lines.push(
     `- **Conflitos de concorrência:** com trava pessimista, o conflito normal é espera, não erro. O relatório mostra três formas: conflito que virou falha (\`transient_failures_total\` por motivo, somado entre as instâncias, e os 503 do cliente); conflito que virou espera (\`wallet_lock_wait_seconds\`, ${LOCK_WAIT_LABEL}: contagem, média, fração acima de 5 ms, 50 ms, 500 ms e 2,5 s e quantis); e deadlocks no banco (\`pg_stat_database.deadlocks\`, aproximado por repetição e exato na conferência final). A espera por uma conexão do pool não aparece em nenhuma métrica: a latência do cliente a soma à espera pela trava. Em \`distinct\` não há disputa por construção: o que aparece lá é o piso do instrumento, que serve de linha de base para a carteira quente.`,
     '- **Outbox lag:** exato, pelo banco: `published_at − occurred_at` de cada evento ocorrido na janela, lido depois de o sistema ficar quieto (os dois instantes são gravados pelas instâncias, no mesmo relógio). O esvaziamento é contado do fim da janela (na fila, da última mensagem aplicada) até não restar evento sem publicar; no HTTP inclui o tempo até o último pedido em voo terminar. Os gauges `outbox_pending_messages` e `outbox_oldest_pending_age_seconds` são lidos do `/metrics` de uma instância a cada segundo (são globais: não se somam entre instâncias); o "máximo" é o das leituras, não o de todo instante. Quando os pendentes crescem do começo ao fim da janela, o bloco avisa que o publisher não acompanhou a escrita: nesse regime o lag depende da duração da janela.',
+    `- **Fila de eventos e o emulador:** a cada envio para uma fila FIFO, o MiniStack reconstrói o cache de deduplicação dos últimos 5 minutos (uma entrada por mensagem enviada, consumida ou não), então um envio fica mais lento a cada mensagem enviada há pouco à fila: um lote de 10 levou 2,6 ms numa fila nova, 28 ms depois de 20 mil enviadas e 110 ms depois de 40 mil. Por isso a execução recria a fila de eventos do grupo entre as repetições, quando toda a outbox já foi publicada, para que uma repetição não deixe a seguinte mais lenta; nada consome essa fila na execução, e os eventos são conferidos pela tabela \`outbox_messages\`. O tempo de cada recriação está na tabela da outbox do bloco. Dentro de uma repetição, com escrita alta, o lag da outbox continua limitado em parte pelo emulador: as linhas de lag de uma repetição com mais de ${EMULATOR_BOUND_EVENTS} eventos na janela dizem "${EMULATOR_BOUND}".`,
     '- **Quantis de histograma são aproximados:** o histograma só guarda contagens por faixa (bucket); o quantil é o menor limite de faixa sob o qual cai a fração pedida, ou seja, um limite superior (`≤`). Vale para a espera de trava, o lag de publicação e o tempo de tratamento por mensagem. O lag de publicação pelo histograma só é mostrado quando conta os mesmos eventos do lag exato.',
     '- **CPU:** do host (`os.cpus()`) e de cada instância (tempo de processador do processo: `Get-Process` no Windows, `/proc/<pid>/stat` no Linux) entre uma leitura no início e outra no fim da janela (na fila, antes do primeiro envio e depois da última mensagem aplicada), em % de um núcleo e % da máquina; a leitura no Windows abre um processo do PowerShell, que leva uma fração de segundo e entra na CPU do host.',
   );
@@ -445,7 +468,7 @@ function summarySection(report: LoadReport): string[] {
       isQueue ? NOT_APPLICABLE : block.repetitions.length === 0 ? NOT_MEASURED : String(total503),
       totalOf(block, (rep) => rep.transientFailures.LOCK_TIMEOUT ?? 0),
       deadlocksTotal(block),
-      spreadCell(block.outboxLagP99, 0, empty, single),
+      `${spreadCell(block.outboxLagP99, 0, empty, single)}${block.repetitions.some(emulatorBound) ? ` (${EMULATOR_BOUND})` : ''}`,
       spreadCell(
         spreadOfNumbers(block.repetitions.map((rep) => rep.outbox.drainMs)),
         0,
@@ -810,6 +833,8 @@ function outboxTables(block: BlockReport): string[] {
       'p99 (ms)',
       'Máximo (ms)',
       'Esvaziamento (ms)',
+      'Fila de eventos recriada antes (ms)',
+      'Observação',
     ],
     block.repetitions.map((rep) => [
       String(rep.repetition),
@@ -819,6 +844,8 @@ function outboxTables(block: BlockReport): string[] {
       latencyCell(rep.outbox.lag, 'p99'),
       latencyCell(rep.outbox.lag, 'max'),
       fixed(rep.outbox.drainMs, 0),
+      recreateCell(rep),
+      emulatorBound(rep) ? EMULATOR_BOUND : NOT_APPLICABLE,
     ]),
   );
   const gauges = table(

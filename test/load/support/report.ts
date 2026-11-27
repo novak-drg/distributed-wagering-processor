@@ -32,6 +32,11 @@ export interface OutboxGaugeSample {
 
 export interface RepetitionReport {
   readonly repetition: number;
+  /**
+   * Milliseconds it took to recreate the group's events queue before this repetition; NaN when it
+   * was left as it was because an outbox row was unpublished; absent for the group's first.
+   */
+  readonly eventsQueueRecreateMs?: number;
   readonly windowMs: number;
   /** HTTP: requests that finished inside the window ÷ its duration. Queue: messages applied per second. */
   readonly throughputPerSecond: number;

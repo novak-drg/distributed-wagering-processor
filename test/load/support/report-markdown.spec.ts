@@ -782,4 +782,62 @@ describe('renderMarkdown: what each number counts', () => {
     expect(markdown).toContain('| Repetição | Host | load-instance-1 | load-instance-2 |');
     expect(markdown).toContain('| 1 | 400,0 / 12,5 | 150,0 / 4,7 | não medido |');
   });
+
+  it('says why the events queue is recreated and that the emulator still bounds a busy window', () => {
+    const markdown = renderMarkdown(passingReport);
+
+    expect(markdown).toContain('reconstrói o cache de deduplicação dos últimos 5 minutos');
+    expect(markdown).toContain('2,6 ms numa fila nova, 28 ms depois de 20 mil enviadas e 110 ms');
+    expect(markdown).toContain('recria a fila de eventos do grupo entre as repetições');
+    expect(markdown).toContain(
+      'mais de 5000 eventos na janela dizem "inclui o limite do emulador"',
+    );
+  });
+
+  it('marks the lag of a window with more than 5000 events as bounded by the emulator', () => {
+    const busy = repetition({ outbox: { ...repetition().outbox, lag: latency(5001, 250) } });
+    const quiet = repetition({
+      repetition: 2,
+      outbox: { ...repetition().outbox, lag: latency(5000, 250) },
+    });
+    const markdown = one(
+      blockReport({ scenario: 'distinct', instances: 3, concurrency: 64, repetitions: [busy] }),
+    );
+    const calm = one(
+      blockReport({ scenario: 'distinct', instances: 3, concurrency: 64, repetitions: [quiet] }),
+    );
+
+    const summary = (text: string) =>
+      text.split('\n').find((line) => line.startsWith('| 1 | distinct |'));
+    expect(summary(markdown)).toContain('| 750 (inclui o limite do emulador) |');
+    expect(markdown).toContain('| 1 | 5001 | 250,00 | 500,00 | 750,00 | 1000,00 | 1200 |');
+    expect(markdown).toMatch(/\| 1 \| 5001 \|[^\n]*\| inclui o limite do emulador \|/);
+    expect(summary(calm)).toContain('| 750 |');
+    expect(calm).not.toMatch(/\| 2 \| 5000 \|[^\n]*inclui o limite do emulador/);
+  });
+
+  it('shows how long recreating the events queue took before each repetition', () => {
+    const block = blockReport({
+      scenario: 'distinct',
+      instances: 3,
+      concurrency: 64,
+      repetitions: [
+        repetition(),
+        repetition({ repetition: 2, eventsQueueRecreateMs: 5.14 }),
+        repetition({ repetition: 3, eventsQueueRecreateMs: Number.NaN }),
+      ],
+    });
+    const markdown = one(block);
+    const readBack = renderMarkdown(
+      JSON.parse(JSON.stringify(report([block], finalChecks))) as LoadReport,
+    );
+
+    expect(markdown).toContain('Fila de eventos recriada antes (ms)');
+    expect(markdown).toMatch(/\| 1 \| 12998 \|[^\n]*\| — \(primeira do grupo\) \|/);
+    expect(markdown).toMatch(/\| 2 \| 12998 \|[^\n]*\| 5,1 \|/);
+    expect(markdown).toMatch(
+      /\| 3 \| 12998 \|[^\n]*\| não recriada \(havia evento sem publicar\) \|/,
+    );
+    expect(readBack).toBe(markdown);
+  });
 });

@@ -17,6 +17,7 @@ import {
   USAGE,
 } from './support/args.ts';
 import { collectEnvironment } from './support/environment.ts';
+import { freshEventsQueue } from './support/events-queue.ts';
 import {
   killAllLoadInstances,
   type LoadInstance,
@@ -45,7 +46,8 @@ import { finalChecks } from './support/verify.ts';
 //
 // Each group gets new queues: a long poll an instance of the previous group left open when it was
 // killed keeps being served by the broker, which hands it messages that then stay invisible for
-// the whole visibility timeout. Queues nobody polled before cannot have such a reader.
+// the whole visibility timeout. Queues nobody polled before cannot have such a reader. Between the
+// repetitions of a group its events queue is recreated (support/events-queue.ts).
 
 /** The redrive limit of the Compose setup, for the run's queues and its instances alike. */
 const MAX_RECEIVE_COUNT = 10;
@@ -142,17 +144,33 @@ function blockLine(block: BlockReport): string {
   );
 }
 
+/** How many repetitions the instance group running now has started. */
+interface GroupProgress {
+  repetitionsStarted: number;
+}
+
 async function runBlock(
   context: ScenarioContext,
   block: PlannedBlock,
   options: LoadOptions,
+  group: GroupProgress,
 ): Promise<BlockReport> {
   const scenario = SCENARIOS[block.scenario];
   const repetitions: RepetitionReport[] = [];
   let failure: string | undefined;
   for (let repetition = 1; repetition <= options.repetitions; repetition += 1) {
     try {
-      repetitions.push(await scenario.runRepetition(context, block.concurrency, repetition));
+      // The group's queues are new for its first repetition; before every later one the events
+      // queue is recreated, so what earlier repetitions sent to it does not slow this one.
+      const recreateMs =
+        group.repetitionsStarted === 0
+          ? undefined
+          : await freshEventsQueue(context.db, context.queues);
+      group.repetitionsStarted += 1;
+      const report = await scenario.runRepetition(context, block.concurrency, repetition);
+      repetitions.push(
+        recreateMs === undefined ? report : { ...report, eventsQueueRecreateMs: recreateMs },
+      );
     } catch (error) {
       failure = `repetition ${repetition}: ${describeFailure(error)}`;
       break;
@@ -225,8 +243,9 @@ async function run(options: LoadOptions): Promise<number> {
       apis: instances.map((instance) => new ApiClient(instance.baseUrl)),
       options,
     };
+    const progress: GroupProgress = { repetitionsStarted: 0 };
     for (const block of groupBlocks) {
-      const report = await runBlock(context, block, options);
+      const report = await runBlock(context, block, options, progress);
       blocks.push(report);
       console.log(blockLine(report));
     }
