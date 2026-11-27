@@ -23,6 +23,23 @@ x-app: &app
     SQS_EVENTS_QUEUE_NAME: wager-events.fifo
     SQS_MAX_RECEIVE_COUNT: "10"
 
+x-instance: &instance
+  <<: *app
+  depends_on:
+    setup:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  healthcheck:
+    test:
+      - CMD
+      - bun
+      - -e
+      - "fetch('http://localhost:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+
 services:
   postgres:
     image: postgres:17.12-alpine
@@ -73,23 +90,23 @@ services:
         condition: service_healthy
 
   app:
-    <<: *app
-    depends_on:
-      setup:
-        condition: service_completed_successfully
+    <<: *instance
     ports:
       - "${APP_HOST_PORT:-3000}:3000"
-    stop_grace_period: 30s
-    healthcheck:
-      test:
-        - CMD
-        - bun
-        - -e
-        - "fetch('http://localhost:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
+
+  # Two more replicas of the same image, for the multi-instance demonstration:
+  # docker compose --profile replicas up -d --build --wait
+  app-2:
+    <<: *instance
+    profiles: [replicas]
+    ports:
+      - "${APP_2_HOST_PORT:-3001}:3000"
+
+  app-3:
+    <<: *instance
+    profiles: [replicas]
+    ports:
+      - "${APP_3_HOST_PORT:-3002}:3000"
 
 volumes:
   postgres-data:

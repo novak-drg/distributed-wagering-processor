@@ -28,7 +28,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       NODE_ENV: test
       PORT: "3000"
@@ -59,15 +59,25 @@ jobs:
         run: bun run setup
       - name: Integration tests
         run: bun run test:integration
+      - name: Process tests
+        run: bun run test:processes
       - name: Full stack from a clean compose up
         run: |
           docker compose up -d --build --wait
           status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health/ready)
           echo "GET /health/ready -> ${status}"
           test "${status}" = "200"
+      - name: Replicas from the replicas profile
+        run: |
+          docker compose --profile replicas up -d --wait app-2 app-3
+          for port in 3001 3002; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${port}/health/ready")
+            echo "GET :${port}/health/ready -> ${status}"
+            test "${status}" = "200"
+          done
       - name: Compose logs
         if: failure()
-        run: docker compose logs --no-color
+        run: docker compose --profile replicas logs --no-color
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile replicas down -v
