@@ -1,0 +1,273 @@
+import { OutboxMessage } from '../../messaging/domain/outbox-message.ts';
+import type { OutboxRepository } from '../../messaging/domain/outbox-repository.ts';
+import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
+import type { Clock } from '../../shared/clock.ts';
+import { safeErrorFields } from '../../shared/error-fields.ts';
+import { TransientFailureError } from '../../shared/errors.ts';
+import type { IdGenerator } from '../../shared/id-generator.ts';
+import type { Metrics } from '../../shared/metrics.ts';
+import type { TransactionRunner } from '../../shared/transaction-runner.ts';
+import type { Wallet } from '../../wallet/domain/wallet.ts';
+import type { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
+import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
+import { FailureCode } from '../domain/failure-code.ts';
+import type { WagerTransaction } from '../domain/wager-transaction.ts';
+import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
+import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
+import type {
+  RetryPendingReferences,
+  RetryPendingReferencesOptions,
+  RetryPendingReferencesReport,
+} from './retry-pending-references.contract.ts';
+import { WagerTransactionSettlement } from './wager-transaction-settlement.ts';
+
+type Outcome = 'PROCESSED' | 'REJECTED' | 'RESCHEDULED' | 'FAILED' | 'SKIPPED';
+
+type OutcomeCounts = Omit<RetryPendingReferencesReport, 'examined'>;
+
+const COUNTED_AS: Readonly<Record<Outcome, keyof OutcomeCounts>> = {
+  PROCESSED: 'processed',
+  REJECTED: 'rejected',
+  RESCHEDULED: 'rescheduled',
+  FAILED: 'failed',
+  SKIPPED: 'skipped',
+};
+
+/** Which run of a resolution failed: the settlement, or the recovery that follows its failure. */
+type Step = 'SETTLE' | 'RECOVER';
+
+interface Resolution {
+  readonly outcome: Outcome;
+  /** The transaction as re-read under the wallet lock, with what this run changed. */
+  readonly transaction: WagerTransaction;
+}
+
+function assertPositiveInteger(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be an integer of at least 1`);
+  }
+}
+
+/**
+ * The scheduled retry of PENDING_REFERENCE transactions. Every candidate is settled in a SQL
+ * transaction of its own that first locks its wallet and re-reads the transaction under that lock,
+ * as the apply use case does: instances running at the same time queue on the lock, and the one
+ * that comes second finds the transaction decided or no longer due and skips it.
+ *
+ * A transient failure stops the pass with nothing written; the transaction is still due on the
+ * next pass and no attempt is counted. Any other failure is recovered in a new run under the same
+ * lock: the transaction waits one more backoff step, or at the retry limit becomes FAILED.
+ */
+export class RetryPendingReferencesUseCase implements RetryPendingReferences {
+  private readonly settlement: WagerTransactionSettlement;
+
+  constructor(
+    private readonly runner: TransactionRunner,
+    private readonly wallets: WalletRepository,
+    private readonly transactions: WagerTransactionRepository,
+    private readonly outbox: OutboxRepository,
+    private readonly clock: Clock,
+    private readonly ids: IdGenerator,
+    private readonly metrics: Metrics,
+    private readonly logger: ApplicationLogger,
+    private readonly options: RetryPendingReferencesOptions,
+  ) {
+    assertPositiveInteger(options.maxAttempts, 'maxAttempts');
+    assertPositiveInteger(options.batchSize, 'batchSize');
+    this.settlement = new WagerTransactionSettlement(transactions, ids);
+  }
+
+  async runOnce(): Promise<RetryPendingReferencesReport> {
+    let due: WagerTransaction[];
+    try {
+      due = await this.runner.run(() =>
+        this.transactions.findDuePendingReferences(this.clock.now(), this.options.batchSize),
+      );
+    } catch (error) {
+      this.throwIfTransient(error);
+      throw error;
+    }
+
+    const counts: { -readonly [K in keyof OutcomeCounts]: number } = {
+      processed: 0,
+      rejected: 0,
+      rescheduled: 0,
+      failed: 0,
+      skipped: 0,
+    };
+    // In sequence, oldest first: a transaction resolved here is committed before the next one,
+    // which may reference it, is read.
+    for (const candidate of due) {
+      const outcome = await this.resolve(candidate);
+      if (outcome !== undefined) {
+        counts[COUNTED_AS[outcome]] += 1;
+      }
+    }
+    // A candidate whose settlement and recovery both failed is examined but counted nowhere else.
+    return { examined: due.length, ...counts };
+  }
+
+  /** One candidate, from settlement to log line. Undefined when nothing could be recorded. */
+  private async resolve(candidate: WagerTransaction): Promise<Outcome | undefined> {
+    const startedAt = performance.now();
+    // One correlation id per resolution, shared by its events and its log lines.
+    const correlationId = this.ids.next();
+    let resolution: Resolution;
+    try {
+      resolution = await this.runner.run(() => this.settle(candidate, correlationId));
+    } catch (error) {
+      this.throwIfTransient(error);
+      this.logFailure(candidate, correlationId, 'SETTLE', error);
+      try {
+        resolution = await this.runner.run(() => this.recover(candidate));
+      } catch (recoveryError) {
+        this.throwIfTransient(recoveryError);
+        // The transaction is unchanged and still due: the next pass evaluates it again.
+        this.logFailure(candidate, correlationId, 'RECOVER', recoveryError);
+        return undefined;
+      }
+    }
+    this.record(resolution, correlationId, performance.now() - startedAt);
+    return resolution.outcome;
+  }
+
+  /** The body of a settlement run, in the statement order the schema demands. */
+  private async settle(candidate: WagerTransaction, correlationId: string): Promise<Resolution> {
+    const wallet = await this.lockWallet(candidate.walletId);
+    // Read right after the lock and shared by the transaction, the ledger entry and the events.
+    const now = this.clock.now();
+    const tx = await this.reread(candidate.id);
+    if (!tx.isReferenceRetryDue(now)) {
+      return { outcome: 'SKIPPED', transaction: tx };
+    }
+
+    const settlement = await this.settlement.settle(tx, wallet, now);
+    let entry: WalletLedgerEntry | undefined;
+    if (settlement.type === 'DECIDED') {
+      entry = settlement.entry;
+    } else if (tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)) {
+      tx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
+    } else {
+      tx.scheduleReferenceRetry(now);
+      await this.transactions.update(tx);
+      // WagerTransactionPendingReference went out when the wait started; a retry publishes nothing.
+      return { outcome: 'RESCHEDULED', transaction: tx };
+    }
+
+    // The transaction is PROCESSED before its ledger entry is written: the ledger trigger checks it.
+    await this.transactions.update(tx);
+    if (entry !== undefined) {
+      await this.wallets.applyMovement(wallet, entry);
+    }
+    await this.outbox.insertAll(
+      this.settlement
+        .eventsOf(tx, wallet, entry, { correlationId }, now)
+        .map((event) => OutboxMessage.enqueue(event)),
+    );
+    const outcome = tx.status === WagerTransactionStatus.Processed ? 'PROCESSED' : 'REJECTED';
+    return { outcome, transaction: tx };
+  }
+
+  /**
+   * After a settlement failed with an error a retry of the run would not fix: under the same lock,
+   * a transaction still due waits one more step, or fails at the limit. FAILED has no event.
+   */
+  private async recover(candidate: WagerTransaction): Promise<Resolution> {
+    await this.lockWallet(candidate.walletId);
+    const now = this.clock.now();
+    const tx = await this.reread(candidate.id);
+    if (!tx.isReferenceRetryDue(now)) {
+      return { outcome: 'SKIPPED', transaction: tx };
+    }
+    if (tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)) {
+      tx.fail(FailureCode.InfrastructureFailure, now);
+      await this.transactions.update(tx);
+      return { outcome: 'FAILED', transaction: tx };
+    }
+    tx.scheduleReferenceRetry(now);
+    await this.transactions.update(tx);
+    return { outcome: 'RESCHEDULED', transaction: tx };
+  }
+
+  /** The wallet lock, taken before anything is read or written about the transaction. */
+  private async lockWallet(walletId: string): Promise<Wallet> {
+    const wallet = await this.wallets.lockById(walletId);
+    if (wallet === undefined) {
+      // The foreign key keeps the wallet of a stored transaction, and wallets are never deleted.
+      throw new Error('the wallet of a waiting transaction does not exist');
+    }
+    return wallet;
+  }
+
+  /** The committed state of the transaction, read under the wallet lock. */
+  private async reread(id: string): Promise<WagerTransaction> {
+    const tx = await this.transactions.findById(id);
+    if (tx === undefined) {
+      // Wager transactions are never deleted.
+      throw new Error('a waiting transaction no longer exists');
+    }
+    return tx;
+  }
+
+  /** Counts a transient failure and rethrows it: the pass stops and the loop backs off. */
+  private throwIfTransient(error: unknown): void {
+    if (error instanceof TransientFailureError) {
+      this.metrics.increment('transient_failures_total', { reason: error.reason });
+      throw error;
+    }
+  }
+
+  /** One log line and the metrics of a committed resolution. No playerId, amount or balance. */
+  private record(resolution: Resolution, correlationId: string, durationMs: number): void {
+    const { outcome, transaction: tx } = resolution;
+    const fields: LogFields = {
+      ...this.identity(tx, correlationId),
+      outcome,
+      status: tx.status,
+      ...(tx.failureCode === undefined ? {} : { failureCode: tx.failureCode }),
+      attempts: tx.attempts,
+      durationMs,
+    };
+    switch (outcome) {
+      case 'PROCESSED':
+      case 'REJECTED':
+        this.metrics.increment('pending_references_resolved_total', { status: tx.status });
+        this.logger.info(fields, 'pending reference handled');
+        return;
+      case 'FAILED':
+        this.metrics.increment('pending_references_resolved_total', { status: tx.status });
+        this.logger.error(fields, 'pending reference handled');
+        return;
+      case 'RESCHEDULED':
+        this.metrics.increment('pending_reference_retries_total');
+        this.logger.info(fields, 'pending reference handled');
+        return;
+      case 'SKIPPED':
+        this.logger.debug(fields, 'pending reference handled');
+        return;
+    }
+  }
+
+  private logFailure(
+    candidate: WagerTransaction,
+    correlationId: string,
+    step: Step,
+    error: unknown,
+  ): void {
+    this.logger.error(
+      { ...this.identity(candidate, correlationId), step, ...safeErrorFields(error) },
+      'pending reference resolution failed',
+    );
+  }
+
+  private identity(tx: WagerTransaction, correlationId: string): LogFields {
+    return {
+      correlationId,
+      transactionId: tx.id,
+      walletId: tx.walletId,
+      providerId: tx.providerId,
+      externalTransactionId: tx.externalTransactionId,
+      kind: tx.kind,
+    };
+  }
+}
