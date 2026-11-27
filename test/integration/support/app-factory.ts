@@ -115,7 +115,12 @@ export async function startApp(
   const logs = options.logs ?? new LogCapture();
   let builder = Test.createTestingModule({ imports: [AppModule.forRoot(config)] })
     .overrideProvider(LOGGER)
-    .useValue(createLogger({ logLevel: 'debug', serviceName: config.serviceName }, logs));
+    .useValue(
+      createLogger(
+        { logLevel: 'debug', serviceName: config.serviceName, tracing: config.tracing },
+        logs,
+      ),
+    );
   if (options.transactionRunnerOptions !== undefined) {
     builder = builder
       .overrideProvider(TRANSACTION_RUNNER_OPTIONS)
