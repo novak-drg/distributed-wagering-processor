@@ -7,7 +7,7 @@ import {
   POOL_MAX_CONNECTIONS,
 } from '../database/mikro-orm.config.ts';
 import { TimeoutClosingClient } from '../database/timeout-closing-client.ts';
-import { Money } from '../shared/money.ts';
+import { MoneySum } from '../shared/money-sum.ts';
 import { checkLedgerBooks } from '../wallet/application/check-ledger-books.ts';
 import type { CurrencyBooks, LedgerBooks } from '../wallet/domain/ledger-books.ts';
 import {
@@ -22,8 +22,8 @@ import {
   ledgerCheckOutput,
 } from './check-ledger.ts';
 
-function money(amount: string, currency: string): Money {
-  return Money.from({ amount, currency });
+function money(amount: string, currency: string): MoneySum {
+  return MoneySum.from({ amount, currency });
 }
 
 function currencyBooks(
@@ -121,6 +121,34 @@ describe('ledgerCheckOutput', () => {
       storedBalancesMatch: false,
       balanced: false,
     });
+  });
+
+  it('prints totals beyond the range of Money exactly, as text', () => {
+    // Three wallets opened at 99999999999999999.99, then a BET of 25.00.
+    const books: LedgerBooks = {
+      currencies: [
+        currencyBooks(
+          'BRL',
+          ['299999999999999999.97', '25.00'],
+          '299999999999999999.97',
+          '25.00',
+          '299999999999999974.97',
+        ),
+      ],
+      unbalancedEntries: 0,
+    };
+
+    const output = ledgerCheckOutput(books, checkLedgerBooks(books));
+
+    expect(output.balanced).toBe(true);
+    expect(output.currencies[0]).toMatchObject({
+      wallets: { credits: '299999999999999999.97', debits: '25.00' },
+      accounts: { FUNDING: { credits: '0.00', debits: '299999999999999999.97' } },
+      storedBalances: '299999999999999974.97',
+      total: '0.00',
+      storedBalancesMatch: true,
+    });
+    expect(JSON.stringify(output)).not.toMatch(/:\s*-?\d+\.\d+[,}]/);
   });
 
   it('prints an empty database as balanced books without currencies', () => {
@@ -246,6 +274,28 @@ describe('checkLedger', () => {
 
     expect(await checkLedger(async () => closed, writers)).toBe(EXIT_CODES.balanced);
     expect(writers.outLines.map((line) => JSON.parse(line).balanced)).toEqual([true]);
+    expect(writers.errLines).toEqual([]);
+  });
+
+  it('prints the books and exits with 0 when totals beyond the range of Money close', async () => {
+    const writers = capture();
+    const large: LedgerBooks = {
+      currencies: [
+        currencyBooks(
+          'BRL',
+          ['199999999999999999.98', '0.00'],
+          '199999999999999999.98',
+          '0.00',
+          '199999999999999999.98',
+        ),
+      ],
+      unbalancedEntries: 0,
+    };
+
+    expect(await checkLedger(async () => large, writers)).toBe(EXIT_CODES.balanced);
+    expect(writers.outLines.map((line) => JSON.parse(line).currencies[0].storedBalances)).toEqual([
+      '199999999999999999.98',
+    ]);
     expect(writers.errLines).toEqual([]);
   });
 

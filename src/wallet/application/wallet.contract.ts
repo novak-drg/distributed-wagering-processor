@@ -1,4 +1,5 @@
 import type { Money } from '../../shared/money.ts';
+import type { MoneySum } from '../../shared/money-sum.ts';
 import type { Wallet } from '../domain/wallet.ts';
 import type { WalletLedgerEntry } from '../domain/wallet-ledger-entry.ts';
 
@@ -33,10 +34,13 @@ export interface WalletQueries {
 export interface ReconciliationReport {
   walletId: string;
   storedBalance: Money;
-  /** May be negative on a divergent wallet. */
-  calculatedBalance: Money;
-  /** Stored minus calculated; may be negative. */
-  difference: Money;
+  /**
+   * Credits minus debits of the ledger. A sum, not a balance: on a divergent wallet it may be
+   * negative or beyond the range of Money.
+   */
+  calculatedBalance: MoneySum;
+  /** Stored minus calculated; may be negative, and beyond the range of Money as well. */
+  difference: MoneySum;
   /** Zero difference and zero unbalanced entries. */
   consistent: boolean;
   checkedEntries: number;

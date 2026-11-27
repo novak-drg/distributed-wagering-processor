@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Money } from '../../../src/shared/money.ts';
+import { MoneySum } from '../../../src/shared/money-sum.ts';
 import type {
   CurrencyBooks,
   LedgerBooks,
@@ -11,7 +11,7 @@ import { doubleEntryResult } from './verify.ts';
 // The books verdict of the load test, from books built by hand. Reading the books from a database
 // is covered by the integration tests of the global check; the load run exercises the wiring.
 
-const money = (amount: string) => Money.from({ amount, currency: 'BRL' });
+const money = (amount: string) => MoneySum.from({ amount, currency: 'BRL' });
 const side = (credits: string, debits: string): SideTotals => ({
   credits: money(credits),
   debits: money(debits),

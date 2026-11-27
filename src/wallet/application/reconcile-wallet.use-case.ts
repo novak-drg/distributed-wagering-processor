@@ -1,5 +1,6 @@
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import type { Metrics } from '../../shared/metrics.ts';
+import { MoneySum } from '../../shared/money-sum.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { LedgerReader } from '../domain/ledger-reader.ts';
 import type { WalletRepository } from '../domain/wallet-repository.ts';
@@ -33,8 +34,10 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
         return { type: 'WALLET_NOT_FOUND' };
       }
       const summary = await this.ledger.summarize(wallet.id, wallet.currency);
+      // As sums: credits past the range of Money must not stop the report, and a tampered ledger
+      // must come out as a difference, however large.
       const calculatedBalance = summary.totalCredits.subtract(summary.totalDebits);
-      const difference = wallet.balance.subtract(calculatedBalance);
+      const difference = MoneySum.fromMoney(wallet.balance).subtract(calculatedBalance);
       return {
         type: 'RECONCILED',
         report: {

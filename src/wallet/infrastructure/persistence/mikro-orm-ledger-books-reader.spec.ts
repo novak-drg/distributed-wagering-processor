@@ -172,15 +172,45 @@ describe('ledgerBooksFromRows', () => {
     expect(() => ledgerBooksFromRows(rows)).toThrow(Error);
   });
 
-  it('refuses a sum above the range of Money', () => {
+  it('keeps every total beyond the range of Money exactly, to the cent', () => {
+    const books = ledgerBooksFromRows([
+      row({
+        part: 'WALLET',
+        currency: 'BRL',
+        direction: 'CREDIT',
+        total: '300000000000000024.97',
+      }),
+      row({ part: 'WALLET', currency: 'BRL', direction: 'DEBIT', total: '25.00' }),
+      row({
+        part: 'HOUSE',
+        currency: 'BRL',
+        account: 'FUNDING',
+        direction: 'DEBIT',
+        total: '299999999999999999.97',
+      }),
+      row({ part: 'BALANCES', currency: 'BRL', total: '299999999999999999.97' }),
+      unbalanced(0),
+    ]);
+
+    const [brl] = books.currencies;
+    const money = (amount: string) => ({ amount, currency: 'BRL' });
+    expect(amounts(brl?.wallets)).toEqual({
+      credits: money('300000000000000024.97'),
+      debits: money('25.00'),
+    });
+    expect(brl?.accounts.FUNDING.debits.toJSON()).toEqual(money('299999999999999999.97'));
+    expect(brl?.storedBalances.toJSON()).toEqual(money('299999999999999999.97'));
+  });
+
+  it.each([
+    ['in scientific notation', '1e20'],
+    ['with 1 decimal place', '1.5'],
+    ['that is not a number', 'NaN'],
+    ['that is empty', ''],
+  ])('fails loudly on a total %s instead of reading it', (_label, total) => {
     expect(() =>
       ledgerBooksFromRows([
-        row({
-          part: 'WALLET',
-          currency: 'BRL',
-          direction: 'CREDIT',
-          total: '100000000000000000.00',
-        }),
+        row({ part: 'WALLET', currency: 'BRL', direction: 'CREDIT', total }),
         unbalanced(0),
       ]),
     ).toThrow(InvalidMoneyError);

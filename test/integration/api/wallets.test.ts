@@ -479,6 +479,30 @@ describe('POST /wallets/:walletId/reconciliation', () => {
     secretAmounts(ctx, '900.31');
   });
 
+  it('answers 200 and consistent for a wallet at the maximum whose credits pass the maximum', async () => {
+    const max = '99999999999999999.99';
+    const wallet = await openWalletViaApi(ctx, max);
+    secretAmounts(ctx, '99999999999999974.99', '100000000000000024.99');
+    for (const kind of ['BET', 'WIN']) {
+      const response = await submit(ctx, bet(ctx, wallet, '25.00', { kind }));
+      expect(response.status).toBe(200);
+      expect(response.body.status).toBe('PROCESSED');
+    }
+
+    const response = await ctx.api.post(`/wallets/${wallet.id}/reconciliation`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      walletId: wallet.id,
+      storedBalance: money(max),
+      calculatedBalance: money(max),
+      difference: money('0.00'),
+      consistent: true,
+      checkedEntries: 3,
+      unbalancedEntries: 0,
+    } satisfies JsonBody);
+  });
+
   it('answers an unknown wallet with 404 WALLET_NOT_FOUND', async () => {
     for (const id of [newId(), 'not-a-uuid']) {
       const response = await ctx.api.post(`/wallets/${id}/reconciliation`);

@@ -4,7 +4,7 @@ import { type AppConfig, ConfigError, loadConfig } from '../config/env.schema.ts
 import { buildMikroOrmOptions } from '../database/mikro-orm.config.ts';
 import { MikroOrmTransactionRunner } from '../database/mikro-orm-transaction-runner.ts';
 import { safeErrorFields } from '../shared/error-fields.ts';
-import type { Money } from '../shared/money.ts';
+import type { MoneySum } from '../shared/money-sum.ts';
 import {
   checkLedgerBooks,
   type LedgerBooksCheck,
@@ -70,7 +70,7 @@ export interface LedgerCheckOutput {
   readonly currencies: readonly CurrencyOutput[];
 }
 
-const amountOf = (money: Money): string => money.toJSON().amount;
+const amountOf = (sum: MoneySum): string => sum.toJSON().amount;
 
 const sideOutput = (side: SideTotals): SideOutput => ({
   credits: amountOf(side.credits),

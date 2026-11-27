@@ -5,7 +5,7 @@ import { MikroORM } from '@mikro-orm/postgresql';
 import { buildMikroOrmOptions } from '../../../src/database/mikro-orm.config.ts';
 import { MikroOrmTransactionRunner } from '../../../src/database/mikro-orm-transaction-runner.ts';
 import { violatedConstraint } from '../../../src/database/persistence-errors.ts';
-import type { Money } from '../../../src/shared/money.ts';
+import type { MoneySum } from '../../../src/shared/money-sum.ts';
 import { checkLedgerBooks } from '../../../src/wallet/application/check-ledger-books.ts';
 import type { SideTotals } from '../../../src/wallet/domain/ledger-books.ts';
 import { SystemAccount } from '../../../src/wallet/domain/system-account.ts';
@@ -222,7 +222,7 @@ export interface CheckedBooks {
   currencies: CheckedCurrency[];
 }
 
-const textOf = (money: Money): string => money.toJSON().amount;
+const textOf = (sum: MoneySum): string => sum.toJSON().amount;
 const sideText = (side: SideTotals): SideText => ({
   credits: textOf(side.credits),
   debits: textOf(side.debits),

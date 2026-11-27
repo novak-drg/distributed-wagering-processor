@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { Money } from '../../../src/shared/money.ts';
+import { MoneySum } from '../../../src/shared/money-sum.ts';
 import type { LedgerSummary } from '../../../src/wallet/domain/ledger-reader.ts';
 import { SystemAccount } from '../../../src/wallet/domain/system-account.ts';
 import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
@@ -331,8 +332,32 @@ describe('MikroOrmLedgerReader.summarize', () => {
 
     const summary = await ledger.summarize(wallet.id, 'USD');
 
-    expect(summary.totalCredits.equals(Money.from({ amount: '3.00', currency: 'USD' }))).toBe(true);
-    expect(summary.totalDebits.equals(Money.zero('USD'))).toBe(true);
+    expect(summary.totalCredits.equals(MoneySum.from({ amount: '3.00', currency: 'USD' }))).toBe(
+      true,
+    );
+    expect(summary.totalDebits.equals(MoneySum.zero('USD'))).toBe(true);
+  });
+
+  it('sums credits beyond the range of Money exactly, and their difference is still the stored balance', async () => {
+    const max = '99999999999999999.99';
+    const { wallet } = await openWallet(db, { balance: max });
+    // Each entry and every balance fit Money; the credits of the wallet do not.
+    await applyAll(wallet.id, [
+      ['BET', '25.00'],
+      ['WIN', '25.00'],
+    ]);
+
+    const summary = await ledger.summarize(wallet.id, 'BRL');
+
+    expect(summaryOf(summary)).toEqual({
+      entryCount: 3,
+      totalCredits: { amount: '100000000000000024.99', currency: 'BRL' },
+      totalDebits: { amount: '25.00', currency: 'BRL' },
+      unbalancedEntries: 0,
+    });
+    expect(summary.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(max);
+    expect((await walletBalances(db, wallet.id)).stored).toBe(max);
+    await expectConsistent(wallet.id);
   });
 
   it.each(['not-a-uuid', '', "' OR 1=1 --"])(
