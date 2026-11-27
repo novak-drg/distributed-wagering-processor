@@ -7,6 +7,7 @@ import {
   isBoundedStorableText,
   moneySchema,
   parseWith,
+  validate,
   zodErrorDetails,
 } from './validation.ts';
 
@@ -176,6 +177,52 @@ describe('parseWith', () => {
 
   it('returns the parsed value when valid, leaving an absent optional field absent', () => {
     expect(parseWith(schema, { kind: 'WIN' })).toEqual({ kind: 'WIN' });
+  });
+});
+
+describe('validate', () => {
+  const schema = z.strictObject({
+    kind: z.enum(['BET', 'WIN']),
+    note: externalTextSchema.optional(),
+  });
+
+  it('returns the parsed value when valid', () => {
+    expect(validate(schema, { kind: 'WIN' })).toEqual({ success: true, data: { kind: 'WIN' } });
+  });
+
+  it('returns the same details parseWith throws, without throwing', () => {
+    const value = { kind: 'OPENING', note: null, extra: 1 };
+
+    const result = validate(schema, value);
+
+    expect(result).toEqual({
+      success: false,
+      details: validationError(() => parseWith(schema, value)).details,
+    });
+    expect(result.success === false && result.details).toEqual([
+      { field: 'kind', message: 'must be one of: BET, WIN' },
+      { field: 'note', message: 'must be a string' },
+      { field: 'extra', message: 'is not an allowed field' },
+    ]);
+  });
+
+  it('names the given root, or body by default, when the whole value is wrong', () => {
+    expect(validate(schema, 'text')).toEqual({
+      success: false,
+      details: [{ field: 'body', message: 'must be an object' }],
+    });
+    expect(validate(schema, undefined, 'message')).toEqual({
+      success: false,
+      details: [{ field: 'message', message: 'is required' }],
+    });
+  });
+
+  it('never repeats a received value in any message', () => {
+    const secret = 'secret-value-456';
+    const result = validate(schema, { kind: secret, note: `${secret}\u0000` });
+
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result)).not.toContain(secret);
   });
 });
 

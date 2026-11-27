@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'bun:test';
 import { IdempotencyKeyRequiredError, RequestValidationError } from '../../http/http-errors.ts';
+import { parseWith } from '../../http/validation.ts';
 import { Money } from '../../shared/money.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import {
+  idempotencyKeySchema,
   isValidProviderPathParam,
   parseIdempotencyKey,
   parseSubmitWagerTransactionBody,
+  submitWagerTransactionBodySchema,
+  toSubmitWagerTransactionBody,
 } from './wager-transaction.schemas.ts';
 
 function validBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -186,6 +190,49 @@ describe('parseSubmitWagerTransactionBody', () => {
       ),
     );
     expect(JSON.stringify(details)).not.toContain(secret);
+  });
+});
+
+describe('reuse of the body schema by other entries', () => {
+  const withKey = submitWagerTransactionBodySchema.extend({ idempotencyKey: idempotencyKeySchema });
+
+  it('maps a parsed body extended with a key to the command fields only', () => {
+    const parsed = parseWith(withKey, { ...validBody(), idempotencyKey: 'provider-a:tx-1' });
+
+    const command = toSubmitWagerTransactionBody(parsed);
+
+    expect(command).toEqual(parseSubmitWagerTransactionBody(validBody()));
+    expect('idempotencyKey' in command).toBe(false);
+    expect('referenceExternalTransactionId' in command).toBe(false);
+  });
+
+  it('keeps a reference when one was parsed', () => {
+    const parsed = parseWith(submitWagerTransactionBodySchema, {
+      ...validBody({ kind: 'WIN' }),
+      referenceExternalTransactionId: 'transaction-100',
+    });
+
+    expect(toSubmitWagerTransactionBody(parsed).referenceExternalTransactionId).toBe(
+      'transaction-100',
+    );
+  });
+
+  it('stays strict once extended', () => {
+    expect(
+      detailsOf(() =>
+        parseWith(withKey, { ...validBody(), idempotencyKey: 'provider-a:tx-1', extra: 1 }),
+      ),
+    ).toEqual([{ field: 'extra', message: 'is not an allowed field' }]);
+  });
+
+  it.each([
+    ['256 characters', 'x'.repeat(256), 'must have at most 255 characters'],
+    ['blank', '  ', 'must not be blank'],
+    ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
+  ])('applies the header rules to the key: refuses %s', (_label, key, message) => {
+    expect(
+      detailsOf(() => parseWith(withKey, { ...validBody(), idempotencyKey: key }, 'message')),
+    ).toContainEqual({ field: 'idempotencyKey', message });
   });
 });
 

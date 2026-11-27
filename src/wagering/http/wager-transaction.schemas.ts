@@ -47,7 +47,16 @@ export type SubmitWagerTransactionBody = Omit<SubmitWagerTransactionCommand, 'id
 
 /** Parses the body, or throws RequestValidationError. */
 export function parseSubmitWagerTransactionBody(body: unknown): SubmitWagerTransactionBody {
-  const parsed = parseWith(submitWagerTransactionBodySchema, body);
+  return toSubmitWagerTransactionBody(parseWith(submitWagerTransactionBodySchema, body));
+}
+
+/**
+ * The command fields of a parsed body, picked one by one: an absent reference stays absent, and
+ * anything else on `parsed` (the idempotencyKey of a queue message) is left out.
+ */
+export function toSubmitWagerTransactionBody(
+  parsed: z.output<typeof submitWagerTransactionBodySchema>,
+): SubmitWagerTransactionBody {
   const command: SubmitWagerTransactionBody = {
     providerId: parsed.providerId,
     externalTransactionId: parsed.externalTransactionId,
@@ -64,7 +73,8 @@ export function parseSubmitWagerTransactionBody(body: unknown): SubmitWagerTrans
   return command;
 }
 
-const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH).refine(
+/** An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix. */
+export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH).refine(
   (key) => !key.startsWith(RESERVED_KEY_PREFIX),
   `must not start with "${RESERVED_KEY_PREFIX}"`,
 );

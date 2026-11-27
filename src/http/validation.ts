@@ -82,22 +82,43 @@ function toDetails(issue: IssueShape & { message: string }, root: string): Error
   );
 }
 
+export type ValidationResult<T> =
+  | { readonly success: true; readonly data: T }
+  | { readonly success: false; readonly details: readonly ErrorDetail[] };
+
 /**
- * Parses `value` with `schema`, or throws RequestValidationError. Messages for built-in checks are
- * written here; custom checks carry their own message, written by us too.
+ * Like parseWith, without throwing: the details name the field and the rule, never the value.
+ * Messages for built-in checks are written here; custom checks carry their own message, written by
+ * us too.
  */
+export function validate<T extends z.ZodType>(
+  schema: T,
+  value: unknown,
+  root = 'body',
+): ValidationResult<z.output<T>> {
+  const result = schema.safeParse(value, {
+    error: (issue) => describeIssue(issue, issue.input === undefined),
+  });
+  if (result.success) {
+    return { success: true, data: result.data };
+  }
+  return {
+    success: false,
+    details: result.error.issues.flatMap((issue) => toDetails(issue, root)),
+  };
+}
+
+/** Parses `value` with `schema`, or throws RequestValidationError with the details of validate. */
 export function parseWith<T extends z.ZodType>(
   schema: T,
   value: unknown,
   root = 'body',
 ): z.output<T> {
-  const result = schema.safeParse(value, {
-    error: (issue) => describeIssue(issue, issue.input === undefined),
-  });
+  const result = validate(schema, value, root);
   if (result.success) {
     return result.data;
   }
-  throw new RequestValidationError(result.error.issues.flatMap((issue) => toDetails(issue, root)));
+  throw new RequestValidationError(result.details);
 }
 
 /**
