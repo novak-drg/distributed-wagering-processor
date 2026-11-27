@@ -61,7 +61,7 @@ O `docker compose up` sem o profile continua subindo só uma instância (`app`).
 
 ### Se o emulador SQS reiniciar
 
-O MiniStack só grava o estado das filas quando recebe o desligamento gracioso. Depois de `docker compose stop sqs` e `start` (ou `restart`) as filas voltam. Um `kill`, a queda do Docker Desktop ou um reboot perdem as filas criadas desde a última parada graciosa: o mesmo acontece se uma conexão de long poll aberta na hora da parada fizer o Docker estourar o prazo e matar o processo.
+O MiniStack só grava o estado das filas quando recebe o desligamento gracioso. Depois de `docker compose stop sqs` e `start` (ou `restart`) as filas voltam. Um `kill`, a queda do Docker Desktop ou um reboot perdem as filas criadas desde a última parada graciosa: o mesmo acontece se uma conexão de long poll aberta na hora da parada fizer o Docker estourar o prazo e matar o processo. Por isso o serviço `sqs` tem `stop_grace_period: 45s` no `docker-compose.yml`, em vez dos 10 s padrão do `docker stop`.
 
 O sintoma é `GET /health/ready` respondendo `503` com `"sqs":"down"` (falta uma das três filas). Para recriar as filas, rode o job `setup` de novo, que é idempotente (aplica migrations pendentes e cria ou converge as filas):
 
@@ -70,6 +70,8 @@ docker compose run --rm setup
 ```
 
 Depois disso o readiness volta a `200` sem reiniciar a aplicação.
+
+Aviso para demonstrações longas: a fila `wager-events.fifo` não tem consumidor neste projeto, então ela cresce. O emulador reconstrói o cache de deduplicação FIFO das mensagens enviadas nos últimos 5 minutos a cada envio, e os envios ficam mais lentos. Recriar o ambiente (`docker compose down -v` e `docker compose up -d --build --wait`) zera isso.
 
 ## Como verificar
 
