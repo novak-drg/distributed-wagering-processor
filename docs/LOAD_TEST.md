@@ -26,12 +26,12 @@ Pré-requisitos: Bun, Docker, `bun install`, e o PostgreSQL e o MiniStack de pé
 ```bash
 bun run infra:up
 bun run test:load                    # plano padrão, cerca de 9 minutos
-bun run test:load -- --quick         # 1 repetição de 4 s, de 1 min 27 s a 2 min 13 s
+bun run test:load -- --quick         # 1 repetição de 4 s, de cerca de 1 min 15 s a 2 min 15 s, conforme a carga da máquina
 bun run test:load -- --scenarios distinct,hot --instances 3 --concurrency 64
 ```
 
 - O comando sobe as próprias instâncias da aplicação (o `src/main.ts` real, como processos no host), cria um banco só para a execução e filas só para a execução, e apaga tudo no fim. O banco `wagering` e as filas `wager-*.fifo` do Compose não recebem nenhuma linha. Uma execução interrompida à força pode deixar um banco `wagering_test_*` e filas `it-*`, que podem ser apagados.
-- **Duração.** O plano padrão levou 527 s (cerca de 9 minutos) na referência. O `--quick` completo (os quatro cenários, uma e três instâncias) levou de 1 min 27 s a 2 min 13 s em cinco execuções.
+- **Duração.** O plano padrão levou 527 s (cerca de 9 minutos) na referência. O `--quick` completo (os quatro cenários, uma e três instâncias) leva de cerca de 1 min 15 s a 2 min 15 s, conforme a carga da máquina.
 - **Onde fica o relatório.** `load-results/<data>-<id>/` (ignorada pelo git): `report.md`, `report.json` e `instances/*.log` (o `stdout` e o `stderr` de cada instância). O caminho do `report.md` é a penúltima linha do console.
 - **Código de saída.** 0 se todas as conferências de corretude passaram; 1 se alguma falhou ou se um bloco não rodou; 2 para argumento inválido. A execução nunca falha por ser lenta.
 - **Não rode junto** com `test:integration` ou `test:processes`: três instâncias de 20 conexões mais o gerador chegam a cerca de 80 das 100 conexões do PostgreSQL, e as suítes disputariam CPU e a medição.
