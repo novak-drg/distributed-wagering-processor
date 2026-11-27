@@ -3,10 +3,14 @@ import type { MikroORM } from '@mikro-orm/postgresql';
 import type { OutboxMessage } from '../../../src/messaging/domain/outbox-message.ts';
 import type { OutboxRepository } from '../../../src/messaging/domain/outbox-repository.ts';
 import { MikroOrmOutboxRepository } from '../../../src/messaging/infrastructure/persistence/mikro-orm-outbox.repository.ts';
+import { exponentialBackoffMs } from '../../../src/shared/backoff.ts';
+import { Money } from '../../../src/shared/money.ts';
 import type {
   ApplyContext,
   ApplyWagerTransactionOutcome,
+  SubmitWagerTransactionCommand,
 } from '../../../src/wagering/application/apply-wager-transaction.contract.ts';
+import { FailureCode } from '../../../src/wagering/domain/failure-code.ts';
 import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../../src/wagering/domain/wager-transaction-repository.ts';
@@ -22,6 +26,7 @@ import {
   command,
   createHarness,
   createObserver,
+  eventsOf,
   expectEveryWalletIntact,
   expectWalletIntact,
   ledgerOf,
@@ -87,6 +92,22 @@ function expectNonDecreasing(instants: readonly string[]): void {
   expect(instants).toEqual([...instants].sort());
 }
 
+/** ISO instants that always move forward: sorted, and no two alike. */
+function expectStrictlyIncreasing(instants: readonly string[]): void {
+  expectNonDecreasing(instants);
+  expect(new Set(instants).size).toBe(instants.length);
+}
+
+/**
+ * PostgreSQL does not promise a strict FIFO for a row lock, so the order of the grants is not
+ * asserted against the order of the queue. The sessions enter the queue from the last arrival
+ * down; the grants coming back in plain arrival order would take the opposite of FIFO, so at
+ * least one pair is inverted.
+ */
+function expectGrantsDifferFromArrival(granted: readonly number[]): void {
+  expect(granted).not.toEqual(granted.map((_, index) => index));
+}
+
 /**
  * Takes the wallet's row lock on a connection of its own and keeps it until `release`. `pid` is
  * that connection's backend, for pg_blocking_pids.
@@ -123,55 +144,78 @@ async function holdWalletLock(
   };
 }
 
+/**
+ * Runs one execution per command on one wallet. All of them arrive, in index order, while another
+ * connection holds the wallet lock; then they enter the lock queue from the last arrival down.
+ * `granted` lists the indexes in the order lockById returned the lock.
+ */
+async function runQueuedInReverse(
+  walletId: string,
+  commands: readonly SubmitWagerTransactionCommand[],
+): Promise<{ outcomes: ApplyWagerTransactionOutcome[]; granted: number[] }> {
+  const clock = new SteppingClock(T0);
+  const granted: number[] = [];
+  // Execution i enters the lock queue only on its turn.
+  const turns = commands.map(() => signal());
+  const harnesses = turns.map((turn, index) => {
+    const real = new MikroOrmWalletRepository(db.runner);
+    const wallets: WalletRepository = {
+      ...bound(real),
+      lockById: async (id) => {
+        await turn.promise;
+        const wallet = await real.lockById(id);
+        granted.push(index);
+        return wallet;
+      },
+    };
+    return createHarness(db, { clock, wallets });
+  });
+
+  const holder = await holdWalletLock(walletId);
+  // Arrival: each execution reads its receipt instant before its first await, in index order.
+  const running = Promise.allSettled(
+    harnesses.map((harness, index) => {
+      const queued = commands[index];
+      if (queued === undefined) {
+        throw new Error(`no command at index ${index}`);
+      }
+      return harness.useCase.execute(queued, CONTEXT);
+    }),
+  );
+  try {
+    for (let queued = 1; queued <= commands.length; queued += 1) {
+      turns[commands.length - queued]?.resolve();
+      await waitForLockWaiters(observer, queued, holder.pid);
+    }
+  } finally {
+    await holder.release();
+  }
+  const settled = await running;
+  const outcomes = settled.map((result) => {
+    if (result.status === 'rejected') {
+      throw result.reason;
+    }
+    return result.value;
+  });
+  return { outcomes, granted };
+}
+
 describe('instants decided under the wallet lock', () => {
   it(
-    `follow walletVersion when ${QUEUED} bets take the lock in the reverse of their arrival`,
+    `follow walletVersion when ${QUEUED} queued bets take the lock out of their arrival order`,
     async () => {
       const wallet = await newWallet(db, '100.00');
-      const clock = new SteppingClock(T0);
-      // Execution i enters the lock queue only on its turn; turns go from the last arrival down.
-      const turns = Array.from({ length: QUEUED }, () => signal());
-      const harnesses = turns.map((turn) => {
-        const real = new MikroOrmWalletRepository(db.runner);
-        const wallets: WalletRepository = {
-          ...bound(real),
-          lockById: async (id) => {
-            await turn.promise;
-            return real.lockById(id);
-          },
-        };
-        return createHarness(db, { clock, wallets });
-      });
-
-      const holder = await holdWalletLock(wallet.id);
-      // Arrival: each execution reads its receipt instant before its first await, in index order.
-      const running = Promise.allSettled(
-        harnesses.map((harness) =>
-          harness.useCase.execute(command(wallet, { money: brl('1.00') }), CONTEXT),
-        ),
+      const { outcomes: raw, granted } = await runQueuedInReverse(
+        wallet.id,
+        Array.from({ length: QUEUED }, () => command(wallet, { money: brl('1.00') })),
       );
-      try {
-        for (let queued = 1; queued <= QUEUED; queued += 1) {
-          turns[QUEUED - queued]?.resolve();
-          await waitForLockWaiters(observer, queued, holder.pid);
-        }
-      } finally {
-        await holder.release();
-      }
-      const settled = await running;
-
-      const outcomes = settled.map((result) => {
-        if (result.status === 'rejected') {
-          throw result.reason;
-        }
-        return resultOf(result.value);
-      });
+      const outcomes = raw.map((outcome) => resultOf(outcome));
       expect(
         outcomes.map((outcome) => [outcome.transaction.status, outcome.idempotentReplay]),
       ).toEqual(Array(QUEUED).fill([WagerTransactionStatus.Processed, false]));
       const arrivalOf = new Map(outcomes.map((outcome, index) => [outcome.transaction.id, index]));
 
-      // The lock order really was the reverse of arrival: wallet versions 2.. went last-first.
+      // Wallet versions 2.. were handed out in the order the lock was granted.
       const entries = await db.sql<{
         wallet_version: number;
         transaction_id: string;
@@ -182,20 +226,19 @@ describe('instants decided under the wallet lock', () => {
           ORDER BY wallet_version`,
         [wallet.id],
       );
-      expect(entries.map((entry) => arrivalOf.get(entry.transaction_id))).toEqual(
-        Array.from({ length: QUEUED }, (_, index) => QUEUED - 1 - index),
-      );
+      expect(granted).toHaveLength(QUEUED);
+      expect(entries.map((entry) => arrivalOf.get(entry.transaction_id))).toEqual(granted);
+      expectGrantsDifferFromArrival(granted);
       const stored = new Map((await transactionsOf(db, wallet.id)).map((row) => [row.id, row]));
-      const receivedInVersionOrder = entries.map(
-        (entry) => stored.get(entry.transaction_id)?.createdAt ?? '',
+      // createdAt is the moment of receipt, so it follows arrival whatever the lock order was.
+      const receivedInArrival = outcomes.map(
+        (outcome) => stored.get(outcome.transaction.id)?.createdAt ?? '',
       );
-      // createdAt is still the moment of receipt, so it runs against the version order.
-      expect(receivedInVersionOrder).toEqual([...receivedInVersionOrder].sort().reverse());
-      expect(new Set(receivedInVersionOrder).size).toBe(QUEUED);
+      expectStrictlyIncreasing(receivedInArrival);
 
       // What was decided under the lock follows the version order.
-      expectNonDecreasing(entries.map((entry) => new Date(entry.created_at).toISOString()));
-      expectNonDecreasing(
+      expectStrictlyIncreasing(entries.map((entry) => new Date(entry.created_at).toISOString()));
+      expectStrictlyIncreasing(
         entries.map((entry) => stored.get(entry.transaction_id)?.processedAt ?? ''),
       );
       const changes = await db.sql<{
@@ -215,12 +258,161 @@ describe('instants decided under the wallet lock', () => {
         entries.map((entry) => entry.wallet_version),
       );
       const occurred = changes.map((change) => new Date(change.occurred_at).toISOString());
-      expectNonDecreasing(occurred);
+      expectStrictlyIncreasing(occurred);
       expect(changes.map((change) => change.payload_occurred_at)).toEqual(occurred);
       expect(await walletState(db, wallet.id)).toEqual({
         balance: '90.00',
         version: QUEUED + 1,
       });
+      await expectWalletIntact(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'follows the lock order for a queue that ends in every kind of decision',
+    async () => {
+      const wallet = await newWallet(db, '100.00');
+      // In arrival order. The sessions enter the lock queue from the last arrival down.
+      const queue: {
+        label: string;
+        command: SubmitWagerTransactionCommand;
+        status: WagerTransactionStatus;
+        failureCode?: FailureCode;
+        movesBalance: boolean;
+      }[] = [
+        {
+          label: 'insufficient funds',
+          command: command(wallet, { money: brl('500.00') }),
+          status: WagerTransactionStatus.Rejected,
+          failureCode: FailureCode.InsufficientFunds,
+          movesBalance: false,
+        },
+        {
+          label: 'player mismatch',
+          command: command(wallet, { playerId: 'player-of-another-wallet' }),
+          status: WagerTransactionStatus.Rejected,
+          failureCode: FailureCode.PlayerMismatch,
+          movesBalance: false,
+        },
+        {
+          label: 'currency mismatch',
+          command: command(wallet, { money: Money.from({ amount: '1.00', currency: 'USD' }) }),
+          status: WagerTransactionStatus.Rejected,
+          failureCode: FailureCode.CurrencyMismatch,
+          movesBalance: false,
+        },
+        {
+          label: 'loss',
+          command: command(wallet, { kind: WagerTransactionKind.Loss, money: brl('1.00') }),
+          status: WagerTransactionStatus.Processed,
+          movesBalance: false,
+        },
+        {
+          label: 'win',
+          command: command(wallet, { kind: WagerTransactionKind.Win, money: brl('10.00') }),
+          status: WagerTransactionStatus.Processed,
+          movesBalance: true,
+        },
+        {
+          label: 'refund of a reference that never arrived',
+          command: command(wallet, {
+            kind: WagerTransactionKind.Refund,
+            money: brl('1.00'),
+            referenceExternalTransactionId: 'ext-never-sent',
+          }),
+          status: WagerTransactionStatus.PendingReference,
+          movesBalance: false,
+        },
+        {
+          label: 'bet',
+          command: command(wallet, { money: brl('1.00') }),
+          status: WagerTransactionStatus.Processed,
+          movesBalance: true,
+        },
+        {
+          label: 'last bet',
+          command: command(wallet, { money: brl('2.00') }),
+          status: WagerTransactionStatus.Processed,
+          movesBalance: true,
+        },
+      ];
+      const count = queue.length;
+
+      const { outcomes: raw, granted } = await runQueuedInReverse(
+        wallet.id,
+        queue.map((item) => item.command),
+      );
+      const results = raw.map((outcome) => resultOf(outcome));
+
+      // Every execution was granted the lock once, out of arrival order, and every kind of
+      // decision was reached.
+      expect([...granted].sort((a, b) => a - b)).toEqual(
+        Array.from({ length: count }, (_, i) => i),
+      );
+      expectGrantsDifferFromArrival(granted);
+      expect(results.map((result) => result.idempotentReplay)).toEqual(Array(count).fill(false));
+      const stored = new Map((await transactionsOf(db, wallet.id)).map((row) => [row.id, row]));
+      const rows = results.map((result) => {
+        const row = stored.get(result.transaction.id);
+        if (row === undefined) {
+          throw new Error('a decided transaction was not stored');
+        }
+        return row;
+      });
+      expect(rows.map((row) => [row.status, row.failureCode])).toEqual(
+        queue.map((item) => [item.status, item.failureCode ?? null]),
+      );
+
+      // Receipt is in arrival order and before any lock.
+      const received = rows.map((row) => row.createdAt);
+      expectStrictlyIncreasing(received);
+
+      // The instant of each decision: processedAt, or for the one still waiting, the instant it
+      // started waiting (its retry is due one backoff step later).
+      const decidedAt = rows.map((row) => {
+        if (row.status !== WagerTransactionStatus.PendingReference) {
+          return row.processedAt ?? '';
+        }
+        expect(row.processedAt).toBeNull();
+        return new Date(
+          new Date(row.nextAttemptAt ?? '').getTime() - exponentialBackoffMs(1),
+        ).toISOString();
+      });
+      expect(decidedAt).not.toContain('');
+      expect(decidedAt.every((instant) => instant > (received.at(-1) ?? ''))).toBe(true);
+      const inLockOrder = granted.map((index) => decidedAt[index] ?? '');
+      expectStrictlyIncreasing(inLockOrder);
+
+      // The ledger and the events carry the same instant as the decision, in grant order.
+      const movers = granted.filter((index) => queue[index]?.movesBalance);
+      const entries = await db.sql<{
+        wallet_version: number;
+        transaction_id: string;
+        created_at: string;
+      }>(
+        `SELECT wallet_version, transaction_id, to_json(created_at) #>> '{}' AS created_at
+           FROM wallet_ledger_entries WHERE wallet_id = ? AND wallet_version > 1
+          ORDER BY wallet_version`,
+        [wallet.id],
+      );
+      expect(entries.map((entry) => entry.transaction_id)).toEqual(
+        movers.map((index) => results[index]?.transaction.id ?? ''),
+      );
+      expect(entries.map((entry) => new Date(entry.created_at).toISOString())).toEqual(
+        movers.map((index) => decidedAt[index] ?? ''),
+      );
+      for (const [index, result] of results.entries()) {
+        const events = await eventsOf(db, result.transaction.id);
+        expect(events.length).toBeGreaterThan(0);
+        expect(new Set(events.map((event) => event.occurredAt))).toEqual(
+          new Set([decidedAt[index] ?? '']),
+        );
+        expect(new Set(events.map((event) => event.payload.occurredAt))).toEqual(
+          new Set([decidedAt[index] ?? '']),
+        );
+      }
+      expect(await walletState(db, wallet.id)).toEqual({ balance: '107.00', version: 4 });
       await expectWalletIntact(db, wallet.id);
     },
     TIMEOUT_MS,

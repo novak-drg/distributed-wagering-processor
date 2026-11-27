@@ -145,7 +145,9 @@ class ProbeController {
   @Public()
   @Get('multiline')
   multiline(): never {
-    throw new Error(`first line\nsecond line ${SECRET}\n  third line ${SECRET}`);
+    throw new Error(
+      `first line\nsecond line ${SECRET}\n  third line ${SECRET}\nleak at 5pm ${SECRET}`,
+    );
   }
 
   @Public()
@@ -388,7 +390,7 @@ describe('ApiExceptionFilter in a running application', () => {
     expect(status).toBe(500);
     const [line] = errorLines();
     expect(typeof line?.stack).toBe('string');
-    for (const text of [SECRET, 'first line', 'second line', 'third line']) {
+    for (const text of [SECRET, 'first line', 'second line', 'third line', 'leak at']) {
       expect(JSON.stringify(lines)).not.toContain(text);
     }
   });
@@ -512,11 +514,12 @@ describe('toErrorResponse', () => {
   });
 
   it('keeps only the stack frames, not a message of several lines', () => {
-    const error = new Error(`first line\n${SECRET}\n   ${SECRET} again`);
+    const error = new Error(`first line\n${SECRET}\n   ${SECRET} again\nleak at 5pm ${SECRET}`);
     const { log } = toErrorResponse(error);
     const stack = String(log?.stack);
     expect(stack).not.toContain(SECRET);
     expect(stack).not.toContain('first line');
+    expect(stack).not.toContain('leak at');
     expect(stack).toContain('at ');
     for (const line of stack.split('\n')) {
       expect(line.trimStart().startsWith('at ')).toBe(true);
