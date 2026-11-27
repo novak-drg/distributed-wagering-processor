@@ -1,0 +1,168 @@
+import { QueryOrder } from '@mikro-orm/core';
+import { Injectable } from '@nestjs/common';
+import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
+import { isUniqueViolation, toPersistenceError } from '../../../database/persistence-errors.ts';
+import { assertTextArgument, isStorableText } from '../../../database/storable-text.ts';
+import { isUuid } from '../../../database/uuid.ts';
+import {
+  ConcurrentModificationError,
+  type DuplicateTransactionConflict,
+  DuplicateTransactionError,
+} from '../../../shared/errors.ts';
+import type { WagerTransaction } from '../../domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../../domain/wager-transaction-kind.ts';
+import type { WagerTransactionRepository } from '../../domain/wager-transaction-repository.ts';
+import { WagerTransactionStatus } from '../../domain/wager-transaction-status.ts';
+import { wagerTransactionFromRow, wagerTransactionToRow } from './wager-transaction.mapper.ts';
+import { WagerTransactionRecord } from './wager-transaction.record.ts';
+
+const SINGLE_REVERSAL_KEY = 'wager_transactions_single_reversal_key';
+
+const CONFLICT_BY_CONSTRAINT: ReadonlyArray<readonly [string, DuplicateTransactionConflict]> = [
+  ['wager_transactions_idempotency_key_key', 'IDEMPOTENCY_KEY'],
+  ['wager_transactions_provider_external_key', 'EXTERNAL_TRANSACTION_ID'],
+  [SINGLE_REVERSAL_KEY, 'REVERSAL'],
+  ['wager_transactions_opening_wallet_key', 'OPENING'],
+];
+
+// The only statuses a stored row can still leave; the terminal ones never change (section 6.3).
+const UPDATABLE_STATUSES = [
+  WagerTransactionStatus.Pending,
+  WagerTransactionStatus.PendingReference,
+];
+
+// Same predicate as the partial unique index wager_transactions_single_reversal_key, which keeps a
+// transaction from being reversed twice.
+const REVERSAL_KINDS = [WagerTransactionKind.Refund, WagerTransactionKind.Rollback];
+
+/**
+ * WagerTransactionRepository with explicit statements, sent in the order they are called because
+ * the triggers depend on that order: no persist or flush. Reads bypass the identity map, because
+ * writes never go through the Unit of Work.
+ */
+@Injectable()
+export class MikroOrmWagerTransactionRepository implements WagerTransactionRepository {
+  constructor(private readonly runner: MikroOrmTransactionRunner) {}
+
+  async insert(transaction: WagerTransaction): Promise<void> {
+    const em = this.runner.transactionalEntityManager();
+    try {
+      await em.insert(WagerTransactionRecord, wagerTransactionToRow(transaction));
+    } catch (error) {
+      const conflict = CONFLICT_BY_CONSTRAINT.find(([constraint]) =>
+        isUniqueViolation(error, constraint),
+      )?.[1];
+      if (conflict !== undefined) {
+        throw new DuplicateTransactionError(conflict, undefined, {
+          cause: toPersistenceError(error),
+        });
+      }
+      throw error;
+    }
+  }
+
+  async update(transaction: WagerTransaction): Promise<void> {
+    const em = this.runner.transactionalEntityManager();
+    const row = wagerTransactionToRow(transaction);
+    let affected: number;
+    try {
+      // Identity columns are left out on purpose: only what a transition changes is written.
+      affected = await em.nativeUpdate(
+        WagerTransactionRecord,
+        { id: row.id, status: { $in: UPDATABLE_STATUSES } },
+        {
+          status: row.status,
+          referenceTransactionId: row.referenceTransactionId,
+          failureCode: row.failureCode,
+          observedBalanceAmount: row.observedBalanceAmount,
+          observedBalanceCurrency: row.observedBalanceCurrency,
+          attempts: row.attempts,
+          nextAttemptAt: row.nextAttemptAt,
+          processedAt: row.processedAt,
+        },
+      );
+    } catch (error) {
+      if (isUniqueViolation(error, SINGLE_REVERSAL_KEY)) {
+        throw new DuplicateTransactionError('REVERSAL', undefined, {
+          cause: toPersistenceError(error),
+        });
+      }
+      throw error;
+    }
+    if (affected !== 1) {
+      throw new ConcurrentModificationError(
+        'the wager transaction is missing or no longer PENDING or PENDING_REFERENCE',
+      );
+    }
+  }
+
+  async findById(id: string): Promise<WagerTransaction | undefined> {
+    if (!isUuid(id)) {
+      return undefined;
+    }
+    return this.findOne({ id });
+  }
+
+  async findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined> {
+    assertTextArgument(idempotencyKey, 'idempotencyKey');
+    // No row can hold a text the database cannot store, so there is nothing to look for.
+    if (!isStorableText(idempotencyKey)) {
+      return undefined;
+    }
+    return this.findOne({ idempotencyKey });
+  }
+
+  async findByProviderAndExternalId(
+    providerId: string,
+    externalTransactionId: string,
+  ): Promise<WagerTransaction | undefined> {
+    assertTextArgument(providerId, 'providerId');
+    assertTextArgument(externalTransactionId, 'externalTransactionId');
+    if (!isStorableText(providerId) || !isStorableText(externalTransactionId)) {
+      return undefined;
+    }
+    return this.findOne({ providerId, externalTransactionId });
+  }
+
+  async hasProcessedReversal(referenceTransactionId: string): Promise<boolean> {
+    if (!isUuid(referenceTransactionId)) {
+      return false;
+    }
+    const em = this.runner.entityManager();
+    // The partial unique index holds at most one matching row, so this count is 0 or 1.
+    const count = await em.count(WagerTransactionRecord, {
+      referenceTransactionId,
+      kind: { $in: REVERSAL_KINDS },
+      status: WagerTransactionStatus.Processed,
+    });
+    return count > 0;
+  }
+
+  async findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]> {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new RangeError('limit must be an integer of at least 1');
+    }
+    const em = this.runner.entityManager();
+    const rows = await em.find(
+      WagerTransactionRecord,
+      { status: WagerTransactionStatus.PendingReference, nextAttemptAt: { $lte: now } },
+      {
+        orderBy: { nextAttemptAt: QueryOrder.ASC, id: QueryOrder.ASC },
+        limit,
+        disableIdentityMap: true,
+      },
+    );
+    return rows.map(wagerTransactionFromRow);
+  }
+
+  private async findOne(
+    where:
+      | { id: string }
+      | { idempotencyKey: string }
+      | { providerId: string; externalTransactionId: string },
+  ): Promise<WagerTransaction | undefined> {
+    const em = this.runner.entityManager();
+    const row = await em.findOne(WagerTransactionRecord, where, { disableIdentityMap: true });
+    return row === null ? undefined : wagerTransactionFromRow(row);
+  }
+}
