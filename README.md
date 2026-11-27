@@ -27,6 +27,8 @@ docker compose up -d --build --wait
 
 Use sempre `--build`. A imagem `wagering-app:local` é construída a partir do código local, e sem `--build` o Compose reaproveita uma imagem com essa etiqueta que já exista na máquina, mesmo de uma versão anterior do código.
 
+Numa máquina sem as imagens, o primeiro `up --build` baixa as imagens base (Bun, PostgreSQL e MiniStack); a duração depende da rede.
+
 O comando sobe PostgreSQL, o emulador SQS (MiniStack), um job `setup` que aplica as migrations e cria as três filas (transações, DLQ e eventos), e a aplicação. Não precisa de arquivo `.env`: o ambiente dos containers está escrito no `docker-compose.yml`. Para derrubar tudo e apagar os volumes:
 
 ```bash
@@ -105,7 +107,7 @@ curl -s http://localhost:3000/metrics
 | Outbox lag                       | `outbox_publish_lag_seconds` (histograma), `outbox_pending_messages` e `outbox_oldest_pending_age_seconds`                       |
 | Latência de processamento        | `wager_transaction_processing_seconds` e `queue_message_handling_seconds` (histogramas)                                          |
 
-Contadores e histogramas são por instância: some entre as instâncias (`sum`). Os gauges (`outbox_*`, `sqs_queue_messages`, `wager_transactions_pending_reference`) são lidos do banco e das filas no momento da raspagem, então toda instância devolve o mesmo valor: agregue com `max`, nunca com `sum`. `metrics_source_up{source="postgres"|"sqs"}` vale `0` quando a leitura de uma fonte falhou ou passou do prazo (os gauges dela saem da resposta, e a raspagem não falha por isso). Um exemplo, com o sistema parado:
+Contadores e histogramas são por instância: some entre as instâncias (`sum`). Os gauges (`outbox_*`, `sqs_queue_messages`, `wager_transactions_pending_reference`) são lidos do banco e das filas no momento da raspagem, então toda instância devolve o mesmo valor: agregue com `max`, nunca com `sum`. `metrics_source_up{source="postgres"|"sqs"}` vale `0` quando a leitura de uma fonte falhou ou passou do prazo (os gauges dela saem da resposta, e a raspagem não falha por isso). Um trecho da resposta, com o sistema parado (a resposta real traz mais linhas, como `state="in_flight"` para cada fila):
 
 ```text
 outbox_pending_messages 0
@@ -122,10 +124,18 @@ O catálogo completo (buckets, escopo por instância, consultas para somar entre
 ### Livros de partidas dobradas
 
 ```bash
-bun run ledger:check
-# {"balanced":true,"unbalancedEntries":0,"currencies":[]}
-
 docker compose exec app bun run ledger:check
+# $ bun run src/tools/check-ledger.ts
+# {"balanced":true,"unbalancedEntries":0,"currencies":[]}
+```
+
+O `docker compose exec app bun run ...` imprime, antes do JSON, uma linha `$ bun run src/tools/...` com o comando que o Bun executa. Isso vale para todo comando desse tipo neste README; para ficar só com o JSON, use `bun run --silent`.
+
+No host, crie o `.env` antes (`cp .env.example .env`, como o `setup`). Sem ele, o comando sai com `2` e `ConfigError`:
+
+```bash
+cp .env.example .env
+bun run ledger:check
 ```
 
 O comando lê o ledger inteiro e confere, por moeda, que as duas pontas somam zero, que o saldo gravado de cada carteira bate com os lançamentos dela (`divergentWallets`) e que todo lançamento de carteira tem a contrapartida que o cancela (`unbalancedEntries`). Imprime uma linha de JSON só com totais por moeda e conta, nunca carteira ou jogador. Códigos de saída:
@@ -136,7 +146,7 @@ O comando lê o ledger inteiro e confere, por moeda, que as duas pontas somam ze
 | `1`    | livros desequilibrados (a linha de JSON diz onde)                                                                       |
 | `2`    | o comando não conseguiu ler: banco fora, prazo estourado (5 s para conectar, 30 s na consulta) ou configuração inválida |
 
-No host ele precisa do `.env` (`cp .env.example .env`, como o `setup`); dentro do container usa o ambiente que o Compose já define. O exemplo acima, de livros vazios, foi gerado num banco recém-migrado.
+Dentro do container o comando usa o ambiente que o Compose já define. O exemplo acima, de livros vazios, foi gerado num banco recém-migrado.
 
 ## Ver a fila funcionando
 
@@ -149,6 +159,8 @@ curl -s -X POST http://localhost:3000/wallets -H 'content-type: application/json
   -d '{"playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","initialBalance":{"amount":"1000.00","currency":"BRL"}}'
 # {"id":"01a21bf3-3c3b-7107-83a9-6fac86d86972","playerId":"01a21bf3-3c06-707e-a1ce-84da5368bd3d","balance":{"amount":"1000.00","currency":"BRL"},"version":1}
 ```
+
+Para repetir a demonstração sem `docker compose down -v`, use outro `playerId` ou recrie o ambiente: o volume do banco sobrevive a `docker compose down`, e a carteira do mesmo `playerId` responde `409 WALLET_ALREADY_EXISTS`. Sem o `id` da carteira na resposta, o `sqs:send-example` falha com `Option '--wallet' argument is ambiguous`.
 
 **2. Envie uma aposta de 25.00 pela fila**, com o `id` e o `playerId` da resposta. O jeito mais curto roda a ferramenta dentro do container, que já tem as dependências e o ambiente:
 
@@ -429,7 +441,7 @@ bun run infra:up
 bun run test:processes
 ```
 
-Os testes de `test/processes` sobem a aplicação real em processos separados (três ao mesmo tempo, em vários cenários), matam processos com `SIGKILL` em pontos escolhidos (depois do commit e antes do ack, com o lote de eventos preso) e conferem que as carteiras terminam iguais ao ledger. Exigem só o PostgreSQL e o SQS do Compose no ar (`bun run infra:up`): cada arquivo cria o seu banco e as suas filas, como os de integração, e os apaga ao final. Não rode `bun run test:processes` junto com `bun run test:integration` na mesma máquina: três instâncias abrem até 60 conexões (20 de pool cada), o que, com as dos testes, fica perto do limite de 100 do PostgreSQL. A execução inteira leva cerca de 39 s no Windows (20 testes em 6 arquivos, medidos duas vezes seguidas).
+Os testes de `test/processes` sobem a aplicação real em processos separados (três ao mesmo tempo, em vários cenários), matam processos com `SIGKILL` em pontos escolhidos (depois do commit e antes do ack, com o lote de eventos preso) e conferem que as carteiras terminam iguais ao ledger. Exigem só o PostgreSQL e o SQS do Compose no ar (`bun run infra:up`): cada arquivo cria o seu banco e as suas filas, como os de integração, e os apaga ao final. Não rode `bun run test:processes` junto com `bun run test:integration` na mesma máquina: três instâncias abrem até 60 conexões (20 de pool cada), o que, com as dos testes, fica perto do limite de 100 do PostgreSQL. A execução inteira leva cerca de 46 s no Windows (22 testes em 7 arquivos: 17 passam e 5 são pulados, os de `SIGTERM`).
 
 O `SIGTERM` gracioso só é testado no Linux (o CI): no Windows o Bun encerra o processo filho na hora, e esses testes aparecem como pulados. Para ver o encerramento gracioso numa máquina Windows, use o Compose (`docker compose stop app`). Como cada teste funciona, o que prova e o que não cobre está em "Várias instâncias e falhas, com processos" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
