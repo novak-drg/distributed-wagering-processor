@@ -45,6 +45,15 @@ class NestedHappened extends IntegrationEvent<NestedData> {
 const now = new Date('2026-11-26T13:00:00.000Z');
 const later = new Date('2026-11-26T13:30:00.000Z');
 
+describe('OutboxMessage construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only enqueue and rehydrate build one
+      new OutboxMessage('event-1', 'wallet-1', 'SampleHappened', {}, now, 0);
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 function pending(): OutboxMessage {
   return OutboxMessage.enqueue(new SampleHappened('message-1'));
 }

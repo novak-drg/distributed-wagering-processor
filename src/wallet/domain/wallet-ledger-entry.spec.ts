@@ -56,6 +56,15 @@ function debitProps(overrides: Partial<CreateLedgerEntryProps> = {}): CreateLedg
   });
 }
 
+describe('WalletLedgerEntry construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only create and rehydrate build one
+      new WalletLedgerEntry(creditProps());
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 describe('WalletLedgerEntry.create: valid arithmetic', () => {
   it('creates a CREDIT entry where balanceBefore + money = balanceAfter', () => {
     const entry = WalletLedgerEntry.create(creditProps());
