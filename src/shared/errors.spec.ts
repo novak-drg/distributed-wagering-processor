@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  BalanceLimitExceededError,
   ConcurrentModificationError,
   CurrencyMismatchError,
   DomainError,
   DuplicateTransactionError,
   InsufficientFundsError,
+  InvalidCommandError,
   InvalidLedgerEntryError,
   InvalidMessageStateError,
   InvalidMoneyError,
@@ -12,6 +14,8 @@ import {
   InvalidWagerTransactionError,
   InvalidWalletError,
   PersistenceError,
+  TransientFailureError,
+  type TransientFailureReason,
   WalletAlreadyExistsError,
 } from './errors.ts';
 
@@ -19,6 +23,7 @@ const errorClasses = [
   ['InvalidMoneyError', InvalidMoneyError, 'INVALID_MONEY'],
   ['CurrencyMismatchError', CurrencyMismatchError, 'CURRENCY_MISMATCH'],
   ['InsufficientFundsError', InsufficientFundsError, 'INSUFFICIENT_FUNDS'],
+  ['BalanceLimitExceededError', BalanceLimitExceededError, 'BALANCE_LIMIT_EXCEEDED'],
   ['InvalidTransactionStateError', InvalidTransactionStateError, 'INVALID_TRANSACTION_STATE'],
   ['InvalidLedgerEntryError', InvalidLedgerEntryError, 'INVALID_LEDGER_ENTRY'],
   ['InvalidWalletError', InvalidWalletError, 'INVALID_WALLET'],
@@ -158,5 +163,53 @@ describe('PersistenceError', () => {
     expect(JSON.stringify(error)).not.toContain('player-1');
     expect(String(error.stack)).not.toContain('player-1');
     expect(error.message).not.toContain('player-1');
+  });
+});
+
+describe('InvalidCommandError', () => {
+  it('is a plain Error, not a DomainError, that keeps the given message', () => {
+    const error = new InvalidCommandError('amount must have exactly 2 decimal places');
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(InvalidCommandError);
+    expect(error).not.toBeInstanceOf(DomainError);
+    expect(error.name).toBe('InvalidCommandError');
+    expect(error.message).toBe('amount must have exactly 2 decimal places');
+    expect(error.cause).toBeUndefined();
+  });
+});
+
+describe('TransientFailureError', () => {
+  const reasons: TransientFailureReason[] = [
+    'DEADLOCK',
+    'SERIALIZATION_FAILURE',
+    'LOCK_TIMEOUT',
+    'STATEMENT_TIMEOUT',
+    'IDLE_IN_TRANSACTION_TIMEOUT',
+    'CONNECTION',
+    'DATABASE_UNAVAILABLE',
+    'TOO_MANY_CONNECTIONS',
+    'POOL_EXHAUSTED',
+  ];
+
+  it.each(reasons)('carries the %s reason and the code', (reason) => {
+    const error = new TransientFailureError(reason, '55P03');
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(TransientFailureError);
+    expect(error).not.toBeInstanceOf(DomainError);
+    expect(error).not.toBeInstanceOf(PersistenceError);
+    expect(error.name).toBe('TransientFailureError');
+    expect(error.reason).toBe(reason);
+    expect(error.code).toBe('55P03');
+  });
+
+  it('builds its message from the reason and the code only', () => {
+    const error = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+
+    expect(error.message).toBe('transient failure LOCK_TIMEOUT (code 55P03)');
+    expect(error.cause).toBeUndefined();
+    expect(error.message).not.toContain('canceling statement due to lock timeout');
+    expect(JSON.stringify(error)).not.toContain('lock timeout');
   });
 });
