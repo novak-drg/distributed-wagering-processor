@@ -1,13 +1,58 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { IsolationLevel } from '@mikro-orm/core';
 import { type EntityManager, MikroORM } from '@mikro-orm/postgresql';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import { TransientFailureError } from '../shared/errors.ts';
 import type { TransactionRunner } from '../shared/transaction-runner.ts';
 import {
   NestedTransactionError,
   TransactionRequiredError,
   toPersistenceError,
 } from './persistence-errors.ts';
+import { classifyTransientFailure } from './transient-failures.ts';
+
+/** Timeouts applied to every transaction of the runner, in milliseconds. */
+export interface TransactionRunnerOptions {
+  /** How long a statement waits for a row lock (`lock_timeout`). */
+  readonly lockTimeoutMs: number;
+  /** How long one statement may run (`statement_timeout`). */
+  readonly statementTimeoutMs: number;
+  /** How long the transaction may sit idle between statements (`idle_in_transaction_session_timeout`). */
+  readonly idleInTransactionTimeoutMs: number;
+}
+
+export const TRANSACTION_RUNNER_OPTIONS = Symbol('TransactionRunnerOptions');
+
+/**
+ * A wallet lock is only held for the few milliseconds of one operation, so 5 s of waiting means
+ * something is wrong. The statement timeout is longer than the lock timeout, so a lock wait fails
+ * as LOCK_TIMEOUT and not as STATEMENT_TIMEOUT.
+ */
+export const DEFAULT_TRANSACTION_RUNNER_OPTIONS: TransactionRunnerOptions = {
+  lockTimeoutMs: 5_000,
+  statementTimeoutMs: 15_000,
+  idleInTransactionTimeoutMs: 30_000,
+};
+
+// is_local = true: the settings end with the transaction and never stay on the pooled connection.
+const SET_TIMEOUTS_SQL = `SELECT set_config('lock_timeout', ?, true),
+       set_config('statement_timeout', ?, true),
+       set_config('idle_in_transaction_session_timeout', ?, true)`;
+
+/** The three timeouts as set_config arguments; a value of 0 would disable a timeout, so none is. */
+function timeoutArguments(options: TransactionRunnerOptions): readonly string[] {
+  const values = [
+    options.lockTimeoutMs,
+    options.statementTimeoutMs,
+    options.idleInTransactionTimeoutMs,
+  ];
+  for (const value of values) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new RangeError('transaction timeouts must be integers of at least 1 millisecond');
+    }
+  }
+  return values.map(String);
+}
 
 interface TransactionContext {
   readonly em: EntityManager;
@@ -22,8 +67,15 @@ interface TransactionContext {
 @Injectable()
 export class MikroOrmTransactionRunner implements TransactionRunner {
   private readonly storage = new AsyncLocalStorage<TransactionContext>();
+  private readonly timeouts: readonly string[];
 
-  constructor(private readonly orm: MikroORM) {}
+  constructor(
+    private readonly orm: MikroORM,
+    @Inject(TRANSACTION_RUNNER_OPTIONS)
+    options: TransactionRunnerOptions = DEFAULT_TRANSACTION_RUNNER_OPTIONS,
+  ) {
+    this.timeouts = timeoutArguments(options);
+  }
 
   async run<T>(work: () => Promise<T>): Promise<T> {
     if (this.activeContext() !== undefined) {
@@ -33,7 +85,9 @@ export class MikroOrmTransactionRunner implements TransactionRunner {
       // READ COMMITTED explicitly: after waiting for a row lock, SELECT ... FOR UPDATE re-reads the
       // committed row instead of failing with a serialization error as REPEATABLE READ would.
       return await this.orm.em.fork().transactional(
-        (em) => {
+        async (em) => {
+          // The first statement of every transaction, in one round trip.
+          await em.execute(SET_TIMEOUTS_SQL, [...this.timeouts]);
           const context: TransactionContext = { em, active: true };
           return this.storage.run(context, async () => {
             try {
@@ -48,8 +102,7 @@ export class MikroOrmTransactionRunner implements TransactionRunner {
         { isolationLevel: IsolationLevel.READ_COMMITTED },
       );
     } catch (error) {
-      // Driver errors repeat row values in their message and detail; nothing else is touched.
-      throw toPersistenceError(error);
+      throw translateRunError(error);
     }
   }
 
@@ -71,4 +124,20 @@ export class MikroOrmTransactionRunner implements TransactionRunner {
     const context = this.storage.getStore();
     return context?.active === true ? context : undefined;
   }
+}
+
+/**
+ * What leaves `run`: a failure a retry can overcome becomes a TransientFailureError; any other
+ * driver error becomes a PersistenceError, because driver errors repeat row values in their message
+ * and detail; anything else (domain, typed, programming errors) leaves as the same object.
+ */
+function translateRunError(error: unknown): unknown {
+  if (error instanceof TransientFailureError) {
+    return error;
+  }
+  const transient = classifyTransientFailure(error);
+  if (transient !== undefined) {
+    return new TransientFailureError(transient.reason, transient.code);
+  }
+  return toPersistenceError(error);
 }

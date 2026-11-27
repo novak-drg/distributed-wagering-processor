@@ -11,6 +11,18 @@ import { WalletLedgerEntryRecord } from '../wallet/infrastructure/persistence/wa
 // Absolute so the runner finds the folder regardless of the process working directory.
 const MIGRATIONS_PATH = fileURLToPath(new URL('../../migrations', import.meta.url));
 
+/**
+ * Connections per instance. Three instances hold 60 at most, below PostgreSQL's default
+ * max_connections of 100.
+ */
+export const POOL_MAX_CONNECTIONS = 20;
+
+/**
+ * How long a caller waits for a free pooled connection, and a new connection for its handshake.
+ * Inside TransactionRunner.run the first runs out as POOL_EXHAUSTED, the second as CONNECTION.
+ */
+export const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
+
 export function buildMikroOrmOptions(config: AppConfig) {
   return defineConfig({
     driver: PostgreSqlDriver,
@@ -19,6 +31,11 @@ export function buildMikroOrmOptions(config: AppConfig) {
     dbName: config.database.name,
     user: config.database.user,
     password: config.database.password,
+    // A wrong DATABASE_NAME must fail, not silently create an empty database on connect.
+    ensureDatabase: false,
+    pool: { max: POOL_MAX_CONNECTIONS },
+    // Merged into the options of the `pg` Pool; MikroORM's own pool settings have no wait timeout.
+    driverOptions: { connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS },
     entities: [
       WalletRecord,
       WalletLedgerEntryRecord,
