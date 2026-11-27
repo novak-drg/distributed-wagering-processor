@@ -14,10 +14,11 @@ import { FailureCode } from '../domain/failure-code.ts';
 import type { WagerTransaction } from '../domain/wager-transaction.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
 import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
-import type {
-  RetryPendingReferences,
-  RetryPendingReferencesOptions,
-  RetryPendingReferencesReport,
+import {
+  PendingReferencesStalledError,
+  type RetryPendingReferences,
+  type RetryPendingReferencesOptions,
+  type RetryPendingReferencesReport,
 } from './retry-pending-references.contract.ts';
 import { WagerTransactionSettlement } from './wager-transaction-settlement.ts';
 
@@ -56,7 +57,9 @@ function assertPositiveInteger(value: number, name: string): void {
  *
  * A transient failure stops the pass with nothing written; the transaction is still due on the
  * next pass and no attempt is counted. Any other failure is recovered in a new run under the same
- * lock: the transaction waits one more backoff step, or at the retry limit becomes FAILED.
+ * lock: the transaction waits one more backoff step, or at the retry limit becomes FAILED. A pass
+ * in which neither could record any of its due transactions throws PendingReferencesStalledError,
+ * so the loop backs off instead of reading the same rows again at once.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly settlement: WagerTransactionSettlement;
@@ -97,11 +100,17 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     };
     // In sequence, oldest first: a transaction resolved here is committed before the next one,
     // which may reference it, is read.
+    let recorded = 0;
     for (const candidate of due) {
       const outcome = await this.resolve(candidate);
       if (outcome !== undefined) {
         counts[COUNTED_AS[outcome]] += 1;
+        recorded += 1;
       }
+    }
+    if (due.length > 0 && recorded === 0) {
+      // Every candidate is still due and would be read again at once: the loop backs off instead.
+      throw new PendingReferencesStalledError();
     }
     // A candidate whose settlement and recovery both failed is examined but counted nowhere else.
     return { examined: due.length, ...counts };

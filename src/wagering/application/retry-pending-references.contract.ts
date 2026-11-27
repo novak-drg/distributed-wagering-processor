@@ -10,9 +10,22 @@ export interface RetryPendingReferencesReport {
 export interface RetryPendingReferences {
   /**
    * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
-   * failure.
+   * failure, and PendingReferencesStalledError when not one of the due transactions could be
+   * recorded.
    */
   runOnce(): Promise<RetryPendingReferencesReport>;
+}
+
+/**
+ * A pass found due transactions and recorded none of them: their settlement and its recovery both
+ * failed. Thrown so the polling loop backs off instead of reading the same rows again at once.
+ */
+export class PendingReferencesStalledError extends Error {
+  override readonly name = 'PendingReferencesStalledError';
+
+  constructor() {
+    super('no due pending reference could be recorded');
+  }
 }
 
 export const RETRY_PENDING_REFERENCES = Symbol('RetryPendingReferences');

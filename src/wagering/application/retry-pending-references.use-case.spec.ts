@@ -4,13 +4,40 @@ import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { PersistenceError, TransientFailureError } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { CounterName, HistogramName, MetricLabels, Metrics } from '../../shared/metrics.ts';
+import { Money } from '../../shared/money.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
+import { WagerTransaction } from '../domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
-import type { RetryPendingReferencesOptions } from './retry-pending-references.contract.ts';
+import {
+  PendingReferencesStalledError,
+  type RetryPendingReferencesOptions,
+} from './retry-pending-references.contract.ts';
 import { RetryPendingReferencesUseCase } from './retry-pending-references.use-case.ts';
 
 const NOW = new Date('2026-11-27T12:00:00.000Z');
+
+/** A REFUND waiting for its reference since a minute before NOW, so it is due. */
+function waiting(id: string): WagerTransaction {
+  const tx = WagerTransaction.create({
+    id,
+    providerId: 'provider-a',
+    externalTransactionId: `refund-${id}`,
+    idempotencyKey: `provider-a:refund-${id}`,
+    payloadHash: 'a'.repeat(64),
+    walletId: '0192f291-27dd-7d3f-8071-5f8685deef37',
+    playerId: 'player-1',
+    roundId: 'round-1',
+    gameId: 'game-1',
+    kind: WagerTransactionKind.Refund,
+    money: Money.from({ amount: '1.00', currency: 'BRL' }),
+    referenceExternalTransactionId: `bet-${id}`,
+    createdAt: new Date(NOW.getTime() - 60_000),
+  });
+  tx.markPendingReference(new Date(NOW.getTime() - 60_000));
+  return tx;
+}
 
 /** An object whose every method records its call and throws. */
 function untouchable<T>(name: string, calls: string[]): T {
@@ -138,6 +165,53 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
       { name: 'transient_failures_total', labels: { reason: 'CONNECTION' } },
     ]);
     expect(calls).toEqual([]);
+  });
+
+  it('throws PendingReferencesStalledError when not one due transaction could be recorded', async () => {
+    const due = [waiting('tx-1'), waiting('tx-2')];
+    const lines: string[] = [];
+    const logger: ApplicationLogger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (fields, message) => {
+        lines.push(`${message}:${String(fields.transactionId)}:${String(fields.step)}`);
+      },
+    };
+    const metrics = new RecordingMetrics();
+    const useCase = new RetryPendingReferencesUseCase(
+      { run: (work) => work() },
+      {
+        lockById: async () => {
+          throw new PersistenceError({ code: 'XX000' });
+        },
+      } as unknown as WalletRepository,
+      { findDuePendingReferences: async () => due } as unknown as WagerTransactionRepository,
+      untouchable<OutboxRepository>('outbox', []),
+      { now: () => new Date(NOW) },
+      { next: () => 'correlation-1' },
+      metrics,
+      logger,
+      { maxAttempts: 10, batchSize: 2 },
+    );
+
+    const failure = await useCase.runOnce().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(PendingReferencesStalledError);
+    expect(failure).toMatchObject({
+      name: 'PendingReferencesStalledError',
+      message: 'no due pending reference could be recorded',
+    });
+    expect(lines).toEqual([
+      'pending reference resolution failed:tx-1:SETTLE',
+      'pending reference resolution failed:tx-1:RECOVER',
+      'pending reference resolution failed:tx-2:SETTLE',
+      'pending reference resolution failed:tx-2:RECOVER',
+    ]);
+    expect(metrics.recorded).toEqual([]);
   });
 
   it('throws any other failure of the read as it is, without counting it', async () => {

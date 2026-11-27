@@ -189,14 +189,24 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     context: ApplyContext,
     delivery: InboxMessage | undefined,
   ): Promise<ApplyWagerTransactionOutcome> {
+    let evaluatedAgain = false;
     if (delivery !== undefined && !(await this.inbox.insertIfAbsent(delivery))) {
       const repeated = await this.repeatedDelivery(delivery);
       if (repeated !== undefined) {
         return repeated;
       }
+      evaluatedAgain = true;
     }
 
     const wallet = await this.wallets.lockById(tx.walletId);
+    if (evaluatedAgain && delivery !== undefined) {
+      // Copies of a message evaluated again all pass the check above together and queue on the
+      // lock: read again under it, the row shows whether a copy ahead already recorded the effect.
+      const repeated = await this.repeatedDelivery(delivery);
+      if (repeated !== undefined) {
+        return repeated;
+      }
+    }
     // Read right after lockById: contended runs commit in lock order, so this instant follows it.
     const appliedAt = this.clock.now();
 

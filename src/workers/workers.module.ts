@@ -57,7 +57,10 @@ export function outboxPublisherPass(
   return async () => ((await publisher.publishDue()).claimed >= batchSize ? 'BUSY' : 'IDLE');
 }
 
-/** A pass of the reference worker: BUSY when it examined a full batch. */
+/**
+ * A pass of the reference worker: BUSY when it examined a full batch. A pass that recorded none of
+ * its due transactions throws instead, so it is never BUSY and the loop backs off.
+ */
 export function pendingReferencesPass(
   worker: RetryPendingReferences,
   batchSize: number,
