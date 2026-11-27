@@ -12,6 +12,15 @@ const props = {
   receivedAt,
 };
 
+describe('InboxMessage construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only receive and rehydrate build one
+      new InboxMessage('message-1', 'wager-consumer', 'hash-1', receivedAt);
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 describe('InboxMessage.receive', () => {
   it('creates a message that is not processed yet', () => {
     const message = InboxMessage.receive(props);

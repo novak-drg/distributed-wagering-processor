@@ -33,6 +33,22 @@ function credit(overrides: Partial<CreateLedgerEntryProps> = {}): WalletLedgerEn
   return debit({ direction: LedgerDirection.Credit, balanceAfter: brl('125.00'), ...overrides });
 }
 
+describe('SystemLedgerEntry construction', () => {
+  it('is built only through counterpartOf, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only counterpartOf builds one
+      new SystemLedgerEntry({
+        walletEntryId: 'entry-1',
+        transactionId: 'transaction-1',
+        account: SystemAccount.Stakes,
+        direction: LedgerDirection.Credit,
+        money: brl('25.00'),
+        createdAt,
+      });
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 describe('SystemLedgerEntry.counterpartOf', () => {
   it.each([
     ['a DEBIT', debit, LedgerDirection.Credit],
