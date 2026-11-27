@@ -48,6 +48,7 @@
     "@opentelemetry/resources": "3.1.1",
     "@opentelemetry/sdk-trace": "3.1.1",
     "decimal.js": "10.6.0",
+    "jose": "6.2.18",
     "pg": "8.23.1",
     "pino": "10.4.0",
     "reflect-metadata": "0.2.2",
