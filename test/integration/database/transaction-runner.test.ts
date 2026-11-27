@@ -157,8 +157,8 @@ describe('MikroOrmTransactionRunner', () => {
   });
 
   it('runs parallel transactions on different connections that do not see each other uncommitted rows', async () => {
-    const left = { wallet: walletRow(), wrote: signal() };
-    const right = { wallet: walletRow(), wrote: signal() };
+    const left = { wallet: walletRow(), wrote: signal(), read: signal() };
+    const right = { wallet: walletRow(), wrote: signal(), read: signal() };
 
     const work = (mine: typeof left, theirs: typeof left) =>
       db.runner.run(async () => {
@@ -168,6 +168,10 @@ describe('MikroOrmTransactionRunner', () => {
         await theirs.wrote.promise;
         const visible = await tx.execute('SELECT 1 FROM wallets WHERE id = ?', [theirs.wallet.id]);
         const [session] = await tx.execute<{ pid: number }[]>('SELECT pg_backend_pid() AS pid');
+        mine.read.resolve();
+        // Second gate: stay open until the other side has read too. Otherwise one side could
+        // commit first, and under READ COMMITTED the slower SELECT would see the committed row.
+        await theirs.read.promise;
         return { visible: visible.length, pid: session?.pid };
       });
 
