@@ -5,9 +5,12 @@ import { Migration20261126190000_create_wallets } from '../../../migrations/Migr
 import { Migration20261126190100_create_wager_transactions } from '../../../migrations/Migration20261126190100_create_wager_transactions.ts';
 import { Migration20261126190200_create_wallet_ledger_entries } from '../../../migrations/Migration20261126190200_create_wallet_ledger_entries.ts';
 import { Migration20261126190300_create_messaging_tables } from '../../../migrations/Migration20261126190300_create_messaging_tables.ts';
+import { Migration20261127084945_create_system_ledger_entries } from '../../../migrations/Migration20261127084945_create_system_ledger_entries.ts';
+import { Migration20261127101345_pin_trigger_function_search_path } from '../../../migrations/Migration20261127101345_pin_trigger_function_search_path.ts';
 import { InboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
+import { SystemLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
 import { WalletRecord } from '../../../src/wallet/infrastructure/persistence/wallet.record.ts';
 import { WalletLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
@@ -18,6 +21,8 @@ const MIGRATIONS = [
   Migration20261126190100_create_wager_transactions,
   Migration20261126190200_create_wallet_ledger_entries,
   Migration20261126190300_create_messaging_tables,
+  Migration20261127084945_create_system_ledger_entries,
+  Migration20261127101345_pin_trigger_function_search_path,
 ] as const;
 
 const MIGRATION_NAMES = MIGRATIONS.map((migration) => migration.name);
@@ -221,6 +226,44 @@ const MIGRATION_OBJECTS: Catalog[] = [
       'outbox_messages.outbox_messages_published_has_no_retry',
     ],
   },
+  {
+    tables: ['system_ledger_entries'],
+    columns: [
+      'system_ledger_entries.wallet_entry_id uuid not null',
+      'system_ledger_entries.transaction_id uuid not null',
+      'system_ledger_entries.account character varying(20) not null',
+      'system_ledger_entries.direction character varying(6) not null',
+      'system_ledger_entries.amount numeric(19,2) not null',
+      'system_ledger_entries.currency character varying(3) not null',
+      `system_ledger_entries.created_at ${TIMESTAMP} not null`,
+    ],
+    functions: [
+      'system_ledger_entries_append_only',
+      'system_ledger_entries_mirror_wallet_entry',
+      'wallet_ledger_entries_require_counterpart',
+    ],
+    triggers: [
+      'CREATE TRIGGER system_ledger_entries_no_update_delete BEFORE DELETE OR UPDATE ON public.system_ledger_entries FOR EACH ROW EXECUTE FUNCTION system_ledger_entries_append_only()',
+      'CREATE TRIGGER system_ledger_entries_no_truncate BEFORE TRUNCATE ON public.system_ledger_entries FOR EACH STATEMENT EXECUTE FUNCTION system_ledger_entries_append_only()',
+      'CREATE TRIGGER system_ledger_entries_mirror_wallet_entry BEFORE INSERT ON public.system_ledger_entries FOR EACH ROW EXECUTE FUNCTION system_ledger_entries_mirror_wallet_entry()',
+      'CREATE CONSTRAINT TRIGGER wallet_ledger_entries_has_counterpart AFTER INSERT ON public.wallet_ledger_entries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wallet_ledger_entries_require_counterpart()',
+    ],
+    indexes: [
+      'CREATE UNIQUE INDEX system_ledger_entries_pkey ON public.system_ledger_entries USING btree (wallet_entry_id)',
+    ],
+    constraints: [
+      'system_ledger_entries.system_ledger_entries_pkey',
+      'system_ledger_entries.system_ledger_entries_wallet_entry_fkey',
+      'system_ledger_entries.system_ledger_entries_transaction_fkey',
+      'system_ledger_entries.system_ledger_entries_account_valid',
+      'system_ledger_entries.system_ledger_entries_direction_valid',
+      'system_ledger_entries.system_ledger_entries_amount_positive',
+      'system_ledger_entries.system_ledger_entries_currency_format',
+      'wallet_ledger_entries.wallet_ledger_entries_has_counterpart',
+    ],
+  },
+  // Only settings of functions that already exist.
+  { tables: [], columns: [], functions: [], triggers: [], indexes: [], constraints: [] },
 ];
 
 /** The catalog expected once the first `count` migrations are applied. */
@@ -314,7 +357,7 @@ describe('migrations', () => {
     expect(await db.orm.migrator.getPending()).toHaveLength(MIGRATIONS.length);
   });
 
-  it('up applies the four migrations in order and creates every table, function, trigger, index and constraint', async () => {
+  it('up applies the six migrations in order and creates every table, function, trigger, index and constraint', async () => {
     const applied = await db.orm.migrator.up();
 
     expect(applied.map((migration) => migration.name)).toEqual(MIGRATION_NAMES);
@@ -337,7 +380,7 @@ describe('migrations', () => {
     const bodies = new Map<string, string>();
     for (const statement of await upStatements(db)) {
       const match =
-        /^CREATE FUNCTION (\w+)\(\) RETURNS trigger LANGUAGE plpgsql AS \$\$([\s\S]*)\$\$;$/.exec(
+        /^CREATE FUNCTION (\w+)\(\) RETURNS trigger LANGUAGE plpgsql(?:\s+SET search_path = public, pg_temp)? AS \$\$([\s\S]*)\$\$;$/.exec(
           statement,
         );
       if (match?.[1] !== undefined && match[2] !== undefined) {
@@ -372,6 +415,7 @@ describe('migrations', () => {
     const records = [
       mappedColumns(WalletRecord),
       mappedColumns(WalletLedgerEntryRecord),
+      mappedColumns(SystemLedgerEntryRecord),
       mappedColumns(WagerTransactionRecord),
       mappedColumns(InboxMessageRecord),
       mappedColumns(OutboxMessageRecord),
@@ -389,6 +433,9 @@ describe('migrations', () => {
     expect(db.orm.getMetadata().get(InboxMessageRecord).primaryKeys).toEqual([
       'consumerName',
       'messageId',
+    ]);
+    expect(db.orm.getMetadata().get(SystemLedgerEntryRecord).primaryKeys).toEqual([
+      'walletEntryId',
     ]);
   });
 
@@ -451,6 +498,9 @@ describe('ORM records against the migrated schema', () => {
     const entry = await db.orm.em
       .fork()
       .findOneOrFail(WalletLedgerEntryRecord, openingEntry?.id as string);
+    const counterpart = await db.orm.em
+      .fork()
+      .findOneOrFail(SystemLedgerEntryRecord, openingEntry?.id as string);
 
     expect(read.balance).toBe('100.50');
     expect([entry.amount, entry.balanceBefore, entry.balanceAfter]).toEqual([
@@ -458,6 +508,12 @@ describe('ORM records against the migrated schema', () => {
       '0.00',
       '100.50',
     ]);
+    expect([counterpart.amount, counterpart.account, counterpart.direction]).toEqual([
+      '100.50',
+      'FUNDING',
+      'DEBIT',
+    ]);
+    expect(counterpart.createdAt.getTime()).toBe(entry.createdAt.getTime());
   });
 
   it('round-trips timestamptz(3) as a Date to the millisecond', async () => {

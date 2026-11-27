@@ -6,19 +6,26 @@ import type {
   ReconciliationReport,
 } from '../../../src/wallet/application/wallet.contract.ts';
 import type { LedgerReader } from '../../../src/wallet/domain/ledger-reader.ts';
-import { WalletLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
+import { SystemLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
+import {
+  WalletLedgerEntryRecord,
+  type WalletLedgerEntryRow,
+} from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
+  counterpartRow,
   insertProcessedTransaction,
   newId,
   openEmptyWallet,
   openWallet,
+  type ProcessedTransactionFixture,
   sqlOf,
   transactionRow,
   walletBalances,
 } from '../support/fixtures.ts';
 import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
+import { unbalancedEntriesOf } from '../wagering-application/support.ts';
 import { backendPid, CURRENCY, deferred, intercept, walletApplication } from './support.ts';
 
 // Balances and amounts these tests expect: no log line may hold them.
@@ -37,7 +44,7 @@ markSensitiveAmount(
 
 // ReconcileWalletUseCase over the real repositories. Divergences cannot be committed while the
 // triggers are on, so they are forged with the user triggers of one table switched off for the
-// statement that breaks the rule.
+// statements that break the rule.
 
 const RECONCILIATIONS_CONSISTENT = seriesKey('wallet_reconciliations_total', {
   consistent: 'true',
@@ -73,6 +80,7 @@ function reportOf(outcome: ReconcileWalletOutcome) {
     difference: report.difference.toJSON().amount,
     consistent: report.consistent,
     checkedEntries: report.checkedEntries,
+    unbalancedEntries: report.unbalancedEntries,
   };
 }
 
@@ -88,7 +96,8 @@ async function forgeStoredBalance(walletId: string, balance: string): Promise<vo
 
 /**
  * Commits a PROCESSED BET of `amount` and a DEBIT entry from `amount` to 0.00 at version 2 on a
- * wallet whose balance stays where it is: the ledger triggers off for that INSERT.
+ * wallet whose balance stays where it is: the ledger triggers off for that INSERT. The entry still
+ * gets its house counterpart, so the only divergence is between balance and ledger.
  */
 async function forgeDebitEntry(
   wallet: { id: string; playerId: string },
@@ -105,8 +114,7 @@ async function forgeDebitEntry(
       observedBalanceAmount: '0.00',
     });
     await em.insert(WagerTransactionRecord, bet);
-    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
-    await em.insert(WalletLedgerEntryRecord, {
+    const entry: WalletLedgerEntryRow = {
       id: newId(),
       walletId: wallet.id,
       transactionId: bet.id,
@@ -117,18 +125,93 @@ async function forgeDebitEntry(
       balanceAfter: '0.00',
       walletVersion: 2,
       createdAt: new Date(),
-    });
+    };
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    await em.insert(WalletLedgerEntryRecord, entry);
     await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+    await em.insert(SystemLedgerEntryRecord, counterpartRow(entry, 'STAKES'));
   });
 }
 
-/** The wallet row and its ledger as they are now, to prove nothing was corrected. */
+function entryOf(fixture: ProcessedTransactionFixture) {
+  if (fixture.entry === undefined) {
+    throw new Error('the forged movement wrote no ledger entry');
+  }
+  return fixture.entry;
+}
+
+/**
+ * Commits a PROCESSED `kind` of `amount` whose wallet movement and ledger entry are right but have
+ * no house counterpart: the ledger triggers off for that transaction, so the counterpart check at
+ * COMMIT is never queued. Balance and ledger still agree.
+ */
+async function forgeEntryWithoutCounterpart(
+  wallet: { id: string; playerId: string },
+  kind: 'BET' | 'WIN',
+  amount: string,
+) {
+  return db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    const forged = await insertProcessedTransaction(
+      db,
+      { walletId: wallet.id, playerId: wallet.playerId, kind, amount, withoutCounterpart: true },
+      em,
+    );
+    await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+    return entryOf(forged);
+  });
+}
+
+/**
+ * Commits a PROCESSED BET of `amount` whose counterpart has `counterpartAmount` instead: the
+ * system ledger triggers off for that INSERT only. Balance and ledger still agree.
+ */
+async function forgeCounterpartAmount(
+  wallet: { id: string; playerId: string },
+  amount: string,
+  counterpartAmount: string,
+) {
+  return db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    const entry = entryOf(
+      await insertProcessedTransaction(
+        db,
+        {
+          walletId: wallet.id,
+          playerId: wallet.playerId,
+          kind: 'BET',
+          amount,
+          withoutCounterpart: true,
+        },
+        em,
+      ),
+    );
+    await sql('ALTER TABLE system_ledger_entries DISABLE TRIGGER USER');
+    await em.insert(
+      SystemLedgerEntryRecord,
+      counterpartRow(entry, 'STAKES', { amount: counterpartAmount }),
+    );
+    await sql('ALTER TABLE system_ledger_entries ENABLE TRIGGER USER');
+    return entry;
+  });
+}
+
+/** The wallet row, its ledger and the house side of it as they are now, to prove nothing was corrected. */
 async function snapshot(walletId: string) {
   const [wallet] = await db.sql<{ balance: string; version: number; updated_at: string }>(
     'SELECT balance::text AS balance, version, updated_at::text AS updated_at FROM wallets WHERE id = ?',
     [walletId],
   );
-  return { wallet, ledger: await walletBalances(db, walletId) };
+  const [counterparts] = await db.sql<{ count: number; digest: string }>(
+    `SELECT count(*)::integer AS count,
+            md5(COALESCE(string_agg(s::text, '|' ORDER BY s::text), '')) AS digest
+       FROM system_ledger_entries s
+       JOIN wallet_ledger_entries e ON e.id = s.wallet_entry_id
+      WHERE e.wallet_id = ?`,
+    [walletId],
+  );
+  return { wallet, ledger: await walletBalances(db, walletId), counterparts };
 }
 
 describe('a consistent wallet', () => {
@@ -157,6 +240,7 @@ describe('a consistent wallet', () => {
       difference: '0.00',
       consistent: true,
       checkedEntries: 4,
+      unbalancedEntries: 0,
     });
     expect(app.runner.runs).toBe(1);
     expect(app.metrics.snapshot().counters).toEqual({ [RECONCILIATIONS_CONSISTENT]: 1 });
@@ -174,6 +258,7 @@ describe('a consistent wallet', () => {
       difference: '0.00',
       consistent: true,
       checkedEntries: 0,
+      unbalancedEntries: 0,
     });
   });
 });
@@ -194,6 +279,7 @@ describe('a divergent wallet', () => {
       difference: '5.00',
       consistent: false,
       checkedEntries: 1,
+      unbalancedEntries: 0,
     });
     expect(await snapshot(wallet.id)).toEqual(before);
     expect(before.ledger).toEqual({ stored: '105.00', reconstructed: '100.00', entryCount: 1 });
@@ -204,7 +290,7 @@ describe('a divergent wallet', () => {
     expect(app.logger.lines).toEqual([
       {
         level: 'warn',
-        fields: { walletId: wallet.id, checkedEntries: 1, consistent: false },
+        fields: { walletId: wallet.id, checkedEntries: 1, unbalancedEntries: 0, consistent: false },
         message: 'wallet reconciliation found a divergence',
       },
     ]);
@@ -242,6 +328,7 @@ describe('a divergent wallet', () => {
       difference: '-5.00',
       consistent: false,
       checkedEntries: 2,
+      unbalancedEntries: 0,
     });
     expect(await snapshot(wallet.id)).toEqual(before);
     expect(app.metrics.snapshot().counters).toEqual({
@@ -249,7 +336,7 @@ describe('a divergent wallet', () => {
       [RECONCILIATIONS_DIVERGENT]: 1,
     });
     expect(app.logger.lines.map((line) => [line.level, line.fields])).toEqual([
-      ['warn', { walletId: wallet.id, checkedEntries: 2, consistent: false }],
+      ['warn', { walletId: wallet.id, checkedEntries: 2, unbalancedEntries: 0, consistent: false }],
     ]);
     const logged = app.logger.serialized();
     for (const value of ['55.00', '60.00', '5.00']) {
@@ -272,12 +359,112 @@ describe('a divergent wallet', () => {
       difference: '50.00',
       consistent: false,
       checkedEntries: 1,
+      unbalancedEntries: 0,
     });
     expect(await snapshot(wallet.id)).toEqual(before);
     expect(app.metrics.snapshot().counters).toEqual({
       [DIVERGENCES]: 1,
       [RECONCILIATIONS_DIVERGENT]: 1,
     });
+  });
+});
+
+describe('an unbalanced ledger', () => {
+  it('reports an entry without its counterpart as a divergence even with a zero difference, and corrects nothing', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await insertProcessedTransaction(db, {
+      walletId: wallet.id,
+      playerId: wallet.playerId,
+      kind: 'BET',
+      amount: '30.00',
+    });
+    const forged = await forgeEntryWithoutCounterpart(wallet, 'WIN', '20.00');
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: '90.00',
+      calculatedBalance: '90.00',
+      difference: '0.00',
+      consistent: false,
+      checkedEntries: 3,
+      unbalancedEntries: 1,
+    });
+    expect(await unbalancedEntriesOf(db, wallet.id)).toEqual([{ id: forged.id, walletVersion: 3 }]);
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(before.counterparts?.count).toBe(2);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.lines).toEqual([
+      {
+        level: 'warn',
+        fields: { walletId: wallet.id, checkedEntries: 3, unbalancedEntries: 1, consistent: false },
+        message: 'wallet reconciliation found a divergence',
+      },
+    ]);
+    const logged = app.logger.serialized();
+    for (const value of ['90.00', '30.00', '20.00', wallet.playerId]) {
+      expect(logged).not.toContain(value);
+    }
+
+    // Reconciling again finds the same divergence: the first run wrote no counterpart.
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toEqual(report);
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 2,
+      [RECONCILIATIONS_DIVERGENT]: 2,
+    });
+  });
+
+  it('reports a counterpart that does not cancel its entry', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await forgeCounterpartAmount(wallet, '30.00', '31.00');
+    const app = walletApplication(db);
+
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toEqual({
+      walletId: wallet.id,
+      storedBalance: '70.00',
+      calculatedBalance: '70.00',
+      difference: '0.00',
+      consistent: false,
+      checkedEntries: 2,
+      unbalancedEntries: 1,
+    });
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.serialized()).not.toContain('31.00');
+  });
+
+  it('reports both divergences in one report, counted as one divergent reconciliation', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await forgeEntryWithoutCounterpart(wallet, 'BET', '10.00');
+    await forgeEntryWithoutCounterpart(wallet, 'BET', '15.00');
+    await forgeStoredBalance(wallet.id, '80.00');
+    const app = walletApplication(db);
+
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toEqual({
+      walletId: wallet.id,
+      storedBalance: '80.00',
+      calculatedBalance: '75.00',
+      difference: '5.00',
+      consistent: false,
+      checkedEntries: 3,
+      unbalancedEntries: 2,
+    });
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.lines.map((line) => [line.level, line.fields])).toEqual([
+      ['warn', { walletId: wallet.id, checkedEntries: 3, unbalancedEntries: 2, consistent: false }],
+    ]);
   });
 });
 
@@ -345,6 +532,7 @@ describe('the wallet lock', () => {
       difference: '0.00',
       consistent: true,
       checkedEntries: 1,
+      unbalancedEntries: 0,
     });
     await movement;
     expect(reportOf(await app.reconcile.execute(wallet.id))).toMatchObject({
@@ -352,6 +540,7 @@ describe('the wallet lock', () => {
       calculatedBalance: '70.00',
       consistent: true,
       checkedEntries: 2,
+      unbalancedEntries: 0,
     });
   }, 15_000);
 });

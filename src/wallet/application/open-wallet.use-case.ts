@@ -17,6 +17,7 @@ import { INTERNAL_PROVIDER_ID, WagerTransaction } from '../../wagering/domain/wa
 import { WagerTransactionKind } from '../../wagering/domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../wagering/domain/wager-transaction-repository.ts';
 import { WalletBalanceChanged } from '../domain/events/wallet-balance-changed.ts';
+import { SystemLedgerEntry } from '../domain/system-ledger-entry.ts';
 import { type OpenedWallet, type OpenWalletProps, Wallet } from '../domain/wallet.ts';
 import type { WalletLedgerEntry } from '../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../domain/wallet-repository.ts';
@@ -26,12 +27,14 @@ import type { OpenWallet, OpenWalletCommand, OpenWalletOutcome } from './wallet.
 interface Opening {
   transaction: WagerTransaction;
   entry: WalletLedgerEntry;
+  counterpart: SystemLedgerEntry;
   messages: OutboxMessage[];
 }
 
 /**
  * Opens a wallet. A positive initial balance is an applied OPENING transaction: the wallet, the
- * OPENING, its CREDIT entry and both events are written in one SQL transaction.
+ * OPENING, its CREDIT entry, the house counterpart and both events are written in one SQL
+ * transaction.
  */
 export class OpenWalletUseCase implements OpenWallet {
   constructor(
@@ -70,7 +73,7 @@ export class OpenWalletUseCase implements OpenWallet {
         await this.wallets.insert(wallet);
         if (opening !== undefined) {
           await this.transactions.insert(opening.transaction);
-          await this.wallets.appendOpeningEntry(opening.entry);
+          await this.wallets.appendOpeningEntry(opening.entry, opening.counterpart);
           await this.outbox.insertAll(opening.messages);
         }
       });
@@ -117,11 +120,12 @@ export class OpenWalletUseCase implements OpenWallet {
       correlationId,
       occurredAt: now,
     });
+    const counterpart = SystemLedgerEntry.counterpartOf(entry, transaction.systemAccountFor());
     const messages = [
       WagerTransactionProcessed.from(transaction, eventContext()),
       WalletBalanceChanged.from(wallet, entry, eventContext()),
     ].map((event) => OutboxMessage.enqueue(event));
-    return { transaction, entry, messages };
+    return { transaction, entry, counterpart, messages };
   }
 }
 

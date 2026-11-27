@@ -6,6 +6,7 @@ import {
 } from '../../shared/errors.ts';
 import { Money } from '../../shared/money.ts';
 import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';
+import { SystemAccount } from '../../wallet/domain/system-account.ts';
 import { FailureCode, isInfrastructureFailure } from './failure-code.ts';
 import {
   type CreateWagerTransactionProps,
@@ -860,6 +861,108 @@ describe('ROLLBACK rules', () => {
 
     expect(code).toBe(FailureCode.ReversalInsufficientFunds);
     expect(code).not.toBe(FailureCode.InsufficientFunds);
+  });
+});
+
+describe('WagerTransaction.systemAccountFor', () => {
+  function opening(): WagerTransaction {
+    return WagerTransaction.createOpening({
+      id: 'opening-1',
+      walletId: 'wallet-1',
+      playerId: 'player-1',
+      money: brl('100.00'),
+      payloadHash: HASH,
+      at: T0,
+    });
+  }
+
+  // Every movement: the wallet direction and the house account on the other side. A reversal goes
+  // back through the account the money left from.
+  it.each([
+    ['OPENING', opening, undefined, LedgerDirection.Credit, SystemAccount.Funding],
+    [
+      'BET',
+      () => create(WagerTransactionKind.Bet),
+      undefined,
+      LedgerDirection.Debit,
+      SystemAccount.Stakes,
+    ],
+    [
+      'WIN',
+      () => create(WagerTransactionKind.Win),
+      undefined,
+      LedgerDirection.Credit,
+      SystemAccount.Payouts,
+    ],
+    [
+      'REFUND of a BET',
+      () => create(WagerTransactionKind.Refund),
+      WagerTransactionKind.Bet,
+      LedgerDirection.Credit,
+      SystemAccount.Stakes,
+    ],
+    [
+      'ROLLBACK of a BET',
+      () => create(WagerTransactionKind.Rollback),
+      WagerTransactionKind.Bet,
+      LedgerDirection.Credit,
+      SystemAccount.Stakes,
+    ],
+    [
+      'ROLLBACK of a REFUND',
+      () => create(WagerTransactionKind.Rollback),
+      WagerTransactionKind.Refund,
+      LedgerDirection.Debit,
+      SystemAccount.Stakes,
+    ],
+    [
+      'ROLLBACK of a WIN',
+      () => create(WagerTransactionKind.Rollback),
+      WagerTransactionKind.Win,
+      LedgerDirection.Debit,
+      SystemAccount.Payouts,
+    ],
+  ] as const)(
+    '%s: the wallet moves %s and the house account is %s',
+    (_label, build, referenceKind, direction, account) => {
+      const tx = build();
+      const reference = referenceKind === undefined ? undefined : processedReference(referenceKind);
+
+      expect(tx.ledgerDirectionFor(reference)).toBe(direction);
+      expect(tx.systemAccountFor(reference)).toBe(account);
+    },
+  );
+
+  it('gives WIN the account of prizes whether or not it names its bet', () => {
+    const tx = create(WagerTransactionKind.Win, { referenceExternalTransactionId: 'bet-1' });
+
+    expect(tx.systemAccountFor()).toBe(SystemAccount.Payouts);
+    expect(tx.systemAccountFor(processedReference(WagerTransactionKind.Bet))).toBe(
+      SystemAccount.Payouts,
+    );
+  });
+
+  it('gives LOSS no account: it never touches the balance', () => {
+    expect(() => create(WagerTransactionKind.Loss).systemAccountFor()).toThrow(
+      InvalidWagerTransactionError,
+    );
+  });
+
+  it.each([WagerTransactionKind.Opening, WagerTransactionKind.Loss, WagerTransactionKind.Rollback])(
+    'gives a ROLLBACK of a %s no account',
+    (referenceKind) => {
+      const tx = create(WagerTransactionKind.Rollback);
+
+      expect(() => tx.systemAccountFor(processedReference(referenceKind))).toThrow(
+        InvalidWagerTransactionError,
+      );
+    },
+  );
+
+  it('gives a ROLLBACK without its reference no account', () => {
+    expect(() => create(WagerTransactionKind.Rollback).systemAccountFor()).toThrow(
+      InvalidWagerTransactionError,
+    );
   });
 });
 

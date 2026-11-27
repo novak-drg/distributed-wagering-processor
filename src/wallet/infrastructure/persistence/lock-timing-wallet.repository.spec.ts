@@ -2,6 +2,8 @@ import { describe, expect, it, spyOn } from 'bun:test';
 import type { CounterName, HistogramName, MetricLabels, Metrics } from '../../../shared/metrics.ts';
 import { Money } from '../../../shared/money.ts';
 import { LedgerDirection } from '../../domain/ledger-direction.ts';
+import { SystemAccount } from '../../domain/system-account.ts';
+import { SystemLedgerEntry } from '../../domain/system-ledger-entry.ts';
 import { Wallet } from '../../domain/wallet.ts';
 import { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../domain/wallet-repository.ts';
@@ -38,8 +40,11 @@ class FakeWalletRepository implements WalletRepository {
     this.calls.push(['insert', wallet]);
   }
 
-  async appendOpeningEntry(entry: WalletLedgerEntry): Promise<void> {
-    this.calls.push(['appendOpeningEntry', entry]);
+  async appendOpeningEntry(
+    entry: WalletLedgerEntry,
+    counterpart: SystemLedgerEntry,
+  ): Promise<void> {
+    this.calls.push(['appendOpeningEntry', entry, counterpart]);
   }
 
   async findById(id: string): Promise<Wallet | undefined> {
@@ -52,8 +57,12 @@ class FakeWalletRepository implements WalletRepository {
     return this.lock();
   }
 
-  async applyMovement(wallet: Wallet, entry: WalletLedgerEntry): Promise<void> {
-    this.calls.push(['applyMovement', wallet, entry]);
+  async applyMovement(
+    wallet: Wallet,
+    entry: WalletLedgerEntry,
+    counterpart: SystemLedgerEntry,
+  ): Promise<void> {
+    this.calls.push(['applyMovement', wallet, entry, counterpart]);
   }
 }
 
@@ -69,18 +78,38 @@ function wallet(): Wallet {
   }).wallet;
 }
 
-function entry(): WalletLedgerEntry {
+function entry(id: string, transactionId: string, walletVersion: number): WalletLedgerEntry {
   return WalletLedgerEntry.create({
-    id: '0195f0a0-0000-7000-8000-000000000002',
+    id,
     walletId: WALLET_ID,
-    transactionId: '0195f0a0-0000-7000-8000-000000000003',
+    transactionId,
     direction: LedgerDirection.Credit,
     money: Money.from({ amount: '10.00', currency: 'BRL' }),
     balanceBefore: Money.zero('BRL'),
     balanceAfter: Money.from({ amount: '10.00', currency: 'BRL' }),
-    walletVersion: 2,
+    walletVersion,
     createdAt: AT,
   });
+}
+
+/** Two distinct entries with their own counterparts, so a dropped or swapped argument shows. */
+function movements() {
+  const opening = entry(
+    '0195f0a0-0000-7000-8000-000000000002',
+    '0195f0a0-0000-7000-8000-000000000003',
+    1,
+  );
+  const moved = entry(
+    '0195f0a0-0000-7000-8000-000000000004',
+    '0195f0a0-0000-7000-8000-000000000005',
+    2,
+  );
+  return {
+    opening,
+    openingCounterpart: SystemLedgerEntry.counterpartOf(opening, SystemAccount.Funding),
+    moved,
+    movedCounterpart: SystemLedgerEntry.counterpartOf(moved, SystemAccount.Payouts),
+  };
 }
 
 function build() {
@@ -93,23 +122,29 @@ describe('LockTimingWalletRepository', () => {
   it('delegates insert, appendOpeningEntry, findById and applyMovement without observing', async () => {
     const { inner, metrics, repository } = build();
     const opened = wallet();
-    const opening = entry();
+    const { opening, openingCounterpart, moved, movedCounterpart } = movements();
     inner.found = opened;
 
     await repository.insert(opened);
-    await repository.appendOpeningEntry(opening);
+    await repository.appendOpeningEntry(opening, openingCounterpart);
     const found = await repository.findById(WALLET_ID);
-    await repository.applyMovement(opened, opening);
+    await repository.applyMovement(opened, moved, movedCounterpart);
 
     expect(found).toBe(opened);
     expect(inner.calls).toEqual([
       ['insert', opened],
-      ['appendOpeningEntry', opening],
+      ['appendOpeningEntry', opening, openingCounterpart],
       ['findById', WALLET_ID],
-      ['applyMovement', opened, opening],
+      ['applyMovement', opened, moved, movedCounterpart],
     ]);
     expect(inner.calls[0]?.[1]).toBe(opened);
+    // The same objects, in their places: nothing rebuilt, dropped or swapped on the way.
+    expect(inner.calls[1]?.slice(1)).toHaveLength(2);
     expect(inner.calls[1]?.[1]).toBe(opening);
+    expect(inner.calls[1]?.[2]).toBe(openingCounterpart);
+    expect(inner.calls[3]?.slice(1)).toHaveLength(3);
+    expect(inner.calls[3]?.[2]).toBe(moved);
+    expect(inner.calls[3]?.[3]).toBe(movedCounterpart);
     expect(metrics.observations).toEqual([]);
     expect(metrics.increments).toEqual([]);
   });

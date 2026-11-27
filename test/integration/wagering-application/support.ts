@@ -467,10 +467,11 @@ const TABLES = [
   'wager_transactions',
   'wallets',
   'wallet_ledger_entries',
+  'system_ledger_entries',
   'outbox_messages',
 ] as const;
 
-/** Row count and a digest of every row of the five tables a transaction writes. */
+/** Row count and a digest of every row of the six tables a transaction writes. */
 export async function tablesSnapshot(
   db: TestDatabase,
 ): Promise<Record<string, { count: number; digest: string }>> {
@@ -487,13 +488,39 @@ export async function tablesSnapshot(
 }
 
 /**
+ * Wallet entries whose house counterpart is missing or does not cancel them (another transaction,
+ * amount or currency, or the same direction), in wallet version order.
+ */
+export async function unbalancedEntriesOf(
+  db: TestDatabase,
+  walletId: string,
+): Promise<{ id: string; walletVersion: number }[]> {
+  const rows = await db.sql<{ id: string; wallet_version: number }>(
+    `SELECT e.id, e.wallet_version
+       FROM wallet_ledger_entries e
+       LEFT JOIN system_ledger_entries s ON s.wallet_entry_id = e.id
+      WHERE e.wallet_id = ?
+        AND (s.wallet_entry_id IS NULL
+             OR s.transaction_id <> e.transaction_id
+             OR s.amount <> e.amount
+             OR s.currency <> e.currency
+             OR s.direction = e.direction)
+      ORDER BY e.wallet_version`,
+    [walletId],
+  );
+  return rows.map((row) => ({ id: row.id, walletVersion: row.wallet_version }));
+}
+
+/**
  * Section 13 invariant plus the shape of the ledger: the stored balance is the sum of the entries,
  * versions are consecutive from the first one (1, or 2 for a wallet opened at zero), each entry
- * starts where the previous one ended, and the last one is the wallet's balance and version.
+ * starts where the previous one ended, the last one is the wallet's balance and version, and every
+ * entry has the house counterpart that cancels it.
  */
 export async function expectWalletIntact(db: TestDatabase, walletId: string): Promise<void> {
   const balances = await walletBalances(db, walletId);
   expect(balances.stored).toBe(balances.reconstructed);
+  expect(await unbalancedEntriesOf(db, walletId)).toEqual([]);
   const wallet = await walletState(db, walletId);
   const entries = await ledgerOf(db, walletId);
   const first = entries[0];

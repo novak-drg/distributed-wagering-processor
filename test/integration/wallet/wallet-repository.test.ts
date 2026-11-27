@@ -11,9 +11,12 @@ import {
 } from '../../../src/shared/errors.ts';
 import { Money } from '../../../src/shared/money.ts';
 import { LedgerDirection } from '../../../src/wallet/domain/ledger-direction.ts';
+import { SystemAccount } from '../../../src/wallet/domain/system-account.ts';
+import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger-entry.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
+import { SystemLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
 import { walletToRow } from '../../../src/wallet/infrastructure/persistence/wallet.mapper.ts';
 import { WalletRecord } from '../../../src/wallet/infrastructure/persistence/wallet.record.ts';
 import { ledgerEntryToRow } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.mapper.ts';
@@ -105,8 +108,22 @@ async function move(
     },
     db.runner.transactionalEntityManager(),
   );
-  await wallets.applyMovement(wallet, entry);
+  await wallets.applyMovement(wallet, entry, counterpartOf(entry, kind));
   return entry;
+}
+
+/** The house side of a movement of `kind`: BET goes to STAKES, WIN comes from PAYOUTS. */
+function counterpartOf(
+  entry: WalletLedgerEntry,
+  kind: MovementKind | 'OPENING',
+): SystemLedgerEntry {
+  const account =
+    kind === 'BET'
+      ? SystemAccount.Stakes
+      : kind === 'WIN'
+        ? SystemAccount.Payouts
+        : SystemAccount.Funding;
+  return SystemLedgerEntry.counterpartOf(entry, account);
 }
 
 async function storedWallet(id: string) {
@@ -272,7 +289,7 @@ describe('MikroOrmWalletRepository: opening', () => {
         },
         db.runner.transactionalEntityManager(),
       );
-      await wallets.appendOpeningEntry(openingEntry);
+      await wallets.appendOpeningEntry(openingEntry, counterpartOf(openingEntry, 'OPENING'));
     });
 
     const found = await wallets.findById(wallet.id);
@@ -282,6 +299,19 @@ describe('MikroOrmWalletRepository: opening', () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject(ledgerEntryToRow(openingEntry));
     expect(entries[0]?.createdAt.toISOString()).toBe('2026-11-26T11:22:33.444Z');
+    const counterparts = await db.orm.em
+      .fork()
+      .find(SystemLedgerEntryRecord, { walletEntryId: openingEntry.id });
+    expect(counterparts).toHaveLength(1);
+    expect(counterparts[0]).toMatchObject({
+      walletEntryId: openingEntry.id,
+      transactionId: openingTransactionId,
+      account: 'FUNDING',
+      direction: 'DEBIT',
+      amount: '150.00',
+      currency: 'BRL',
+    });
+    expect(counterparts[0]?.createdAt.toISOString()).toBe('2026-11-26T11:22:33.444Z');
     await expectConsistent(wallet.id);
   });
 
@@ -316,7 +346,9 @@ describe('MikroOrmWalletRepository: opening', () => {
     });
 
     const outcome = await db.runner.run(async () => {
-      const error = await failureOf(wallets.appendOpeningEntry(entry));
+      const error = await failureOf(
+        wallets.appendOpeningEntry(entry, counterpartOf(entry, 'OPENING')),
+      );
       // Still usable: had the INSERT reached PostgreSQL, the trigger would have aborted it.
       await db.runner.transactionalEntityManager().execute('SELECT 1');
       return error;
@@ -343,7 +375,9 @@ describe('MikroOrmWalletRepository: opening', () => {
     });
 
     const outcome = await db.runner.run(async () => {
-      const error = await failureOf(wallets.appendOpeningEntry(entry));
+      const error = await failureOf(
+        wallets.appendOpeningEntry(entry, counterpartOf(entry, 'OPENING')),
+      );
       // Still usable: had the INSERT reached PostgreSQL, the trigger would have aborted it.
       await db.runner.transactionalEntityManager().execute('SELECT 1');
       return error;
@@ -352,6 +386,46 @@ describe('MikroOrmWalletRepository: opening', () => {
     expect(outcome).toBeInstanceOf(Error);
     expect(outcome).not.toBeInstanceOf(DomainError);
     expect((outcome as Error).message).toBe('an opening entry starts from a zero balance');
+    expect(await storedEntries(wallet.id)).toEqual([]);
+  });
+
+  it('refuses an opening counterpart that does not mirror the entry, before any SQL', async () => {
+    const { wallet } = await openEmptyWallet(db);
+    const entry = WalletLedgerEntry.create({
+      id: newId(),
+      walletId: wallet.id,
+      transactionId: newId(),
+      direction: LedgerDirection.Credit,
+      money: brl('10.00'),
+      balanceBefore: brl('0.00'),
+      balanceAfter: brl('10.00'),
+      walletVersion: 1,
+      createdAt: new Date(),
+    });
+    const smaller = WalletLedgerEntry.create({
+      id: entry.id,
+      walletId: wallet.id,
+      transactionId: entry.transactionId,
+      direction: LedgerDirection.Credit,
+      money: brl('9.99'),
+      balanceBefore: brl('0.00'),
+      balanceAfter: brl('9.99'),
+      walletVersion: 1,
+      createdAt: entry.createdAt,
+    });
+
+    const outcome = await db.runner.run(async () => {
+      const error = await failureOf(
+        wallets.appendOpeningEntry(entry, counterpartOf(smaller, 'OPENING')),
+      );
+      // Still usable: had the INSERT reached PostgreSQL, the trigger would have aborted it.
+      await db.runner.transactionalEntityManager().execute('SELECT 1');
+      return error;
+    });
+
+    expect(outcome).toBeInstanceOf(Error);
+    expect(outcome).not.toBeInstanceOf(DomainError);
+    expect((outcome as Error).message).toBe('the counterpart does not mirror the ledger entry');
     expect(await storedEntries(wallet.id)).toEqual([]);
   });
 });
@@ -398,6 +472,17 @@ describe('MikroOrmWalletRepository: applyMovement', () => {
       balanceBefore: '100.00',
       balanceAfter: '0.00',
       walletVersion: 2,
+    });
+    // Then the counterpart, written by the same call: the stake the house now holds.
+    const [counterpart] = await db.orm.em
+      .fork()
+      .find(SystemLedgerEntryRecord, { walletEntryId: entry.id });
+    expect(counterpart).toMatchObject({
+      transactionId: entry.transactionId,
+      account: 'STAKES',
+      direction: 'CREDIT',
+      amount: '100.00',
+      currency: 'BRL',
     });
     await expectConsistent(opened.id);
   });
@@ -451,7 +536,7 @@ describe('MikroOrmWalletRepository: applyMovement', () => {
           },
           db.runner.transactionalEntityManager(),
         );
-        await wallets.applyMovement(stale, entry);
+        await wallets.applyMovement(stale, entry, counterpartOf(entry, 'BET'));
       }),
     );
 
@@ -495,7 +580,7 @@ describe('MikroOrmWalletRepository: applyMovement', () => {
           },
           db.runner.transactionalEntityManager(),
         );
-        await wallets.applyMovement(drifted, entry);
+        await wallets.applyMovement(drifted, entry, counterpartOf(entry, 'BET'));
       }),
     );
 
@@ -557,7 +642,9 @@ describe('MikroOrmWalletRepository: applyMovement', () => {
       const entry = entryFor(opened.id);
 
       const outcome = await db.runner.run(async () => {
-        const error = await failureOf(wallets.applyMovement(wallet, entry));
+        const error = await failureOf(
+          wallets.applyMovement(wallet, entry, counterpartOf(entry, 'WIN')),
+        );
         // Still usable: no statement reached PostgreSQL.
         await db.runner.transactionalEntityManager().execute('SELECT 1');
         return error;
@@ -566,6 +653,26 @@ describe('MikroOrmWalletRepository: applyMovement', () => {
       expect(outcome).toBeInstanceOf(Error);
       expect(outcome).not.toBeInstanceOf(DomainError);
       expect((outcome as Error).message).toBe(message);
+      expect(await storedWallet(opened.id)).toMatchObject({ balance: '100.00', version: 1 });
+      expect(await storedEntries(opened.id)).toHaveLength(1);
+    });
+
+    it('refuses a counterpart that mirrors another entry', async () => {
+      const { wallet: opened } = await openWallet(db, { balance: '100.00' });
+      const wallet = movedWallet(opened.id);
+      const entry = creditEntry({ walletId: opened.id });
+      const counterpart = counterpartOf(creditEntry({ walletId: opened.id }), 'WIN');
+
+      const outcome = await db.runner.run(async () => {
+        const error = await failureOf(wallets.applyMovement(wallet, entry, counterpart));
+        // Still usable: no statement reached PostgreSQL.
+        await db.runner.transactionalEntityManager().execute('SELECT 1');
+        return error;
+      });
+
+      expect(outcome).toBeInstanceOf(Error);
+      expect(outcome).not.toBeInstanceOf(DomainError);
+      expect((outcome as Error).message).toBe('the counterpart does not mirror the ledger entry');
       expect(await storedWallet(opened.id)).toMatchObject({ balance: '100.00', version: 1 });
       expect(await storedEntries(opened.id)).toHaveLength(1);
     });
@@ -600,10 +707,10 @@ describe('MikroOrmWalletRepository: transactions', () => {
 
     const attempts = [
       () => wallets.insert(wallet),
-      () => wallets.appendOpeningEntry(opening),
+      () => wallets.appendOpeningEntry(opening, counterpartOf(opening, 'OPENING')),
       () => wallets.lockById(opened.id),
       () => wallets.lockById('not-a-uuid'),
-      () => wallets.applyMovement(moved, entry),
+      () => wallets.applyMovement(moved, entry, counterpartOf(entry, 'WIN')),
     ];
 
     for (const attempt of attempts) {

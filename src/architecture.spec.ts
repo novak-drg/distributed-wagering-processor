@@ -30,6 +30,7 @@ const ORM_RECORD_FILES = [
   join(SRC, 'messaging', 'infrastructure', 'persistence', 'inbox-message.record.ts'),
   join(SRC, 'messaging', 'infrastructure', 'persistence', 'outbox-message.record.ts'),
   join(SRC, 'wagering', 'infrastructure', 'persistence', 'wager-transaction.record.ts'),
+  join(SRC, 'wallet', 'infrastructure', 'persistence', 'system-ledger-entry.record.ts'),
   join(SRC, 'wallet', 'infrastructure', 'persistence', 'wallet.record.ts'),
   join(SRC, 'wallet', 'infrastructure', 'persistence', 'wallet-ledger-entry.record.ts'),
 ];
@@ -93,7 +94,11 @@ const LAYERS: Layer[] = [
     name: 'wagering/domain',
     dir: join(SRC, 'wagering', 'domain'),
     allowedDirs: [join(SRC, 'shared'), join(SRC, 'wagering', 'domain')],
-    allowedFiles: [join(SRC, 'wallet', 'domain', 'ledger-direction.ts')],
+    // A transaction knows its ledger direction and the house account on the other side.
+    allowedFiles: [
+      join(SRC, 'wallet', 'domain', 'ledger-direction.ts'),
+      join(SRC, 'wallet', 'domain', 'system-account.ts'),
+    ],
     allowedPackages: PURE_PACKAGES,
     anchor: join(SRC, 'wagering', 'domain', 'wager-transaction.ts'),
   },
@@ -464,10 +469,20 @@ describe('findViolations', () => {
     ).toHaveLength(1);
   });
 
-  it('lets wagering import exactly wallet ledger-direction', () => {
-    const source = `import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';`;
+  it('lets wagering import exactly wallet ledger-direction and system-account', () => {
+    const source = [
+      `import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';`,
+      `import { SystemAccount } from '../../wallet/domain/system-account.ts';`,
+    ].join('\n');
 
     expect(findViolations(wagering, wageringFile, source)).toEqual([]);
+    expect(
+      findViolations(
+        wagering,
+        wageringFile,
+        `import { SystemLedgerEntry } from '../../wallet/domain/system-ledger-entry.ts';`,
+      ),
+    ).toHaveLength(1);
   });
 
   it('reports every violation, not just the first', () => {
@@ -559,6 +574,7 @@ describe('findViolations for persistence and database', () => {
       `import { env } from '../config/env.schema.ts';`,
       `import { logger } from '../observability/logging/logger.ts';`,
       `import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';`,
+      `import { SystemLedgerEntryRecord } from '../wallet/infrastructure/persistence/system-ledger-entry.record.ts';`,
     ].join('\n');
 
     expect(findViolations(database, databaseFile, source)).toEqual([]);

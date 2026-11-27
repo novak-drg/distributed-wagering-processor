@@ -459,7 +459,7 @@ describe('GET /wallets/:walletId/ledger', () => {
 });
 
 describe('POST /wallets/:walletId/reconciliation', () => {
-  it('answers 200 with matching balances, a zero difference and the entries checked', async () => {
+  it('answers 200 with matching balances, a zero difference, the entries checked and none unbalanced', async () => {
     const wallet = await openWalletViaApi(ctx, '975.31');
     await submit(ctx, bet(ctx, wallet, '75.31'));
     await submit(ctx, bet(ctx, wallet, '0.31', { kind: 'WIN' }));
@@ -474,6 +474,7 @@ describe('POST /wallets/:walletId/reconciliation', () => {
       difference: money('0.00'),
       consistent: true,
       checkedEntries: 3,
+      unbalancedEntries: 0,
     } satisfies JsonBody);
     secretAmounts(ctx, '900.31');
   });

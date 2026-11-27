@@ -240,13 +240,14 @@ export async function debitCount(ctx: ApiContext, walletId: string): Promise<num
   return row?.count ?? -1;
 }
 
-/** Row counts of the five tables a request can write. */
+/** Row counts of the six tables a request can write. */
 export async function rowCounts(ctx: ApiContext): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
   for (const table of [
     'wallets',
     'wager_transactions',
     'wallet_ledger_entries',
+    'system_ledger_entries',
     'outbox_messages',
     'inbox_messages',
   ]) {

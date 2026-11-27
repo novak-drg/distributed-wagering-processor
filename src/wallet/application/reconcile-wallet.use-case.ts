@@ -10,8 +10,9 @@ import type {
 } from './wallet.contract.ts';
 
 /**
- * Compares the stored balance with the one rebuilt from the ledger (credits minus debits).
- * A divergence is reported, logged and counted, never corrected.
+ * Compares the stored balance with the one rebuilt from the ledger (credits minus debits) and
+ * checks that every entry has the house counterpart that cancels it. Either divergence is
+ * reported, logged and counted, never corrected.
  */
 export class ReconcileWalletUseCase implements ReconcileWallet {
   constructor(
@@ -26,7 +27,7 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
     const outcome = await this.runner.run(async (): Promise<ReconcileWalletOutcome> => {
       // The wallet lock keeps movements out between reading the balance and summing the ledger:
       // under READ COMMITTED, an entry committed between the two statements would look like a
-      // divergence.
+      // divergence. The sums and the counterpart check are one statement, so one snapshot.
       const wallet = await this.wallets.lockById(walletId);
       if (wallet === undefined) {
         return { type: 'WALLET_NOT_FOUND' };
@@ -41,8 +42,9 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
           storedBalance: wallet.balance,
           calculatedBalance,
           difference,
-          consistent: difference.isZero(),
+          consistent: difference.isZero() && summary.unbalancedEntries === 0,
           checkedEntries: summary.entryCount,
+          unbalancedEntries: summary.unbalancedEntries,
         },
       };
     });
@@ -54,11 +56,16 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
     return outcome;
   }
 
-  /** Log and metrics carry no amounts or balances. */
-  private record({ walletId, consistent, checkedEntries }: ReconciliationReport): void {
+  /** Log and metrics carry no amounts or balances: only counts and the verdict. */
+  private record({
+    walletId,
+    consistent,
+    checkedEntries,
+    unbalancedEntries,
+  }: ReconciliationReport): void {
     if (!consistent) {
       this.logger.warn(
-        { walletId, checkedEntries, consistent },
+        { walletId, checkedEntries, unbalancedEntries, consistent },
         'wallet reconciliation found a divergence',
       );
       this.metrics.increment('wallet_reconciliation_divergences_total');

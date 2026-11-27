@@ -8,7 +8,6 @@ import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { Metrics } from '../../shared/metrics.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { Wallet } from '../../wallet/domain/wallet.ts';
-import type { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
 import { FailureCode } from '../domain/failure-code.ts';
 import type { WagerTransaction } from '../domain/wager-transaction.ts';
@@ -20,7 +19,11 @@ import {
   type RetryPendingReferencesOptions,
   type RetryPendingReferencesReport,
 } from './retry-pending-references.contract.ts';
-import { WagerTransactionSettlement } from './wager-transaction-settlement.ts';
+import {
+  type SettledMovement,
+  settledMovement,
+  WagerTransactionSettlement,
+} from './wager-transaction-settlement.ts';
 
 type Outcome = 'PROCESSED' | 'REJECTED' | 'RESCHEDULED' | 'FAILED' | 'SKIPPED';
 
@@ -151,9 +154,9 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     }
 
     const settlement = await this.settlement.settle(tx, wallet, now);
-    let entry: WalletLedgerEntry | undefined;
+    let movement: SettledMovement | undefined;
     if (settlement.type === 'DECIDED') {
-      entry = settlement.entry;
+      movement = settledMovement(settlement);
     } else if (tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)) {
       tx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
     } else {
@@ -165,12 +168,12 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
 
     // The transaction is PROCESSED before its ledger entry is written: the ledger trigger checks it.
     await this.transactions.update(tx);
-    if (entry !== undefined) {
-      await this.wallets.applyMovement(wallet, entry);
+    if (movement !== undefined) {
+      await this.wallets.applyMovement(wallet, movement.entry, movement.counterpart);
     }
     await this.outbox.insertAll(
       this.settlement
-        .eventsOf(tx, wallet, entry, { correlationId }, now)
+        .eventsOf(tx, wallet, movement?.entry, { correlationId }, now)
         .map((event) => OutboxMessage.enqueue(event)),
     );
     const outcome = tx.status === WagerTransactionStatus.Processed ? 'PROCESSED' : 'REJECTED';
