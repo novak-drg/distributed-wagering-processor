@@ -78,7 +78,7 @@ describe('walletToRow', () => {
     const { wallet } = Wallet.open({
       id: '0196f1c2-7a3b-7c4d-8e5f-0a1b2c3d4e5f',
       playerId: 'player-1',
-      initialBalance: Money.from({ amount: '40', currency: 'BRL' }),
+      initialBalance: Money.from({ amount: '40.00', currency: 'BRL' }),
       at,
       openingTransactionId: 'opening-transaction',
       openingEntryId: 'opening-entry',

@@ -446,7 +446,7 @@ describe('ORM records against the migrated schema', () => {
   });
 
   it('reads a balance written by the opening as the same decimal string', async () => {
-    const { wallet, openingEntry } = await openWallet(db, { balance: '100.5' });
+    const { wallet, openingEntry } = await openWallet(db, { balance: '100.50' });
     const read = await db.orm.em.fork().findOneOrFail(WalletRecord, wallet.id);
     const entry = await db.orm.em
       .fork()

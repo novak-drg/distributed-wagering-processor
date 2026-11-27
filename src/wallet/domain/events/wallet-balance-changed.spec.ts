@@ -96,7 +96,7 @@ describe('WalletBalanceChanged', () => {
 
   it('carries MoneyProps in data, never Money instances', () => {
     const { wallet } = openWallet();
-    const event = WalletBalanceChanged.from(wallet, wallet.debit(movement(brl('25'))), context);
+    const event = WalletBalanceChanged.from(wallet, wallet.debit(movement(brl('25.00'))), context);
 
     for (const value of [event.data.money, event.data.balanceBefore, event.data.balanceAfter]) {
       expect(value).not.toBeInstanceOf(Money);

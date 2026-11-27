@@ -54,7 +54,7 @@ describe('canonicalJson', () => {
   });
 
   it('accepts a Money only after it is converted with toJSON()', () => {
-    const money = Money.from({ amount: '25', currency: 'BRL' });
+    const money = Money.from({ amount: '25.00', currency: 'BRL' });
 
     expect(canonicalJson({ money: money.toJSON() })).toBe(
       '{"money":{"amount":"25.00","currency":"BRL"}}',

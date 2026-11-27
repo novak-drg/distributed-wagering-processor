@@ -28,6 +28,8 @@ describe('moneyFromColumns', () => {
     ['three decimal places', '1.005'],
     ['text', 'abc'],
     ['a value above numeric(19,2)', '100000000000000000.00'],
+    ['no decimal places', '25'],
+    ['one decimal place', '25.5'],
   ])('fails loudly on %s', (_label, amount) => {
     expect(() => moneyFromColumns(amount, 'BRL')).toThrow(InvalidMoneyError);
   });
@@ -44,17 +46,14 @@ describe('moneyFromColumns', () => {
 });
 
 describe('amountColumn', () => {
-  it.each([
-    ['25', '25.00'],
-    ['25.5', '25.50'],
-    ['0', '0.00'],
-    ['0.01', '0.01'],
-    ['99999999999999999.99', '99999999999999999.99'],
-  ])('writes %s as %s', (amount, expected) => {
-    expect(amountColumn(Money.from({ amount, currency: 'BRL' }))).toBe(expected);
+  it('writes a computed value with 2 decimal places', () => {
+    const brl = (amount: string) => Money.from({ amount, currency: 'BRL' });
+
+    expect(amountColumn(Money.zero('BRL'))).toBe('0.00');
+    expect(amountColumn(brl('10.00').subtract(brl('9.50')))).toBe('0.50');
   });
 
-  it.each(['0.00', '10.00', '123.45', '99999999999999999.99'])(
+  it.each(['0.00', '0.01', '10.00', '123.45', '99999999999999999.99'])(
     'round-trips the stored value %s unchanged',
     (stored) => {
       expect(amountColumn(moneyFromColumns(stored, 'BRL'))).toBe(stored);

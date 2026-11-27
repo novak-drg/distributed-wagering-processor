@@ -30,26 +30,37 @@ function fromUntyped(input: unknown): Money {
 }
 
 describe('Money.from', () => {
-  it('normalizes 0, 1 or 2 decimal places to a scale of 2', () => {
-    expect(brl('25').toJSON()).toEqual({ amount: '25.00', currency: 'BRL' });
-    expect(brl('25.5').toJSON()).toEqual({ amount: '25.50', currency: 'BRL' });
+  it('keeps the scale of 2 in the output, trailing zeros included', () => {
+    expect(brl('25.00').toJSON()).toEqual({ amount: '25.00', currency: 'BRL' });
+    expect(brl('25.50').toJSON()).toEqual({ amount: '25.50', currency: 'BRL' });
     expect(brl('25.05').toJSON()).toEqual({ amount: '25.05', currency: 'BRL' });
-    expect(brl('0').toJSON()).toEqual({ amount: '0.00', currency: 'BRL' });
+    expect(brl('0.00').toJSON()).toEqual({ amount: '0.00', currency: 'BRL' });
     expect(brl('0.01').toJSON()).toEqual({ amount: '0.01', currency: 'BRL' });
   });
 
   it.each([
-    ['"0"', '0'],
-    ['"0.5"', '0.5'],
     ['"0.00"', '0.00'],
+    ['"0.01"', '0.01'],
     ['"10.00"', '10.00'],
-    ['a 17-digit amount', '12345678901234567'],
+    ['a 17-digit amount', '12345678901234567.00'],
   ])('accepts %s', (_case, amount) => {
     expect(() => brl(amount)).not.toThrow();
   });
 
   it('accepts the NUMERIC(19,2) maximum: 17 integer digits and 2 decimal places', () => {
     expect(brl(MAX).toJSON().amount).toBe(MAX);
+  });
+
+  it.each([
+    ['no decimal places', '25'],
+    ['zero without decimal places', '0'],
+    ['1 decimal place', '25.5'],
+    ['3 decimal places', '25.500'],
+    ['3 non-zero decimal places', '25.001'],
+    ['a decimal point without a fraction', '25.'],
+    ['a fraction without an integer part', '.50'],
+  ])('rejects an amount without exactly 2 decimal places: %s', (_case, amount) => {
+    expect(() => brl(amount)).toThrow(InvalidMoneyError);
   });
 
   it.each([
@@ -61,21 +72,19 @@ describe('Money.from', () => {
     ['inner whitespace', '2 5.00'],
     ['plus sign', '+25.00'],
     ['minus sign', '-25.00'],
-    ['negative zero', '-0'],
+    ['negative zero', '-0.00'],
     ['scientific notation', '1e3'],
     ['uppercase scientific notation', '2.5E1'],
     ['NaN', 'NaN'],
     ['Infinity', 'Infinity'],
     ['negative Infinity', '-Infinity'],
-    ['3 decimal places', '25.001'],
-    ['18 integer digits', '100000000000000000'],
-    ['an 18-digit amount', '123456789012345678'],
-    ['two zeros', '00'],
-    ['a leading zero before digits', '007'],
+    ['18 integer digits', '100000000000000000.00'],
+    ['an 18-digit amount', '123456789012345678.00'],
+    ['two zeros', '00.00'],
+    ['a leading zero before digits', '007.00'],
     ['leading zeros with decimals', '0025.50'],
     ['a leading zero before a zero fraction', '00.50'],
-    ['missing integer part', '.5'],
-    ['missing fraction part', '5.'],
+    ['a leading zero before a non-zero integer', '025.00'],
     ['thousands separator', '1,000.00'],
     ['comma as decimal separator', '25,00'],
     ['two decimal points', '25.0.0'],
@@ -241,13 +250,13 @@ describe('Money comparison', () => {
   it('compares values of the same currency', () => {
     expect(brl('9.99').isLessThan(brl('10.00'))).toBe(true);
     expect(brl('10.00').isLessThan(brl('9.99'))).toBe(false);
-    expect(brl('10.00').isLessThan(brl('10'))).toBe(false);
+    expect(brl('10.00').isLessThan(brl('10.00'))).toBe(false);
     expect(brl('10.00').negate().isLessThan(Money.zero('BRL'))).toBe(true);
   });
 
-  it('treats equal amounts as equal regardless of the input format', () => {
-    expect(brl('25').equals(brl('25.00'))).toBe(true);
-    expect(brl('25.50').equals(brl('25.5'))).toBe(true);
+  it('compares by value, not by instance', () => {
+    expect(brl('25.00').equals(brl('25.00'))).toBe(true);
+    expect(brl('25.50').equals(brl('25.00').add(brl('0.50')))).toBe(true);
     expect(brl('25.00').equals(brl('25.01'))).toBe(false);
   });
 
@@ -272,8 +281,8 @@ describe('Money currency conflicts', () => {
 
 describe('Money serialization', () => {
   it('serializes to the contract format through JSON.stringify', () => {
-    expect(JSON.stringify(brl('25'))).toBe('{"amount":"25.00","currency":"BRL"}');
-    expect(JSON.stringify({ money: brl('0.5') })).toBe(
+    expect(JSON.stringify(brl('25.00'))).toBe('{"amount":"25.00","currency":"BRL"}');
+    expect(JSON.stringify({ money: brl('0.50') })).toBe(
       '{"money":{"amount":"0.50","currency":"BRL"}}',
     );
   });
@@ -284,8 +293,8 @@ describe('Money serialization', () => {
   });
 
   it('renders amount and currency in toString', () => {
-    expect(brl('25').toString()).toBe('25.00 BRL');
-    expect(`${usd('0.1')}`).toBe('0.10 USD');
+    expect(brl('25.00').toString()).toBe('25.00 BRL');
+    expect(`${usd('0.10')}`).toBe('0.10 USD');
   });
 
   it('reports invalid input as a DomainError with a stable code', () => {

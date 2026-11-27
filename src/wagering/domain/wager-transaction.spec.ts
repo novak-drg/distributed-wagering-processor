@@ -255,7 +255,7 @@ describe('WagerTransaction.createOpening', () => {
         id: 'opening-tx',
         walletId: 'wallet-1',
         playerId: 'player-1',
-        money: brl('0'),
+        money: brl('0.00'),
         payloadHash: HASH,
         at: T0,
       }),
