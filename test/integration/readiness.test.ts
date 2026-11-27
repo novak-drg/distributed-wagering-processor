@@ -1,12 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { randomUUID } from 'node:crypto';
 import { findClosedPort, LogCapture, type RunningApp, startApp } from './support/app-factory.ts';
 import { integrationConfig } from './support/env.ts';
 
 describe('readiness against the compose infrastructure', () => {
   let healthy: RunningApp;
   let withoutDatabase: RunningApp;
+  let withoutEventsQueue: RunningApp;
   let closedPort: number;
   const logs = new LogCapture();
+  const eventsQueueLogs = new LogCapture();
 
   beforeAll(async () => {
     healthy = await startApp(integrationConfig());
@@ -15,11 +18,17 @@ describe('readiness against the compose infrastructure', () => {
     withoutDatabase = await startApp(integrationConfig({ DATABASE_PORT: String(closedPort) }), {
       logs,
     });
+    // A name no queue has: nothing is created, so there is nothing to delete afterwards.
+    withoutEventsQueue = await startApp(
+      integrationConfig({ SQS_EVENTS_QUEUE_NAME: `it-${randomUUID().slice(0, 8)}-missing.fifo` }),
+      { logs: eventsQueueLogs },
+    );
   });
 
   afterAll(async () => {
     await healthy?.close();
     await withoutDatabase?.close();
+    await withoutEventsQueue?.close();
   });
 
   it('answers liveness without touching dependencies', async () => {
@@ -28,7 +37,7 @@ describe('readiness against the compose infrastructure', () => {
     expect(await response.json()).toEqual({ status: 'ok' });
   });
 
-  it('is ready when PostgreSQL and SQS are reachable', async () => {
+  it('is ready when PostgreSQL is reachable and the three queues exist', async () => {
     const response = await fetch(`${healthy.baseUrl}/health/ready`);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -77,6 +86,28 @@ describe('readiness against the compose infrastructure', () => {
     const address = `:${closedPort}`;
     expect(logs.raw.filter((raw) => raw.includes(address))).toEqual([]);
     expect(body).not.toContain(address);
+  });
+
+  it('reports 503 with sqs down when the events queue does not exist', async () => {
+    const response = await fetch(`${withoutEventsQueue.baseUrl}/health/ready`, {
+      headers: { 'x-correlation-id': 'ready-events' },
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      status: 'unavailable',
+      checks: { postgres: 'up', sqs: 'down' },
+    });
+    const lines = eventsQueueLogs
+      .withMessage('readiness check failed')
+      .filter((record) => record.correlationId === 'ready-events');
+    expect(lines).toEqual([
+      expect.objectContaining({
+        level: 'warn',
+        dependency: 'sqs',
+        errorName: 'QueueDoesNotExist',
+      }),
+    ]);
   });
 
   it('stays alive when a dependency is down', async () => {

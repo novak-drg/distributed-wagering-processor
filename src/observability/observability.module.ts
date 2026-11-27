@@ -40,8 +40,13 @@ import { type AppLogger, createLogger, LOGGER } from './logging/logger.ts';
     {
       provide: SQS_CHECKER,
       inject: [SQS_CLIENT, APP_CONFIG],
+      // Without the DLQ the consumer cannot dead-letter, without the events queue nothing publishes.
       useFactory: (client: SQSClient, config: AppConfig) =>
-        new SqsChecker(client, config.sqs.wagerQueueName),
+        new SqsChecker(client, [
+          config.sqs.wagerQueueName,
+          config.sqs.wagerDlqName,
+          config.sqs.eventsQueueName,
+        ]),
     },
     { provide: HEALTH_CHECK_TIMEOUT_MS, useValue: DEFAULT_HEALTH_CHECK_TIMEOUT_MS },
     HealthService,

@@ -30,6 +30,7 @@ const envSchema = z.object({
   SQS_ENDPOINT: urlVar,
   SQS_WAGER_QUEUE_NAME: requiredString,
   SQS_WAGER_DLQ_NAME: requiredString,
+  SQS_EVENTS_QUEUE_NAME: requiredString,
   // SQS accepts a maxReceiveCount between 1 and 1000.
   SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
 });
@@ -55,6 +56,8 @@ export interface AppConfig {
     readonly endpoint: string;
     readonly wagerQueueName: string;
     readonly wagerDlqName: string;
+    /** Where the outbox publisher sends the integration events. */
+    readonly eventsQueueName: string;
     readonly maxReceiveCount: number;
   };
 }
@@ -100,6 +103,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       endpoint: e.SQS_ENDPOINT,
       wagerQueueName: e.SQS_WAGER_QUEUE_NAME,
       wagerDlqName: e.SQS_WAGER_DLQ_NAME,
+      eventsQueueName: e.SQS_EVENTS_QUEUE_NAME,
       maxReceiveCount: e.SQS_MAX_RECEIVE_COUNT,
     },
   };

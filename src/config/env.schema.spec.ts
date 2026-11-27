@@ -17,6 +17,7 @@ const validEnv = {
   SQS_ENDPOINT: 'http://localhost:4566',
   SQS_WAGER_QUEUE_NAME: 'wager-transactions.fifo',
   SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
+  SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
   SQS_MAX_RECEIVE_COUNT: '5',
 };
 
@@ -45,6 +46,16 @@ describe('loadConfig', () => {
     });
     expect(config.sqs.maxReceiveCount).toBe(5);
     expect(config.sqs.wagerQueueName).toBe('wager-transactions.fifo');
+    expect(config.sqs.eventsQueueName).toBe('wager-events.fifo');
+  });
+
+  it('requires the events queue name', () => {
+    const { SQS_EVENTS_QUEUE_NAME: _removed, ...rest } = validEnv;
+
+    expect(failureOf(rest).problems).toEqual(['SQS_EVENTS_QUEUE_NAME: is required']);
+    expect(failureOf({ ...validEnv, SQS_EVENTS_QUEUE_NAME: '' }).problems).toEqual([
+      'SQS_EVENTS_QUEUE_NAME: must not be empty',
+    ]);
   });
 
   it('names a missing and an invalid variable in one error', () => {

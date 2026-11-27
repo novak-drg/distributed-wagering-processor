@@ -22,6 +22,7 @@ export function integrationEnv(overrides: Record<string, string> = {}): Record<s
     SQS_ENDPOINT: `http://127.0.0.1:${process.env.SQS_HOST_PORT ?? '4566'}`,
     SQS_WAGER_QUEUE_NAME: 'wager-transactions.fifo',
     SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
+    SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
     SQS_MAX_RECEIVE_COUNT: '5',
     ...overrides,
   };

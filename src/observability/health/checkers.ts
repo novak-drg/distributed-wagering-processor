@@ -10,13 +10,16 @@ export class PostgresChecker implements DependencyChecker {
   }
 }
 
+/** SQS is reachable and every queue the service uses exists: one GetQueueUrl each, in parallel. */
 export class SqsChecker implements DependencyChecker {
   constructor(
     private readonly client: SQSClient,
-    private readonly queueName: string,
+    private readonly queueNames: readonly string[],
   ) {}
 
   async check(): Promise<void> {
-    await this.client.send(new GetQueueUrlCommand({ QueueName: this.queueName }));
+    await Promise.all(
+      this.queueNames.map((name) => this.client.send(new GetQueueUrlCommand({ QueueName: name }))),
+    );
   }
 }
