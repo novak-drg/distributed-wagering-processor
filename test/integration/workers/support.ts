@@ -4,6 +4,7 @@ import { ApiClient, type ApiContext } from '../api/support.ts';
 import { LogCapture, type LogRecord, startApp, workersOptions } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
+import { markGeneratedAmounts, markGeneratedTexts } from '../support/fixtures.ts';
 import { pollUntil } from '../support/poll.ts';
 import { createTestQueues, type TestQueues, type TestQueuesOptions } from '../support/queues.ts';
 import {
@@ -101,6 +102,8 @@ export async function sendWager(
   world.secretTexts.add(message.data.idempotencyKey);
   world.secretTexts.add(wallet.playerId);
   world.secretAmounts.add(message.data.money.amount);
+  markGeneratedTexts(message.data.idempotencyKey, wallet.playerId);
+  markGeneratedAmounts(message.data.money.amount);
   const brokerMessageId = await world.queues.send(JSON.stringify(message), {
     groupId: wallet.id,
     ...options,

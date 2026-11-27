@@ -4,6 +4,7 @@ import type { ServerResponse } from 'node:http';
 import {
   HttpLoggingMiddleware,
   type HttpRequest,
+  requestLogLevel,
   resolveCorrelationId,
 } from './http-logging.middleware.ts';
 import { createLogger } from './logger.ts';
@@ -101,5 +102,54 @@ describe('HttpLoggingMiddleware', () => {
     res.emit('finish');
 
     expect(lines[0]?.level).toBe('debug');
+  });
+
+  it('logs the metrics scrape at debug, by its path without the query string', () => {
+    const { lines, middleware } = setup();
+    const { res } = fakeResponse();
+
+    middleware.use(fakeRequest('/metrics?name=x'), res, () => {});
+    res.emit('finish');
+
+    expect(lines).toEqual([
+      expect.objectContaining({
+        level: 'debug',
+        msg: 'request completed',
+        path: '/metrics',
+        statusCode: 200,
+      }),
+    ]);
+  });
+
+  it('logs the metrics scrape with a trailing slash at debug too', () => {
+    const { lines, middleware } = setup();
+    const { res } = fakeResponse();
+
+    middleware.use(fakeRequest('/metrics/?name=x'), res, () => {});
+    res.emit('finish');
+
+    expect(lines).toEqual([
+      expect.objectContaining({ level: 'debug', path: '/metrics/', statusCode: 200 }),
+    ]);
+  });
+});
+
+describe('requestLogLevel', () => {
+  it.each([
+    ['/health/ready', 'debug'],
+    ['/health/live', 'debug'],
+    ['/health', 'debug'],
+    ['/metrics', 'debug'],
+    ['/metrics/', 'debug'],
+    ['/metrics?name=x', 'debug'],
+    ['/metrics/?name=x', 'debug'],
+    ['/metrics/x', 'info'],
+    ['/metrics//', 'info'],
+    ['/metricsx', 'info'],
+    ['/wallets', 'info'],
+    ['/', 'info'],
+    ['', 'info'],
+  ] as const)('logs %p at %s', (path, level) => {
+    expect(requestLogLevel(path)).toBe(level);
   });
 });

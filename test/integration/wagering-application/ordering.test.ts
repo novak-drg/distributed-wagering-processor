@@ -19,6 +19,7 @@ import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infras
 import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   backendPid,
   bound,
@@ -36,6 +37,9 @@ import {
   waitForLockWaiters,
   walletState,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('75.00', '90.00', '107.00');
 
 // The order of what one execution writes, and the instants it writes, against the wallet lock.
 // Queues on the lock are proven by what PostgreSQL reports (sessions blocked by the holder,

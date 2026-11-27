@@ -8,7 +8,11 @@ import {
   openEmptyWallet,
   openWallet,
 } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { CURRENCY, failureOf, walletApplication } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('0.00', '5.00', '10.00', '25.00', '40.00', '75.00', '80.00', '90.00', '115.00');
 
 // WalletQueriesService over the real repositories: lookups and ledger pages.
 

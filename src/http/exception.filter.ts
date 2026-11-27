@@ -9,6 +9,7 @@ import { HttpAdapterHost } from '@nestjs/core';
 import { z } from 'zod';
 import {
   CORRELATION_ID_HEADER,
+  requestLogLevel,
   resolveCorrelationId,
 } from '../observability/logging/http-logging.middleware.ts';
 import { type AppLogger, LOGGER } from '../observability/logging/logger.ts';
@@ -34,11 +35,19 @@ import {
 import type { HttpResult } from './http-result.ts';
 import { zodErrorDetails } from './validation.ts';
 
+/** The line logged about a 5xx answer. */
+export interface ErrorLog {
+  /** warn for a transient failure, which a retry overcomes; error for anything else. */
+  level: 'warn' | 'error';
+  /** Safe fields only, never the error message, detail or the request body. */
+  fields: Record<string, unknown>;
+}
+
 /** How one thrown value is answered, and what is logged about it (5xx only). */
 export interface ErrorResponse {
   result: HttpResult;
-  /** Present for 5xx: safe fields only, never the error message, detail or the request body. */
-  log?: Record<string, unknown>;
+  /** Present for 5xx. */
+  log?: ErrorLog;
   /** Present for a transient failure: the label of transient_failures_total. */
   transientReason?: TransientFailureReason;
 }
@@ -69,7 +78,7 @@ function bodyParserType(cause: unknown): string | undefined {
 function internalError(error: unknown): ErrorResponse {
   return {
     result: errorResult(500, 'INTERNAL_ERROR', 'an unexpected error occurred'),
-    log: safeErrorFields(error),
+    log: { level: 'error', fields: safeErrorFields(error) },
   };
 }
 
@@ -116,7 +125,8 @@ export function toErrorResponse(error: unknown): ErrorResponse {
         ),
         headers: { 'Retry-After': '1' },
       },
-      log: safeErrorFields(error),
+      // Expected under contention and while a dependency is down; the metric raises the alarm.
+      log: { level: 'warn', fields: safeErrorFields(error) },
       transientReason: error.reason,
     };
   }
@@ -205,8 +215,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
   private logCompletion(request: HttpRequestLike, statusCode: number): void {
     // Path only: the query string may carry sensitive values.
     const path = (request.originalUrl ?? request.url ?? '').split('?')[0] ?? '';
-    const level = path.startsWith('/health') ? 'debug' : 'info';
-    this.logger[level]({ method: request.method, path, statusCode }, 'request completed');
+    this.logger[requestLogLevel(path)](
+      { method: request.method, path, statusCode },
+      'request completed',
+    );
   }
 
   /** Sends the error response; returns its status, or undefined when headers were already sent. */
@@ -216,7 +228,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
       this.metrics.increment('transient_failures_total', { reason: transientReason });
     }
     if (log !== undefined) {
-      this.logger.error(log, 'request failed with a server error');
+      this.logger[log.level](log.fields, 'request failed with a server error');
     }
     const adapter = this.adapterHost.httpAdapter;
     if (adapter.isHeadersSent(response)) {

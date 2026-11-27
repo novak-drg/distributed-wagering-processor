@@ -136,14 +136,25 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
             receivedAt,
           });
 
-    let outcome: ApplyWagerTransactionOutcome;
+    let durationMs: number | undefined;
     try {
-      outcome = await this.runner.run(() => this.apply(tx, context, delivery));
-    } catch (error) {
-      outcome = await this.recover(error, tx);
+      let outcome: ApplyWagerTransactionOutcome;
+      try {
+        outcome = await this.runner.run(() => this.apply(tx, context, delivery));
+      } catch (error) {
+        outcome = await this.recover(error, tx);
+      }
+      durationMs = performance.now() - startedAt;
+      this.record(outcome, command, context, durationMs);
+      return outcome;
+    } finally {
+      // Every run past validation, a failure included: lock and statement timeouts, the slow
+      // tail, end in an error rather than an outcome.
+      this.metrics.observe(
+        'wager_transaction_processing_seconds',
+        (durationMs ?? performance.now() - startedAt) / 1000,
+      );
     }
-    this.record(outcome, command, context, performance.now() - startedAt);
-    return outcome;
   }
 
   /** Pure validation before any I/O: a request the domain refuses never opens a transaction. */
@@ -319,7 +330,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     return outcome;
   }
 
-  /** One log line and the metrics of an outcome. No playerId, amount, balance or key. */
+  /** One log line and the counters of an outcome. No playerId, amount, balance or key. */
   private record(
     outcome: ApplyWagerTransactionOutcome,
     command: SubmitWagerTransactionCommand,
@@ -360,7 +371,6 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       fields.messageId = context.inbox.messageId;
     }
     fields.durationMs = durationMs;
-    this.metrics.observe('wager_transaction_processing_ms', durationMs);
     this.logger.info(fields, 'wager transaction handled');
   }
 }

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { DEFAULT_TRANSACTION_RUNNER_OPTIONS } from '../../../src/database/mikro-orm-transaction-runner.ts';
 import { seriesKey } from '../../../src/platform/in-memory-metrics.ts';
 import type {
   ApplyContext,
@@ -6,8 +7,13 @@ import type {
   SubmitWagerTransactionCommand,
 } from '../../../src/wagering/application/apply-wager-transaction.contract.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
+import { holdWalletLocks } from '../api/support.ts';
+import { findClosedPort, type RunningApp, startApp } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { integrationConfig } from '../support/env.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
+import { type ParsedFamily, parsePrometheusText, sampleValue } from '../support/prometheus-text.ts';
 import {
   brl,
   CONSUMER,
@@ -15,10 +21,14 @@ import {
   createHarness,
   type Harness,
   type LogLine,
+  newKey,
   newWallet,
   PROVIDER,
   type WalletRef,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('37.19', '475.15', '512.34');
 
 // Section 12 for the use case: one log line per outcome with the identifiers and nothing
 // sensitive, and the counters and the latency histogram of each outcome.
@@ -40,7 +50,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   harness = createHarness(db);
   wallet = await newWallet(db, OPENING_BALANCE);
-  secretKey = `secret-key-${newId()}`;
+  secretKey = newKey('secret-key');
   messageId = `msg-${newId()}`;
   const http: ApplyContext = { correlationId: CORRELATION_ID };
   const queue: ApplyContext = {
@@ -62,7 +72,7 @@ beforeAll(async () => {
       http,
     ],
     [{ ...bet, money: brl('1.00') }, http],
-    [{ ...bet, idempotencyKey: `secret-other-${newId()}` }, http],
+    [{ ...bet, idempotencyKey: newKey('secret-other') }, http],
     [command({ id: newId(), playerId: wallet.playerId }), http],
     [command(wallet, { money: brl('1.00') }), queue],
   ];
@@ -192,12 +202,81 @@ describe('metrics', () => {
     });
   });
 
-  it('observes the processing time of every outcome, as logged', () => {
+  it('observes the processing time of every outcome, as logged, in seconds', () => {
     const { histograms } = harness.metrics.snapshot();
-    expect(Object.keys(histograms)).toEqual(['wager_transaction_processing_ms']);
-    expect(histograms.wager_transaction_processing_ms).toEqual(
-      harness.logger.lines.map((entry) => entry.fields.durationMs as number),
+    expect(Object.keys(histograms)).toEqual(['wager_transaction_processing_seconds']);
+    expect(histograms.wager_transaction_processing_seconds).toEqual(
+      harness.logger.lines.map((entry) => (entry.fields.durationMs as number) / 1000),
     );
-    expect(histograms.wager_transaction_processing_ms).toHaveLength(outcomes.length);
+    expect(histograms.wager_transaction_processing_seconds).toHaveLength(outcomes.length);
+  });
+});
+
+describe('the processing time of a run that ends in a lock timeout', () => {
+  const LOCK_TIMEOUT_MS = 200;
+  let app: RunningApp;
+
+  beforeAll(async () => {
+    // SQS refuses connections: the scrape leaves the queue gauges out and reads no real queue.
+    const config = integrationConfig({
+      DATABASE_NAME: db.name,
+      SQS_ENDPOINT: `http://127.0.0.1:${await findClosedPort()}`,
+    });
+    app = await startApp(config, {
+      transactionRunnerOptions: {
+        ...DEFAULT_TRANSACTION_RUNNER_OPTIONS,
+        lockTimeoutMs: LOCK_TIMEOUT_MS,
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  const scrape = async (): Promise<ParsedFamily[]> =>
+    parsePrometheusText(await (await fetch(`${app.baseUrl}/metrics`)).text());
+
+  const sampleOr0 = (families: ParsedFamily[], name: string, labels?: Record<string, string>) =>
+    sampleValue(families, name, labels) ?? 0;
+
+  it('answers 503 and still observes the run, its wait for the lock included', async () => {
+    const target = await newWallet(db, '88.41');
+    const cmd = command(target, { money: brl('12.73') });
+    const before = await scrape();
+    const holder = await holdWalletLocks(db.orm, [target.id]);
+    let status: number;
+    try {
+      const response = await fetch(`${app.baseUrl}/wagering/transactions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'Idempotency-Key': cmd.idempotencyKey },
+        body: JSON.stringify({
+          providerId: cmd.providerId,
+          externalTransactionId: cmd.externalTransactionId,
+          playerId: cmd.playerId,
+          walletId: cmd.walletId,
+          roundId: cmd.roundId,
+          gameId: cmd.gameId,
+          kind: cmd.kind,
+          money: cmd.money.toJSON(),
+        }),
+      });
+      status = response.status;
+      await response.arrayBuffer();
+    } finally {
+      await holder.release();
+    }
+    const after = await scrape();
+
+    expect(status).toBe(503);
+    const delta = (name: string, labels?: Record<string, string>) =>
+      sampleOr0(after, name, labels) - sampleOr0(before, name, labels);
+    expect(delta('transient_failures_total', { reason: 'LOCK_TIMEOUT' })).toBe(1);
+    expect(delta('wager_transaction_processing_seconds_count')).toBe(1);
+    expect(delta('wager_transaction_processing_seconds_sum')).toBeGreaterThanOrEqual(
+      LOCK_TIMEOUT_MS / 1000 - 0.01,
+    );
+    // No outcome: nothing counted by status.
+    expect(after.find((family) => family.name === 'wager_transactions_total')?.samples).toEqual([]);
   });
 });

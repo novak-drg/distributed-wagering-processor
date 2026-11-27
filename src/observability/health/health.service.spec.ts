@@ -77,6 +77,44 @@ describe('HealthService.readiness', () => {
   });
 });
 
+describe('HealthService.readiness during shutdown', () => {
+  it('reports shutting_down after onModuleDestroy, with every dependency up', async () => {
+    const service = new HealthService(up, up, 50, logger);
+    service.onModuleDestroy();
+    expect(await service.readiness()).toEqual({
+      status: 'shutting_down',
+      checks: { postgres: 'up', sqs: 'up' },
+    });
+  });
+
+  it('reports shutting_down after onModuleDestroy with a dependency down, still naming it', async () => {
+    const service = new HealthService(up, down, 50, logger);
+    service.onModuleDestroy();
+    expect(await service.readiness()).toEqual({
+      status: 'shutting_down',
+      checks: { postgres: 'up', sqs: 'down' },
+    });
+  });
+
+  it('reports shutting_down when shutdown starts while the checks run', async () => {
+    let finish: () => void = () => {};
+    const pending: DependencyChecker = {
+      check: () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    };
+    const service = new HealthService(pending, up, 500, logger);
+    const report = service.readiness();
+    service.onModuleDestroy();
+    finish();
+    expect(await report).toEqual({
+      status: 'shutting_down',
+      checks: { postgres: 'up', sqs: 'up' },
+    });
+  });
+});
+
 describe('HealthService failure log', () => {
   it('logs the error name and code, never the message, and keeps it out of the report', async () => {
     const driverError = Object.assign(new Error(`password authentication failed: ${MARKER}`), {

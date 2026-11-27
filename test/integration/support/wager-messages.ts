@@ -1,4 +1,4 @@
-import { newId } from './fixtures.ts';
+import { markGeneratedAmounts, markGeneratedTexts, newId } from './fixtures.ts';
 
 // The WagerTransactionRequested message of the challenge (section 10), as it travels on the queue:
 // plain JSON, money as strings.
@@ -42,7 +42,7 @@ export function wagerMessage(
 ): WagerMessage {
   const providerId = overrides.data?.providerId ?? 'provider-a';
   const externalTransactionId = overrides.data?.externalTransactionId ?? `ext-${newId()}`;
-  return {
+  const message: WagerMessage = {
     messageId: overrides.messageId ?? `msg-${newId()}`,
     type: overrides.type ?? 'WagerTransactionRequested',
     occurredAt: overrides.occurredAt ?? new Date().toISOString(),
@@ -59,6 +59,9 @@ export function wagerMessage(
       ...overrides.data,
     },
   };
+  markGeneratedTexts(message.data.playerId, message.data.idempotencyKey);
+  markGeneratedAmounts(message.data.money.amount);
+  return message;
 }
 
 /** The message as the body of an SQS send. */

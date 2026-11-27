@@ -3,6 +3,7 @@ import type { WalletRow } from '../../src/wallet/infrastructure/persistence/wall
 import { CURRENCY, GAME, IDEMPOTENCY_KEY, PROVIDER, ROUND } from '../integration/api/support.ts';
 import { type OutboxRow, outboxRows } from '../integration/outbox/support.ts';
 import { newId, openWallet, walletBalances } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import type {
   HeldCall,
@@ -170,9 +171,13 @@ async function killAtOnce(instance: Instance, taken: Taken): Promise<void> {
 
 function betOn(wallet: WalletRow, amount: string): Bet {
   const externalTransactionId = `ext-${newId()}`;
+  const key = `${PROVIDER}:${externalTransactionId}`;
+  markSensitiveText(key);
+  // The amount of the bet and the balance it leaves in the wallet.
+  markSensitiveAmount(amount, '90.00');
   return {
     externalTransactionId,
-    key: `${PROVIDER}:${externalTransactionId}`,
+    key,
     body: {
       providerId: PROVIDER,
       externalTransactionId,

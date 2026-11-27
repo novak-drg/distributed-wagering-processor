@@ -9,6 +9,7 @@ import {
 } from '../integration/api/support.ts';
 import type { LogRecord } from '../integration/support/app-factory.ts';
 import { newId } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import { type WagerMessage, wagerMessage } from '../integration/support/wager-messages.ts';
 import { expectFinalConsistency } from './support/final-consistency.ts';
@@ -36,6 +37,7 @@ const QUEUE_BETS_PER_WALLET = 15;
 const REFUNDS_PER_WALLET = 2;
 /** 1000.00 minus 30 bets of 1.00, plus the 2 refunds that give two of them back. */
 const EXPECTED_BALANCE = '972.00';
+markSensitiveAmount(OPENING_BALANCE, STAKE.amount, EXPECTED_BALANCE);
 
 /**
  * Deaths fire once more than this many HTTP bets were answered: a quarter and a half of them, so
@@ -283,8 +285,10 @@ async function valuesOf<T>(promises: readonly Promise<T>[]): Promise<T[]> {
 async function openWallets(): Promise<Wallet[]> {
   const wallets: Wallet[] = [];
   for (let index = 0; index < WALLETS; index += 1) {
+    const playerId = `player-${newId()}`;
+    markSensitiveText(playerId);
     const response = await env.api(NAMES[index % NAMES.length] as string).post('/wallets', {
-      playerId: `player-${newId()}`,
+      playerId,
       initialBalance: { amount: OPENING_BALANCE, currency: CURRENCY },
     });
     expect(response.status).toBe(201);
@@ -295,8 +299,10 @@ async function openWallets(): Promise<Wallet[]> {
 
 function httpBet(wallet: Wallet): HttpBet {
   const externalTransactionId = `ext-${newId()}`;
+  const key = `${PROVIDER}:${externalTransactionId}`;
+  markSensitiveText(key);
   return {
-    key: `${PROVIDER}:${externalTransactionId}`,
+    key,
     body: {
       providerId: PROVIDER,
       externalTransactionId,

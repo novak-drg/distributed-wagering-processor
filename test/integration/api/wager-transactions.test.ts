@@ -5,6 +5,7 @@ import { Money } from '../../../src/shared/money.ts';
 import { computePayloadHash } from '../../../src/wagering/application/payload-hash.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { insertTransaction, newId } from '../support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
 import {
   type ApiContext,
   bet,
@@ -25,6 +26,9 @@ import {
   submit,
   type WalletView,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('99999999999999999.99');
 
 // POST /wagering/transactions and the two transaction lookups through the real application: every
 // result status (200, 202, and 422 for a rejection or a recorded failure), replay with the same
@@ -352,6 +356,7 @@ describe('POST /wagering/transactions: conflicts and unknown wallets', () => {
     const before = await rowCounts(ctx);
     const otherKey = `other-${newId()}`;
     ctx.secretTexts.add(otherKey);
+    markSensitiveText(otherKey);
 
     const response = await submit(ctx, { key: otherKey, body: original.body });
 
@@ -434,6 +439,7 @@ describe('POST /wagering/transactions: invalid requests', () => {
     const first = `${submission.key}-a`;
     const second = `${submission.key}-b`;
     ctx.secretTexts.add(first).add(second);
+    markSensitiveText(first, second);
     const twice = rawSubmission(submission.body, [first, second]);
 
     // The same bytes, sent to a bare HTTP server, arrive as two separate header lines.

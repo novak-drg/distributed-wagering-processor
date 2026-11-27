@@ -14,6 +14,7 @@ import {
   type WalletLedgerEntryRow,
 } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import type { TestDatabase } from './database.ts';
+import { markSensitiveAmount, markSensitiveText } from './log-hygiene.ts';
 
 // Prerequisites built straight from SQL and records, never through the repositories, so every
 // persistence test can share them.
@@ -24,6 +25,23 @@ export const DEFAULT_PROVIDER_ID = 'provider-1';
 export const INTERNAL_PROVIDER_ID = 'internal';
 
 const TERMINAL_STATUSES = new Set(['PROCESSED', 'REJECTED', 'FAILED']);
+
+/**
+ * Registers texts a generator produced as ones no log line may contain. A blank text is left out:
+ * tests build one only to have it refused, and it would be found in every line.
+ */
+export function markGeneratedTexts(...texts: string[]): void {
+  markSensitiveText(...texts.filter((text) => text.trim() !== ''));
+}
+
+/**
+ * Registers amounts a generator produced as ones no log line may contain. Only decimal strings with
+ * 2 places count: any other value is built to be refused, and a bare integer would match unrelated
+ * tokens such as a part of an id.
+ */
+export function markGeneratedAmounts(...amounts: string[]): void {
+  markSensitiveAmount(...amounts.filter((amount) => /^\d+\.\d{2}$/.test(amount)));
+}
 
 /** A new UUIDv7, the id format the application generates. */
 export function newId(): string {
@@ -111,6 +129,8 @@ export async function openWallet(
     createdAt: at,
     updatedAt: at,
   };
+  markGeneratedTexts(wallet.playerId);
+  markGeneratedAmounts(amount);
   if (balance.isZero()) {
     await db.orm.em.fork().insert(WalletRecord, wallet);
     return { wallet };
@@ -194,7 +214,7 @@ export function transactionRow(options: TransactionRowOptions): WagerTransaction
       : status === 'REJECTED'
         ? 'INSUFFICIENT_FUNDS'
         : null;
-  return {
+  const row: WagerTransactionRow = {
     id: newId(),
     providerId,
     externalTransactionId,
@@ -217,6 +237,12 @@ export function transactionRow(options: TransactionRowOptions): WagerTransaction
     processedAt: TERMINAL_STATUSES.has(status) ? createdAt : null,
     ...options,
   };
+  markGeneratedTexts(row.playerId, row.idempotencyKey);
+  markGeneratedAmounts(row.amount);
+  if (row.observedBalanceAmount !== null) {
+    markGeneratedAmounts(row.observedBalanceAmount);
+  }
+  return row;
 }
 
 /**
@@ -343,6 +369,7 @@ async function writeMovement(
     createdAt: at,
   };
   await em.insert(WalletLedgerEntryRecord, entry);
+  markGeneratedAmounts(entry.balanceBefore, entry.balanceAfter);
   return { wallet, entry };
 }
 

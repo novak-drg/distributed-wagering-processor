@@ -13,11 +13,12 @@ export type CounterName =
   | 'pending_reference_retries_total'
   | 'pending_references_resolved_total';
 
-/** Histograms the application observes into. The `_seconds` ones take seconds, as a float. */
+/** Histograms the application observes into. Every value is in seconds. */
 export type HistogramName =
-  | 'wager_transaction_processing_ms'
+  | 'wager_transaction_processing_seconds'
+  | 'queue_message_handling_seconds'
   | 'outbox_publish_lag_seconds'
-  | 'queue_message_handling_seconds';
+  | 'wallet_lock_wait_seconds';
 
 export type MetricLabels = Readonly<Record<string, string>>;
 

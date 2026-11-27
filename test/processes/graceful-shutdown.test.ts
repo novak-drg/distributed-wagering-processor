@@ -221,6 +221,13 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       const signalledAt = performance.now();
       const exit = first.terminate();
       await first.waitForLog('workers stopping', (line) => line.msg === 'workers stopping');
+      // The consumer, stuck on the lock, holds the shutdown open: readiness already fails.
+      const readiness = await env.api(first.name).get('/health/ready');
+      const notReadyMs = performance.now() - signalledAt;
+      expect({ status: readiness.status, readiness: readiness.body.status }).toEqual({
+        status: 503,
+        readiness: 'shutting_down',
+      });
       // The shutdown began with the first message still waiting: let it finish within the drain.
       await releaseLock();
       const code = await exitWithin(first, exit);
@@ -253,7 +260,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       await expectGroupAppliedOnce(group);
       await expectConsistent(groups);
       console.info(
-        `graceful shutdown, message finished: SIGTERM to exit in ${Math.round(stop.tookMs)} ms`,
+        `graceful shutdown, message finished: SIGTERM to readiness 503 in ${Math.round(notReadyMs)} ms, to exit in ${Math.round(stop.tookMs)} ms`,
       );
     });
 

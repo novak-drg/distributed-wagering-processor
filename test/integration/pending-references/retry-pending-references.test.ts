@@ -6,6 +6,7 @@ import type { WagerTransaction } from '../../../src/wagering/domain/wager-transa
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   brl,
   command,
@@ -34,6 +35,9 @@ import {
   runnerOver,
   waitingCount,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('75.00');
 
 // The worker over the real repositories, with a fixed clock moved by hand to each nextAttemptAt:
 // nothing waits for the backoff to pass. Every test leaves no transaction waiting, because a pass

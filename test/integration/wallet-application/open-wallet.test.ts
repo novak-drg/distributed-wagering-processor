@@ -16,6 +16,7 @@ import type { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId, walletBalances } from '../support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
 import {
   brl,
   CURRENCY,
@@ -29,6 +30,9 @@ import {
   stateInsideTransaction,
   walletApplication,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('20.00');
 
 // OpenWalletUseCase over the real repositories: what each opening leaves in the five tables.
 
@@ -47,7 +51,9 @@ class WorkFailed extends Error {
 }
 
 function newPlayerId(): string {
-  return `player-${newId()}`;
+  const playerId = `player-${newId()}`;
+  markSensitiveText(playerId);
+  return playerId;
 }
 
 function opened(outcome: OpenWalletOutcome): Wallet {
@@ -467,6 +473,7 @@ describe('log', () => {
   it('logs the walletId and the outcome, never the playerId or the amount', async () => {
     const app = walletApplication(db);
     const playerId = `secret-player-${newId()}`;
+    markSensitiveText(playerId);
 
     const wallet = opened(
       await app.open.execute({ playerId, initialBalance: brl('123.45') }, { correlationId: 'c' }),

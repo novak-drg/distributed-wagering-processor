@@ -20,7 +20,14 @@ import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infras
 import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import type { TestDatabase } from '../support/database.ts';
-import { newId, openWallet, walletBalances } from '../support/fixtures.ts';
+import {
+  markGeneratedAmounts,
+  markGeneratedTexts,
+  newId,
+  openWallet,
+  walletBalances,
+} from '../support/fixtures.ts';
+import { recordLogLine } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 
 // The use case built from the real repositories over a test database, plus readers of what the
@@ -33,6 +40,7 @@ export const GAME = 'fortune-chimp';
 export const CONSUMER = 'wager-transactions-consumer';
 
 export function brl(amount: string): Money {
+  markGeneratedAmounts(amount);
   return Money.from({ amount, currency: CURRENCY });
 }
 
@@ -44,25 +52,68 @@ export interface LogLine {
   message: string;
 }
 
-/** Keeps every line in memory, in order. */
+/** An `Error` as plain fields (JSON would write `{}`), so the sweep sees what it says. */
+function errorsAsObjects(_key: string, value: unknown): unknown {
+  if (!(value instanceof Error)) {
+    return value;
+  }
+  return {
+    name: value.name,
+    message: value.message,
+    stack: value.stack,
+    ...(value.cause === undefined ? {} : { cause: value.cause }),
+  };
+}
+
+/**
+ * A line a harness logger received, as JSON like the application's own, with an `Error` in the
+ * fields written out in full: this record is the test's own, never the application's output. A
+ * field that cannot be serialized leaves only the level and the message: a test logger never fails
+ * an operation.
+ */
+export function harnessLineOf(level: string, message: string, fields: LogFields): string {
+  try {
+    return JSON.stringify({ level, msg: message, ...fields }, errorsAsObjects);
+  } catch {
+    return JSON.stringify({ level, msg: message });
+  }
+}
+
+/** Keeps a line a harness logger received for the log sweep of the run. */
+export function recordHarnessLine(level: string, message: string, fields: LogFields): void {
+  recordLogLine('harness', harnessLineOf(level, message, fields));
+}
+
+/** Keeps every line in memory, in order, and for the log sweep. */
 export class CapturingLogger implements ApplicationLogger {
   readonly lines: LogLine[] = [];
 
   debug(fields: LogFields, message: string): void {
     this.lines.push({ level: 'debug', fields, message });
+    recordHarnessLine('debug', message, fields);
   }
 
   info(fields: LogFields, message: string): void {
     this.lines.push({ level: 'info', fields, message });
+    recordHarnessLine('info', message, fields);
   }
 
   warn(fields: LogFields, message: string): void {
     this.lines.push({ level: 'warn', fields, message });
+    recordHarnessLine('warn', message, fields);
   }
 
   error(fields: LogFields, message: string): void {
     this.lines.push({ level: 'error', fields, message });
+    recordHarnessLine('error', message, fields);
   }
+}
+
+/** A new idempotency key, `prefix` and a UUID, that no log line may contain. */
+export function newKey(prefix: string): string {
+  const key = `${prefix}-${newId()}`;
+  markGeneratedTexts(key);
+  return key;
 }
 
 /** A clock that stays where it is set. */
@@ -189,7 +240,7 @@ export function command(
 ): SubmitWagerTransactionCommand {
   const providerId = overrides.providerId ?? PROVIDER;
   const externalTransactionId = overrides.externalTransactionId ?? `ext-${newId()}`;
-  return {
+  const built: SubmitWagerTransactionCommand = {
     idempotencyKey: `${providerId}:${externalTransactionId}`,
     providerId,
     externalTransactionId,
@@ -201,6 +252,9 @@ export function command(
     money: brl('25.00'),
     ...overrides,
   };
+  markGeneratedTexts(built.playerId, built.idempotencyKey);
+  markGeneratedAmounts(built.money.toJSON().amount);
+  return built;
 }
 
 // ---- what the database holds ---------------------------------------------------------------

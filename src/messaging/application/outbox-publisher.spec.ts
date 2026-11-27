@@ -150,7 +150,12 @@ class ScriptedClock implements Clock {
 const PLAYER = 'player-secret-77';
 const AMOUNT = '73.19';
 
-function message(id: string, eventType = 'WagerTransactionProcessed', attempts = 0) {
+function message(
+  id: string,
+  eventType = 'WagerTransactionProcessed',
+  attempts = 0,
+  occurredAt = OCCURRED_AT,
+) {
   return OutboxMessage.rehydrate({
     id,
     aggregateId: `aggregate-${id}`,
@@ -168,7 +173,7 @@ function message(id: string, eventType = 'WagerTransactionProcessed', attempts =
         note: SECRET,
       },
     },
-    occurredAt: OCCURRED_AT,
+    occurredAt,
     attempts,
     ...(attempts > 0 ? { nextAttemptAt: CLAIMED_AT } : {}),
   });
@@ -295,6 +300,19 @@ describe('OutboxPublisher', () => {
     expect(metrics.observations).toEqual([
       { name: 'outbox_publish_lag_seconds', value: 1.25, labels: undefined },
       { name: 'outbox_publish_lag_seconds', value: 1.25, labels: undefined },
+    ]);
+  });
+
+  it('observes a lag of 0 for an event stamped by a clock ahead of this one', async () => {
+    const ahead = new Date(PUBLISHED_AT.getTime() + 2_000);
+    const { metrics, outboxPublisher } = setup([
+      message('event-1', 'WagerTransactionProcessed', 0, ahead),
+    ]);
+
+    await outboxPublisher.publishDue();
+
+    expect(metrics.observations).toEqual([
+      { name: 'outbox_publish_lag_seconds', value: 0, labels: undefined },
     ]);
   });
 

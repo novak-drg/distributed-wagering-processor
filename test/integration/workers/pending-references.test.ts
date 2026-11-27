@@ -8,6 +8,7 @@ import {
 import { waitUntilEmpty } from '../consumer/support.ts';
 import { drainEvents, idsByGroup } from '../outbox/support.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { ledgerOf, transactionsOf } from '../wagering-application/support.ts';
 import {
   createWorld,
@@ -19,6 +20,9 @@ import {
   waitForStatus,
   waitUntilOutboxPublished,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('10.00', '25.00');
 
 // A REFUND and a ROLLBACK delivered by the queue before the BETs they reverse: both wait as
 // PENDING_REFERENCE, and the reference worker of the application settles them once the BETs exist.

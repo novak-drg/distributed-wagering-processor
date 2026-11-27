@@ -8,6 +8,7 @@ import { ID_GENERATOR, type IdGenerator } from '../shared/id-generator.ts';
 import { METRICS, type Metrics } from '../shared/metrics.ts';
 import { InMemoryMetrics, seriesKey } from './in-memory-metrics.ts';
 import { PlatformModule } from './platform.module.ts';
+import { PrometheusMetrics } from './prometheus-metrics.ts';
 import { SystemClock } from './system-clock.ts';
 import { UuidV7IdGenerator } from './uuid-v7-id-generator.ts';
 
@@ -33,18 +34,24 @@ describe('PlatformModule', () => {
     expect(moduleRef.get<IdGenerator>(ID_GENERATOR)).toBeInstanceOf(UuidV7IdGenerator);
   });
 
-  it('points METRICS at the same InMemoryMetrics instance it exports by class', async () => {
+  it('points METRICS at the same PrometheusMetrics instance it exports by class', async () => {
     const moduleRef = await compile();
     const metrics = moduleRef.get<Metrics>(METRICS);
 
-    expect(metrics).toBeInstanceOf(InMemoryMetrics);
-    expect(metrics).toBe(moduleRef.get(InMemoryMetrics));
+    expect(metrics).toBeInstanceOf(PrometheusMetrics);
+    expect(metrics).toBe(moduleRef.get(PrometheusMetrics));
     metrics.increment('wallet_reconciliations_total', { consistent: 'true' });
     expect(
-      moduleRef.get(InMemoryMetrics).snapshot().counters[
+      moduleRef.get(PrometheusMetrics).snapshot().counters[
         seriesKey('wallet_reconciliations_total', { consistent: 'true' })
       ],
     ).toBe(1);
+  });
+
+  it('no longer provides InMemoryMetrics, which keeps every observed value', async () => {
+    const moduleRef = await compile();
+
+    expect(() => moduleRef.get(InMemoryMetrics)).toThrow();
   });
 
   it('serves APPLICATION_LOGGER with the LOGGER instance itself', async () => {

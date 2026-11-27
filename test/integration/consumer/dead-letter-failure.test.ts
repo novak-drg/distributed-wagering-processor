@@ -5,6 +5,7 @@ import { createSqsClient } from '../../../src/messaging/sqs/sqs.client.ts';
 import { SqsQueueConsumer } from '../../../src/messaging/sqs/sqs-queue-consumer.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
+import { markSensitiveText } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { SqsProxy } from '../support/proxies.ts';
 import { createTestQueues, type TestQueues } from '../support/queues.ts';
@@ -28,6 +29,7 @@ import {
 setDefaultTimeout(60_000);
 
 const POISON = '{"messageId": "poison", "type": not json';
+markSensitiveText(POISON);
 
 let db: TestDatabase;
 let queues: TestQueues;

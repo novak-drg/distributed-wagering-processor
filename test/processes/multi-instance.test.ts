@@ -13,6 +13,7 @@ import {
   type WalletView,
 } from '../integration/api/support.ts';
 import { newId } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import type { SqsCall } from '../integration/support/proxies.ts';
 import { wagerMessage } from '../integration/support/wager-messages.ts';
@@ -122,8 +123,11 @@ async function openWalletOn(
   finalBalance: string,
   expectations: ScenarioExpectations,
 ): Promise<WalletView> {
+  const playerId = `player-${newId()}`;
+  markSensitiveText(playerId);
+  markSensitiveAmount(balance, finalBalance);
   const response = await env.api(instance).post('/wallets', {
-    playerId: `player-${newId()}`,
+    playerId,
     initialBalance: money(balance),
   });
   expect(response.status).toBe(201);
@@ -135,9 +139,12 @@ async function openWalletOn(
 /** A BET with a new external id and the key "{providerId}:{externalTransactionId}". */
 function betOn(wallet: WalletView, amount: string, expectations: ScenarioExpectations): Bet {
   const externalTransactionId = `ext-${newId()}`;
+  const key = `${PROVIDER}:${externalTransactionId}`;
+  markSensitiveText(key);
+  markSensitiveAmount(amount);
   expectations.transactions.push({ providerId: PROVIDER, externalTransactionId });
   return {
-    key: `${PROVIDER}:${externalTransactionId}`,
+    key,
     body: {
       providerId: PROVIDER,
       externalTransactionId,
@@ -195,6 +202,7 @@ function balancesAfterDebits(opening: string, amount: string, count: number): st
     balance = balance.subtract(debit);
     balances.push(balance.toJSON().amount);
   }
+  markSensitiveAmount(opening, amount, ...balances);
   return balances;
 }
 

@@ -161,9 +161,10 @@ export class OutboxPublisher {
   private record(pass: PassOutcome, report: OutboxPublishReport, durationMs: number): void {
     for (const message of pass.published) {
       this.metrics.increment('outbox_events_published_total', { event_type: message.eventType });
+      // Another instance's clock may be ahead of this one's: a lag is never below 0.
       this.metrics.observe(
         'outbox_publish_lag_seconds',
-        (pass.at.getTime() - message.occurredAt.getTime()) / 1000,
+        Math.max(0, (pass.at.getTime() - message.occurredAt.getTime()) / 1000),
       );
     }
     for (const { message, reason } of pass.failed) {

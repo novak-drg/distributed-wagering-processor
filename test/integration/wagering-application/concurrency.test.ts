@@ -13,6 +13,7 @@ import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-trans
 import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   backendPid,
   bound,
@@ -33,6 +34,9 @@ import {
   waitForLockWaiters,
   walletState,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('20.00', '75.00');
 
 // Section 13, concurrency items 1, 2 and 3, through the use case. Every execution is its own
 // runner transaction on its own pooled connection, all started at once. Where the overlap matters

@@ -13,6 +13,7 @@ import {
 } from '../consumer/support.ts';
 import { drainEvents, outboxRows } from '../outbox/support.ts';
 import { openWallet } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import {
   ALL_WORKERS,
@@ -25,6 +26,9 @@ import {
   type World,
   waitUntilOutboxPublished,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('10.00', '100.00');
 
 // A restart in the same process: the first instance stops while a message is held up on a locked
 // wallet, its drain gives the message back, and a second instance over the same database and queues

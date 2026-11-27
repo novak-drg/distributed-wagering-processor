@@ -4,6 +4,7 @@ import type { WagerTransaction } from '../../../src/wagering/domain/wager-transa
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { markSensitiveText } from '../support/log-hygiene.ts';
 import {
   bound,
   brl,
@@ -36,6 +37,7 @@ import {
 const T0 = new Date('2026-11-27T12:00:00.000Z');
 const TIMEOUT_MS = 30_000;
 const SECRET = 'secret-value-7731';
+markSensitiveText(SECRET, 'this test refuses');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 let db: TestDatabase;

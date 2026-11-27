@@ -139,6 +139,26 @@ const LAYERS: Layer[] = [
     anchor: join(SRC, 'platform', 'uuid-v7-id-generator.ts'),
   },
   {
+    name: 'observability/metrics',
+    dir: join(SRC, 'observability', 'metrics'),
+    // The scrape reads the counters of platform and the gauges of the queues and the database: no
+    // domain, no use case, no persistence of an area.
+    allowedDirs: [
+      join(SRC, 'observability', 'metrics'),
+      join(SRC, 'shared'),
+      join(SRC, 'platform'),
+      join(SRC, 'config'),
+      join(SRC, 'messaging', 'sqs'),
+    ],
+    // The endpoint skips authentication like the health checks.
+    allowedFiles: [join(SRC, 'http', 'auth', 'public.decorator.ts')],
+    // pg for the gauges' own pool, apart from the ORM's.
+    allowedPackages: ['@nestjs/common', '@aws-sdk/client-sqs', 'pg'],
+    // The module's spec resolves its providers in a Nest testing container.
+    specPackages: ['@nestjs/testing'],
+    anchor: join(SRC, 'observability', 'metrics', 'metrics-scrape.ts'),
+  },
+  {
     name: 'wagering/application',
     dir: join(SRC, 'wagering', 'application'),
     allowedDirs: [
@@ -596,6 +616,51 @@ describe('findViolations for platform', () => {
 
     expect(findViolations(platform, join(SRC, 'platform', 'x.spec.ts'), source)).toEqual([]);
     expect(findViolations(platform, platformFile, source)).toHaveLength(1);
+  });
+});
+
+describe('findViolations for observability/metrics', () => {
+  const metrics = LAYERS.find((candidate) => candidate.name === 'observability/metrics') as Layer;
+  const metricsFile = join(SRC, 'observability', 'metrics', 'x.ts');
+
+  it('lets metrics import shared, platform, config, the SQS adapters, Public, Nest, the SDK and pg', () => {
+    const source = [
+      `import { Module } from '@nestjs/common';`,
+      `import { GetQueueAttributesCommand } from '@aws-sdk/client-sqs';`,
+      `import { Pool } from 'pg';`,
+      `import { safeErrorFields } from '../../shared/error-fields.ts';`,
+      `import { PrometheusMetrics } from '../../platform/prometheus-metrics.ts';`,
+      `import { APP_CONFIG } from '../../config/config.module.ts';`,
+      `import { QueueUrls } from '../../messaging/sqs/queue-urls.ts';`,
+      `import { Public } from '../../http/auth/public.decorator.ts';`,
+      `import { GAUGES } from './gauges.ts';`,
+    ].join('\n');
+
+    expect(findViolations(metrics, metricsFile, source)).toEqual([]);
+  });
+
+  it('keeps metrics away from the domains, the use cases, persistence and the rest of http', () => {
+    const source = [
+      `import { Wallet } from '../../wallet/domain/wallet.ts';`,
+      `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
+      `import { X } from '../../wagering/application/apply-wager-transaction.use-case.ts';`,
+      `import { Y } from '../../wallet/application/open-wallet.use-case.ts';`,
+      `import { OutboxMessage } from '../../messaging/domain/outbox-message.ts';`,
+      `import { R } from '../../messaging/infrastructure/persistence/mikro-orm-outbox.repository.ts';`,
+      `import { errorBody } from '../../http/error-body.ts';`,
+      `import { MikroORM } from '@mikro-orm/postgresql';`,
+    ].join('\n');
+
+    expect(findViolations(metrics, metricsFile, source)).toHaveLength(8);
+  });
+
+  it('lets only metrics spec files import @nestjs/testing', () => {
+    const source = `import { Test } from '@nestjs/testing';`;
+
+    expect(
+      findViolations(metrics, join(SRC, 'observability', 'metrics', 'x.spec.ts'), source),
+    ).toEqual([]);
+    expect(findViolations(metrics, metricsFile, source)).toHaveLength(1);
   });
 });
 
