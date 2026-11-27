@@ -8,6 +8,7 @@ import {
   ROUND,
 } from '../integration/api/support.ts';
 import { newId, openWallet } from '../integration/support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import { holdFirst, type SqsProxy } from '../integration/support/proxies.ts';
 import { wagerMessage } from '../integration/support/wager-messages.ts';
@@ -164,6 +165,7 @@ describe('a held call', () => {
     // The long poll that the dead instance-2 left open could still take the message.
     await env.waitForCallsOfDeadInstances();
     const { wallet } = await openWallet(env.db, { balance: '100.00' });
+    markSensitiveAmount('10.00', '90.00');
     const message = wagerMessage(wallet, { data: { money: { amount: '10.00', currency: 'BRL' } } });
     const held = holdFirst(env.proxies.values(), {
       action: 'DeleteMessage',
@@ -237,6 +239,9 @@ describe('the wait for lock waiters', () => {
     await running('instance-2');
     const { wallet } = await openWallet(env.db, { balance: '100.00' });
     const externalTransactionId = `ext-${newId()}`;
+    markSensitiveText(`${PROVIDER}:${externalTransactionId}`);
+    // The stake and the balance it leaves.
+    markSensitiveAmount('10.00', '90.00');
     const body = {
       providerId: PROVIDER,
       externalTransactionId,

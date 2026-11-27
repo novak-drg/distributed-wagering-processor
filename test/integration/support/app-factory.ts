@@ -17,7 +17,7 @@ import {
   WORKERS_OPTIONS,
   type WorkersOptions,
 } from '../../../src/workers/workers.options.ts';
-import { recordLogLine } from './log-hygiene.ts';
+import { noteLogProducer, recordLogLine } from './log-hygiene.ts';
 
 /** One log line as the application wrote it: a JSON object. */
 export type LogRecord = Readonly<Record<string, unknown>>;
@@ -111,6 +111,7 @@ export async function startApp(
   config: AppConfig,
   options: StartAppOptions = {},
 ): Promise<RunningApp> {
+  noteLogProducer();
   const logs = options.logs ?? new LogCapture();
   let builder = Test.createTestingModule({ imports: [AppModule.forRoot(config)] })
     .overrideProvider(LOGGER)

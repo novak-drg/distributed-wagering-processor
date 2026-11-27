@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Subprocess } from 'bun';
 import { findClosedPort, type LogRecord } from '../../integration/support/app-factory.ts';
 import { integrationEnv } from '../../integration/support/env.ts';
-import { recordLogLine } from '../../integration/support/log-hygiene.ts';
+import { noteLogProducer, recordLogLine } from '../../integration/support/log-hygiene.ts';
 import { pollUntil } from '../../integration/support/poll.ts';
 
 // Real application processes for the tests: spawned through instance-main.ts, observed through
@@ -111,6 +111,25 @@ async function readText(
   onText(decoder.decode());
 }
 
+/** Splits text that arrives in pieces into complete lines. */
+class LineSplitter {
+  private pending = '';
+
+  push(text: string): string[] {
+    const lines = (this.pending + text).split('\n');
+    this.pending = lines.pop() ?? '';
+    return lines.map(withoutCarriageReturn).filter((line) => line !== '');
+  }
+
+  flush(): string[] {
+    const last = withoutCarriageReturn(this.pending);
+    this.pending = '';
+    return last === '' ? [] : [last];
+  }
+}
+
+const withoutCarriageReturn = (line: string): string => line.replace(/\r$/, '');
+
 /** The JSON object of a log line, or undefined when the line is anything else. */
 function logRecordOf(line: string): LogRecord | undefined {
   try {
@@ -151,9 +170,17 @@ class SpawnedInstance implements Instance {
         this.outputEnded = true;
       },
     );
+    // Whatever the process writes to stderr is a log line too, for the sweep.
+    const stderrLines = new LineSplitter();
+    const recordStderr = (lines: string[]): void => {
+      for (const line of lines) {
+        recordLogLine(`${name} stderr`, line);
+      }
+    };
     const stderrRead = readText(subprocess.stderr, (text) => {
       this.stderrText += text;
-    });
+      recordStderr(stderrLines.push(text));
+    }).finally(() => recordStderr(stderrLines.flush()));
     this.exited = Promise.all([subprocess.exited, stdoutRead, stderrRead]).then(([code]) => code);
   }
 
@@ -210,6 +237,7 @@ class SpawnedInstance implements Instance {
 }
 
 function spawnInstance(options: InstanceOptions, port: number): SpawnedInstance {
+  noteLogProducer();
   const subprocess = Bun.spawn([process.execPath, 'run', ENTRY], {
     cwd: PROJECT_ROOT,
     // Nothing of the runner's own environment: a developer's .env or the CI job's variables do

@@ -52,19 +52,36 @@ export interface LogLine {
   message: string;
 }
 
-/**
- * Keeps a line a harness logger received for the log sweep of the run, as JSON like the
- * application's own. A field that cannot be serialized leaves only the level and the message: a
- * test logger never fails an operation.
- */
-export function recordHarnessLine(level: string, message: string, fields: LogFields): void {
-  let line: string;
-  try {
-    line = JSON.stringify({ level, msg: message, ...fields });
-  } catch {
-    line = JSON.stringify({ level, msg: message });
+/** An `Error` as plain fields (JSON would write `{}`), so the sweep sees what it says. */
+function errorsAsObjects(_key: string, value: unknown): unknown {
+  if (!(value instanceof Error)) {
+    return value;
   }
-  recordLogLine('harness', line);
+  return {
+    name: value.name,
+    message: value.message,
+    stack: value.stack,
+    ...(value.cause === undefined ? {} : { cause: value.cause }),
+  };
+}
+
+/**
+ * A line a harness logger received, as JSON like the application's own, with an `Error` in the
+ * fields written out in full: this record is the test's own, never the application's output. A
+ * field that cannot be serialized leaves only the level and the message: a test logger never fails
+ * an operation.
+ */
+export function harnessLineOf(level: string, message: string, fields: LogFields): string {
+  try {
+    return JSON.stringify({ level, msg: message, ...fields }, errorsAsObjects);
+  } catch {
+    return JSON.stringify({ level, msg: message });
+  }
+}
+
+/** Keeps a line a harness logger received for the log sweep of the run. */
+export function recordHarnessLine(level: string, message: string, fields: LogFields): void {
+  recordLogLine('harness', harnessLineOf(level, message, fields));
 }
 
 /** Keeps every line in memory, in order, and for the log sweep. */

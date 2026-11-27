@@ -264,6 +264,7 @@ describe('a worker killed after the commit and before the ack', () => {
     await env.waitForCallsOfDeadInstances();
     const wallet = await openWalletThrough(first, '100.00');
     const message = betOf(wallet, '10.00');
+    markSensitiveAmount('90.00');
     const hold = armHoldFirst(env.proxies.values(), ackRule());
     try {
       const brokerMessageId = await env.queues.send(JSON.stringify(message), {
@@ -319,6 +320,7 @@ describe('a worker killed after the commit and before the ack', () => {
     await env.waitForCallsOfDeadInstances();
     const wallet = await openWalletThrough(first, '100.00');
     const messages = Array.from({ length: 10 }, () => betOf(wallet, '5.00'));
+    markSensitiveAmount('50.00');
     const hold = armHoldFirst(env.proxies.values(), ackRule());
     try {
       await sendTogether(messages, wallet);

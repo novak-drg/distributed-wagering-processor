@@ -49,7 +49,7 @@ describe('findLeaks', () => {
 
   it('finds a forbidden field at any depth, in objects and in arrays', () => {
     expect(reasonsOf(leaksOf([{ msg: 'x', balance: 1 }]))).toEqual(['forbidden field balance']);
-    expect(reasonsOf(leaksOf([{ msg: 'x', detail: { inner: { playerId: 'p' } } }]))).toEqual([
+    expect(reasonsOf(leaksOf([{ msg: 'x', request: { inner: { playerId: 'p' } } }]))).toEqual([
       'forbidden field playerId',
     ]);
     expect(reasonsOf(leaksOf([{ msg: 'x', items: [{ ok: true }, { money: {} }] }]))).toEqual([
@@ -57,9 +57,97 @@ describe('findLeaks', () => {
     ]);
   });
 
+  it('finds the fields that carry the text of an error, a message or a request', () => {
+    for (const field of [
+      'message',
+      'detail',
+      'cause',
+      'body',
+      'player_id',
+      'idempotency_key',
+      'payload_hash',
+    ]) {
+      expect(reasonsOf(leaksOf([{ msg: 'x', [field]: 'y' }]))).toEqual([
+        `forbidden field ${field}`,
+      ]);
+      expect(reasonsOf(leaksOf([{ msg: 'x', err: { inner: [{ [field]: 'y' }] } }]))).toEqual([
+        `forbidden field ${field}`,
+      ]);
+    }
+    expect(reasonsOf(leaksOf([{ msg: 'x', err: { stack: 'at run' } }]))).toEqual([
+      'forbidden field stack',
+    ]);
+  });
+
+  it('accepts the detail of the line of the queue consumer, and searches it for registered values', () => {
+    const line = {
+      level: 'warn',
+      msg: 'queue message handled',
+      detail: 'f0: is not an allowed field',
+    };
+
+    expect(leaksOf([line], ['player-abc'], ['8.23'])).toEqual([]);
+    expect(
+      reasonsOf(
+        leaksOf([{ ...line, detail: 'player-abc owes 8.23' }], ['player-abc'], ['8.23']),
+      ).sort(),
+    ).toEqual(['registered amount', 'registered text']);
+    // Anywhere else, or on another line, it is the detail of an error.
+    expect(reasonsOf(leaksOf([{ msg: 'x', detail: 'y' }]))).toEqual(['forbidden field detail']);
+    expect(reasonsOf(leaksOf([{ ...line, err: { detail: 'y' } }]))).toEqual([
+      'forbidden field detail',
+    ]);
+  });
+
+  it('accepts the msg of the line and the frames of the top-level stack', () => {
+    expect(
+      leaksOf([{ level: 'error', msg: 'failed', errorName: 'X', stack: '    at run' }]),
+    ).toEqual([]);
+  });
+
+  it('finds an amount followed by a full stop', () => {
+    expect(reasonsOf(leaksOf([{ msg: 'balance is 8.23.' }], [], ['8.23']))).toEqual([
+      'registered amount',
+    ]);
+    expect(reasonsOf(leaksOf([{ msg: 'debited 8.23. next' }], [], ['8.23']))).toEqual([
+      'registered amount',
+    ]);
+    expect(reasonsOf(leaksOf(['balance is 8.23.'], [], ['8.23']))).toEqual(['registered amount']);
+  });
+
+  it('finds the same amount written with zeros added', () => {
+    for (const text of ['8.2300', '8.230', 'balance 8.2300.', '8.2300 BRL', '=8.230,']) {
+      expect(reasonsOf(leaksOf([{ msg: text }], [], ['8.23']))).toEqual(['registered amount']);
+    }
+  });
+
   it('does not accuse an amount inside a bigger number', () => {
-    expect(leaksOf([{ msg: 'driver pg@18.237 loaded' }], [], ['8.23'])).toEqual([]);
-    expect(leaksOf([{ msg: 'took 1008.23 ms' }], [], ['8.23'])).toEqual([]);
+    for (const text of [
+      'driver pg@18.237 loaded',
+      'took 1008.23 ms',
+      'took 18.23',
+      'took 18.23.',
+      'value 8.231',
+      'value 8.2305',
+      'version 8.23.5',
+      'at .8.23',
+    ]) {
+      expect(leaksOf([{ msg: text }], [], ['8.23'])).toEqual([]);
+    }
+    // Zeros only extend an amount written with decimals.
+    expect(leaksOf([{ msg: 'took 80 ms' }], [], ['8'])).toEqual([]);
+  });
+
+  it('finds a registered text or amount used as a key', () => {
+    expect(reasonsOf(leaksOf([{ msg: 'x', 'player-abc': 1 }], ['player-abc']))).toEqual([
+      'registered text',
+    ]);
+    expect(
+      reasonsOf(leaksOf([{ msg: 'x', counts: { 'player "abc"': 1 } }], ['player "abc"'])),
+    ).toEqual(['registered text']);
+    expect(reasonsOf(leaksOf([{ msg: 'x', '8.23': 1 }], [], ['8.23']))).toEqual([
+      'registered amount',
+    ]);
   });
 
   it('does not search the timestamp or the stack of the line for amounts', () => {
@@ -73,8 +161,32 @@ describe('findLeaks', () => {
     expect(leaksOf([line], [], ['8.23'])).toEqual([]);
   });
 
-  it('does not take a JSON number for an amount', () => {
-    expect(leaksOf([{ msg: 'x', durationMs: 8.23, count: 8.23 }], [], ['8.23'])).toEqual([]);
+  it('finds a JSON number equal to an amount, at any depth', () => {
+    expect(reasonsOf(leaksOf([{ msg: 'x', total: 8.23 }], [], ['8.23']))).toEqual([
+      'registered amount',
+    ]);
+    expect(
+      reasonsOf(leaksOf([{ msg: 'x', rows: [{ sum: { value: 8.2 } }] }], [], ['8.20'])),
+    ).toEqual(['registered amount']);
+    expect(reasonsOf(leaksOf([{ msg: 'x', total: -4321.98 }], [], ['-4321.98']))).toEqual([
+      'registered amount',
+    ]);
+  });
+
+  it('does not take a different number, or a whole one, for an amount', () => {
+    expect(leaksOf([{ msg: 'x', total: 8.231, count: 9, status: 82.3 }], [], ['8.23'])).toEqual([]);
+    // A duration of 1 ms or a status of 200 is no 1.00 or 200.00: whole numbers are not told.
+    const whole = { msg: 'x', durationMs: 1, statusCode: 200 };
+    expect(leaksOf([whole], [], ['1.00', '200.00'])).toEqual([]);
+  });
+
+  it('does not take a duration for an amount', () => {
+    const line = { msg: 'request completed', durationMs: 0.34, nested: { waitSeconds: 0.34 } };
+
+    expect(leaksOf([line], [], ['0.34'])).toEqual([]);
+    expect(reasonsOf(leaksOf([{ ...line, total: 0.34 }], [], ['0.34']))).toEqual([
+      'registered amount',
+    ]);
   });
 
   it('finds a registered text inside the stack: texts are looked for in the whole line', () => {
@@ -86,7 +198,10 @@ describe('findLeaks', () => {
   it('finds an amount in the stack of a nested error', () => {
     const line = { msg: 'failed', err: { stack: 'Error: debited 8.23 BRL' } };
 
-    expect(reasonsOf(leaksOf([line], [], ['8.23']))).toEqual(['registered amount']);
+    expect(reasonsOf(leaksOf([line], [], ['8.23'])).sort()).toEqual([
+      'forbidden field stack',
+      'registered amount',
+    ]);
   });
 
   it('checks a line that is not JSON without throwing', () => {

@@ -3,6 +3,7 @@ import { findClosedPort, LogCapture, type RunningApp, startApp } from '../suppor
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
 import { newId, openWallet } from '../support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
 import {
   ApiClient,
   type ApiContext,
@@ -58,6 +59,8 @@ describe('a wallet lock held past lock_timeout', () => {
   it('answers the submission with 503 and nothing stored; the same request then applies', async () => {
     const wallet = await openWalletViaApi(ctx, '100.00');
     const submission = bet(ctx, wallet, '25.00');
+    // The balance the bet leaves.
+    markSensitiveAmount('75.00');
     const before = await rowCounts(ctx);
     const holder = await holdWalletLocks(ctx.db.orm, [wallet.id]);
     let blocked: ApiResponse;
@@ -130,10 +133,15 @@ describe('a database that cannot be reached', () => {
 
   it('answers every endpoint that reads or writes with 503', async () => {
     const walletId = newId();
+    const transactionPlayer = `player-${newId()}`;
+    const walletPlayer = `player-${newId()}`;
+    const key = `key-${newId()}`;
+    markSensitiveText(transactionPlayer, walletPlayer, key);
+    markSensitiveAmount('1.00');
     const transaction = {
       providerId: 'provider-a',
       externalTransactionId: `ext-${newId()}`,
-      playerId: `player-${newId()}`,
+      playerId: transactionPlayer,
       walletId,
       roundId: 'round-1',
       gameId: 'game-1',
@@ -145,7 +153,7 @@ describe('a database that cannot be reached', () => {
         'POST /wallets',
         () =>
           api.post('/wallets', {
-            playerId: `player-${newId()}`,
+            playerId: walletPlayer,
             initialBalance: money('1.00'),
           }),
       ],
@@ -153,7 +161,7 @@ describe('a database that cannot be reached', () => {
         'POST /wagering/transactions',
         () =>
           api.post('/wagering/transactions', transaction, {
-            'Idempotency-Key': `key-${newId()}`,
+            'Idempotency-Key': key,
           }),
       ],
       ['GET /wallets/:id', () => api.get(`/wallets/${walletId}`)],
