@@ -1,3 +1,6 @@
+import { checkLedgerBooks } from '../../../src/wallet/application/check-ledger-books.ts';
+import type { LedgerBooks } from '../../../src/wallet/domain/ledger-books.ts';
+import { MikroOrmLedgerBooksReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-books-reader.ts';
 import type { ApiClient } from '../../integration/api/support.ts';
 import type { TestDatabase } from '../../integration/support/database.ts';
 import type { CheckResult } from './report.ts';
@@ -463,6 +466,33 @@ export async function noReferenceReversedTwice(
   };
 }
 
+/**
+ * The double-entry books close: per currency, wallet entries and house entries sum to zero and the
+ * stored balances match the wallet entries; no wallet entry lacks its counterpart. The books are
+ * global (never scoped to wallets). A failure names the currencies that do not close with the
+ * house-wide total and the count of divergent wallets, and the number of entries without counterpart.
+ */
+export function doubleEntryResult(books: LedgerBooks): CheckResult {
+  const check = checkLedgerBooks(books);
+  const open = check.currencies.flatMap((currency, index) =>
+    currency.balanced
+      ? []
+      : [
+          `${currency.currency} total ${currency.total.toJSON().amount}, ${books.currencies[index]?.divergentWallets ?? 0} divergent wallets`,
+        ],
+  );
+  return {
+    name: 'double-entry books balanced',
+    passed: check.balanced,
+    detail: `${check.currencies.length} currencies, ${check.unbalancedEntries} entries without counterpart, ${open.length} not closing${open.length === 0 ? '' : ` (${open.join('; ')})`}`,
+  };
+}
+
+/** Reads the global books and checks that they close. */
+export async function doubleEntryBalanced(db: TestDatabase): Promise<CheckResult> {
+  return doubleEntryResult(await new MikroOrmLedgerBooksReader(db.runner).read());
+}
+
 /** pg_stat_database.deadlocks did not grow. */
 export function noDeadlock(deadlocks: number): CheckResult {
   return { name: 'no deadlock', passed: deadlocks === 0, detail: `${deadlocks} deadlocks` };
@@ -478,7 +508,7 @@ export interface InvariantOptions {
   readonly deadlocks: number;
 }
 
-/** The invariants every repetition keeps, on the wallets of `scope`. */
+/** The invariants every repetition keeps, on the wallets of `scope` (the books check is global). */
 export async function invariantChecks(
   db: TestDatabase,
   scope: WalletScope,
@@ -504,6 +534,7 @@ export async function invariantChecks(
     await oneEntryPerAppliedTransaction(db, scope),
     await noDuplicatedDebit(db, scope),
     await noNegativeBalance(db, scope),
+    await doubleEntryBalanced(db),
     await outboxPublished(db),
     await outboxComplete(db, scope),
     noDeadlock(options.deadlocks),

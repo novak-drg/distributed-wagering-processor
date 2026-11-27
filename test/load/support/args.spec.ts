@@ -50,7 +50,7 @@ describe('parseLoadArgs', () => {
       ...DEFAULT_OPTIONS,
       repetitions: 1,
       durationSeconds: 4,
-      warmupSeconds: 1,
+      warmupSeconds: 2,
       messages: 500,
     });
   });

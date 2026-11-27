@@ -13,7 +13,7 @@ import { type LatencySummary, type Spread, spreadOfPresent } from './stats.ts';
 export interface CheckResult {
   readonly name: string;
   readonly passed: boolean;
-  /** Counts and wallet ids; never an amount or a player id. */
+  /** Counts, wallet ids and house-wide totals; never a player's amount or id. */
   readonly detail?: string;
 }
 

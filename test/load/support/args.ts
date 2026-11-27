@@ -41,7 +41,7 @@ export const DEFAULT_OPTIONS: LoadOptions = {
 export const QUICK_OPTIONS = {
   repetitions: 1,
   durationSeconds: 4,
-  warmupSeconds: 1,
+  warmupSeconds: 2,
   messages: 500,
 } as const satisfies Partial<LoadOptions>;
 
@@ -56,7 +56,7 @@ export const USAGE = `bun run test:load -- [options]
   --seed <n>                             seed of the mixed scenario's choices (default: 1)
   --log-level info|warn                  LOG_LEVEL of the instances (default: info)
   --out <dir>                            where the run folder is written (default: load-results)
-  --quick                                repetitions 1, duration 4, warmup 1, messages 500`;
+  --quick                                repetitions 1, duration 4, warmup 2, messages 500`;
 
 export class LoadArgsError extends Error {
   constructor(readonly problems: readonly string[]) {
