@@ -7,9 +7,15 @@ describe('readiness against the compose infrastructure', () => {
   let healthy: RunningApp;
   let withoutDatabase: RunningApp;
   let withoutEventsQueue: RunningApp;
+  let withoutWagerQueue: RunningApp;
+  let withoutDeadLetterQueue: RunningApp;
   let closedPort: number;
   const logs = new LogCapture();
   const eventsQueueLogs = new LogCapture();
+  const wagerQueueLogs = new LogCapture();
+  const deadLetterQueueLogs = new LogCapture();
+  /** A name no queue has: nothing is created, so there is nothing to delete afterwards. */
+  const missingQueue = () => `it-${randomUUID().slice(0, 8)}-missing.fifo`;
 
   beforeAll(async () => {
     healthy = await startApp(integrationConfig());
@@ -18,10 +24,19 @@ describe('readiness against the compose infrastructure', () => {
     withoutDatabase = await startApp(integrationConfig({ DATABASE_PORT: String(closedPort) }), {
       logs,
     });
-    // A name no queue has: nothing is created, so there is nothing to delete afterwards.
     withoutEventsQueue = await startApp(
-      integrationConfig({ SQS_EVENTS_QUEUE_NAME: `it-${randomUUID().slice(0, 8)}-missing.fifo` }),
+      integrationConfig({ SQS_EVENTS_QUEUE_NAME: missingQueue() }),
       { logs: eventsQueueLogs },
+    );
+    withoutWagerQueue = await startApp(
+      integrationConfig({ SQS_WAGER_QUEUE_NAME: missingQueue() }),
+      {
+        logs: wagerQueueLogs,
+      },
+    );
+    withoutDeadLetterQueue = await startApp(
+      integrationConfig({ SQS_WAGER_DLQ_NAME: missingQueue() }),
+      { logs: deadLetterQueueLogs },
     );
   });
 
@@ -29,6 +44,8 @@ describe('readiness against the compose infrastructure', () => {
     await healthy?.close();
     await withoutDatabase?.close();
     await withoutEventsQueue?.close();
+    await withoutWagerQueue?.close();
+    await withoutDeadLetterQueue?.close();
   });
 
   it('answers liveness without touching dependencies', async () => {
@@ -109,6 +126,35 @@ describe('readiness against the compose infrastructure', () => {
       }),
     ]);
   });
+
+  it.each([
+    ['wager queue', () => withoutWagerQueue, wagerQueueLogs],
+    ['dead-letter queue', () => withoutDeadLetterQueue, deadLetterQueueLogs],
+  ] as const)(
+    'reports 503 with sqs down when the %s does not exist',
+    async (label, app, capture) => {
+      const correlationId = `ready-${label.replaceAll(' ', '-')}`;
+      const response = await fetch(`${app().baseUrl}/health/ready`, {
+        headers: { 'x-correlation-id': correlationId },
+      });
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        status: 'unavailable',
+        checks: { postgres: 'up', sqs: 'down' },
+      });
+      const lines = capture
+        .withMessage('readiness check failed')
+        .filter((record) => record.correlationId === correlationId);
+      expect(lines).toEqual([
+        expect.objectContaining({
+          level: 'warn',
+          dependency: 'sqs',
+          errorName: 'QueueDoesNotExist',
+        }),
+      ]);
+    },
+  );
 
   it('stays alive when a dependency is down', async () => {
     const response = await fetch(`${withoutDatabase.baseUrl}/health/live`);

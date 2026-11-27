@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import type { QueueMessage } from '../../messaging/application/queue-message.ts';
+import {
+  DEAD_LETTER_DETAIL_MAX_LENGTH,
+  type QueueMessage,
+} from '../../messaging/application/queue-message.ts';
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import {
   InvalidCommandError,
@@ -140,6 +143,51 @@ describe('WagerTransactionMessageHandler', () => {
     expect(JSON.stringify(disposition)).not.toContain('value-9');
     expect(JSON.stringify(disposition)).not.toContain('Other');
     expect(executions).toEqual([]);
+  });
+
+  it('lists the first 20 problems of an envelope with 20000 extra fields, says how many more, and stays within the dead-letter limit', async () => {
+    const { apply, executions } = fakeApply(DUPLICATE);
+    const handler = new WagerTransactionMessageHandler(
+      apply,
+      fakeMetrics().metrics,
+      fakeLogger().logger,
+    );
+    const extra = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`field${i}`, i]));
+
+    const disposition = await handler.handle(queueMessage({ ...envelope(), ...extra }));
+
+    expect(disposition.action).toBe('DEAD_LETTER');
+    const detail = disposition.action === 'DEAD_LETTER' ? (disposition.detail ?? '') : '';
+    expect(detail.length).toBeLessThanOrEqual(DEAD_LETTER_DETAIL_MAX_LENGTH);
+    expect(detail.split('; ')).toEqual([
+      ...Array.from({ length: 20 }, (_, i) => `field${i}: is not an allowed field`),
+      'and 19980 more',
+    ]);
+    expect(executions).toEqual([]);
+  });
+
+  it('cuts a detail longer than the dead-letter limit', async () => {
+    const { apply } = fakeApply(async () => {
+      throw new InvalidCommandError(`x${'y'.repeat(DEAD_LETTER_DETAIL_MAX_LENGTH * 2)}`);
+    });
+    const handler = new WagerTransactionMessageHandler(
+      apply,
+      fakeMetrics().metrics,
+      fakeLogger().logger,
+    );
+    const longField = { ...envelope(), [`f${'k'.repeat(90)}`]: 1, [`g${'k'.repeat(90)}`]: 1 };
+    const many = Object.fromEntries(
+      Array.from({ length: 19 }, (_, i) => [`h${i}${'k'.repeat(90)}`, i]),
+    );
+
+    const invalid = await handler.handle(queueMessage({ ...longField, ...many }));
+    const failed = await handler.handle(queueMessage(envelope()));
+
+    for (const disposition of [invalid, failed]) {
+      expect(disposition.action).toBe('DEAD_LETTER');
+      const detail = disposition.action === 'DEAD_LETTER' ? (disposition.detail ?? '') : '';
+      expect(detail).toHaveLength(DEAD_LETTER_DETAIL_MAX_LENGTH);
+    }
   });
 
   it('applies the command with the inbox, causation and correlation of the message', async () => {

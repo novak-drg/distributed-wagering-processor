@@ -25,6 +25,22 @@ export type Disposition =
       readonly messageId?: string;
     };
 
+/**
+ * Longest disposition detail: the deadLetterDetail attribute keeps this many characters, and the
+ * log line of the message carries no more.
+ */
+export const DEAD_LETTER_DETAIL_MAX_LENGTH = 1024;
+
+/** `detail` cut to DEAD_LETTER_DETAIL_MAX_LENGTH, never in the middle of a surrogate pair. */
+export function boundedDetail(detail: string): string {
+  if (detail.length <= DEAD_LETTER_DETAIL_MAX_LENGTH) {
+    return detail;
+  }
+  const cut = detail.slice(0, DEAD_LETTER_DETAIL_MAX_LENGTH);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
 /** Decides the disposition of one message; rejects only on a programming error. */
 export interface QueueMessageHandler {
   handle(message: QueueMessage): Promise<Disposition>;

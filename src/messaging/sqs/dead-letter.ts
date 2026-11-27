@@ -1,4 +1,7 @@
 import type { MessageAttributeValue, SendMessageCommandInput } from '@aws-sdk/client-sqs';
+import { boundedDetail } from '../application/queue-message.ts';
+
+export { DEAD_LETTER_DETAIL_MAX_LENGTH } from '../application/queue-message.ts';
 
 /** The message being dead-lettered, as it was received from its source queue. */
 export interface DeadLetterSource {
@@ -10,21 +13,8 @@ export interface DeadLetterSource {
   readonly queueName: string;
 }
 
-/** Longest deadLetterDetail; a longer detail is cut to this many characters. */
-export const DEAD_LETTER_DETAIL_MAX_LENGTH = 1024;
-
 function text(value: string): MessageAttributeValue {
   return { DataType: 'String', StringValue: value };
-}
-
-/** `detail` cut to the maximum length, never in the middle of a surrogate pair. */
-function boundedDetail(detail: string): string {
-  if (detail.length <= DEAD_LETTER_DETAIL_MAX_LENGTH) {
-    return detail;
-  }
-  const cut = detail.slice(0, DEAD_LETTER_DETAIL_MAX_LENGTH);
-  const last = cut.charCodeAt(cut.length - 1);
-  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
 /**

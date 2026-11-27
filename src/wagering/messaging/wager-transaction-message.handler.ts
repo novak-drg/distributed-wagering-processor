@@ -1,8 +1,9 @@
 import { validate } from '../../http/validation.ts';
-import type {
-  Disposition,
-  QueueMessage,
-  QueueMessageHandler,
+import {
+  boundedDetail,
+  type Disposition,
+  type QueueMessage,
+  type QueueMessageHandler,
 } from '../../messaging/application/queue-message.ts';
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { safeErrorFields } from '../../shared/error-fields.ts';
@@ -20,6 +21,25 @@ import { wagerTransactionMessageSchema } from './wager-transaction-message.schem
 export const WAGER_TRANSACTIONS_CONSUMER = 'wager-transactions-consumer';
 
 const INVALID_MESSAGE = 'INVALID_MESSAGE';
+
+/** Validation problems listed in a detail; the others are only counted. */
+const MAX_LISTED_ISSUES = 20;
+
+/** `field: rule` of the first problems, then how many more there were; bounded in length. */
+function validationDetail(details: readonly { field: string; message: string }[]): string {
+  const listed = details
+    .slice(0, MAX_LISTED_ISSUES)
+    .map(({ field, message }) => `${field}: ${message}`);
+  const more = details.length - listed.length;
+  return boundedDetail(more > 0 ? `${listed.join('; ')}; and ${more} more` : listed.join('; '));
+}
+
+/** The disposition with its detail cut to the length a dead letter and a log line keep. */
+function bounded(disposition: Disposition): Disposition {
+  return disposition.action === 'ACK' || disposition.detail === undefined
+    ? disposition
+    : { ...disposition, detail: boundedDetail(disposition.detail) };
+}
 
 /** Validates a WagerTransactionRequested message and applies it with the same use case as HTTP. */
 export class WagerTransactionMessageHandler implements QueueMessageHandler {
@@ -43,7 +63,7 @@ export class WagerTransactionMessageHandler implements QueueMessageHandler {
       return {
         action: 'DEAD_LETTER',
         reason: INVALID_MESSAGE,
-        detail: result.details.map(({ field, message: rule }) => `${field}: ${rule}`).join('; '),
+        detail: validationDetail(result.details),
       };
     }
 
@@ -75,7 +95,7 @@ export class WagerTransactionMessageHandler implements QueueMessageHandler {
           'queue message handler failed',
         );
       }
-      return dispositionForError(error, messageId);
+      return bounded(dispositionForError(error, messageId));
     }
   }
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -42,6 +42,13 @@ function deferred<T = void>(): Deferred<T> {
   return { promise, resolve };
 }
 
+/** Lets the event loop turn until `condition` holds. */
+async function pollFor(condition: () => boolean): Promise<void> {
+  while (!condition()) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 /** Lets pending immediates and promise jobs run, `count` times. */
 async function turns(count: number): Promise<void> {
   for (let turn = 0; turn < count; turn += 1) {
@@ -78,6 +85,8 @@ class FakeSqs {
   private receives = 0;
   private readonly receiveWaiters: { count: number; resolve: () => void }[] = [];
   private readonly failures = new Map<Operation, unknown[]>();
+  // biome-ignore lint/suspicious/noExplicitAny: see Call.input
+  private readonly hanging = new Map<Operation, (input: any) => boolean>();
 
   readonly client = {
     send: (command: { input: unknown }, options?: { abortSignal?: unknown }) =>
@@ -103,6 +112,15 @@ class FakeSqs {
   /** The next call of `operation` throws `error`. */
   fail(operation: Operation, error: unknown): void {
     this.failures.set(operation, [...(this.failures.get(operation) ?? []), error]);
+  }
+
+  /**
+   * From now on, calls of `operation` (those whose input passes `when`) never answer: they end
+   * only when their signal aborts.
+   */
+  // biome-ignore lint/suspicious/noExplicitAny: see Call.input
+  hang(operation: Operation, when: (input: any) => boolean = () => true): void {
+    this.hanging.set(operation, when);
   }
 
   /** Resolves once `count` receives have started. */
@@ -134,6 +152,15 @@ class FakeSqs {
     }
     if (failure !== undefined) {
       throw failure;
+    }
+    if (this.hanging.get(operation)?.(input) === true) {
+      const signal = options?.abortSignal as AbortSignal;
+      await new Promise((_resolve, reject) => {
+        if (signal.aborted) {
+          reject(signal.reason);
+        }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
     }
     if (operation !== 'ReceiveMessage') {
       return { $metadata: {} };
@@ -369,10 +396,30 @@ describe('SqsQueueConsumer', () => {
     expect(metrics.observations).toEqual([
       {
         name: 'queue_message_handling_seconds',
-        value: expect.any(Number),
+        value: Number(line?.fields.durationMs) / 1000,
         labels: { disposition: 'ACK' },
       },
     ]);
+  });
+
+  it('observes the handling time in seconds, from the handler to the disposition applied', async () => {
+    const slow = deferred<Disposition>();
+    const { sqs, script, metrics, consumer, stop } = setup({ A1: slow });
+    sqs.push(sqsMessage('A1', 'A'));
+
+    consumer.start();
+    await script.reached('A1');
+    const handlerStartedAt = performance.now();
+    setTimeout(() => slow.resolve(ACK), 50);
+    await sqs.receivesStarted(2);
+    const appliedWithin = (performance.now() - handlerStartedAt) / 1000;
+    await stop();
+
+    const [observation] = metrics.observations;
+    expect(observation?.name).toBe('queue_message_handling_seconds');
+    // At least the 50 ms the handler took, and never more than the test itself waited.
+    expect(observation?.value).toBeGreaterThanOrEqual(0.045);
+    expect(observation?.value).toBeLessThanOrEqual(appliedWithin + 0.05);
   });
 
   it('runs groups in parallel and the messages of a group in order', async () => {
@@ -496,12 +543,12 @@ describe('SqsQueueConsumer', () => {
     });
   });
 
-  it('keeps a message whose dead letter could not be sent and releases the rest of its group', async () => {
+  it('backs off a message whose dead letter could not be sent and releases the rest of its group', async () => {
     const { sqs, script, metrics, logger, consumer, stop } = setup({
       A1: { action: 'DEAD_LETTER', reason: 'WALLET_NOT_FOUND', messageId: 'msg-1' },
     });
     sqs.fail('SendMessage', Object.assign(new Error('secret-value'), { name: 'TimeoutError' }));
-    sqs.push(sqsMessage('A1', 'A'), sqsMessage('A2', 'A'));
+    sqs.push(sqsMessage('A1', 'A', 3), sqsMessage('A2', 'A'));
 
     consumer.start();
     await sqs.receivesStarted(2);
@@ -509,10 +556,18 @@ describe('SqsQueueConsumer', () => {
 
     expect(script.bodies()).toEqual(['A1']);
     expect(sqs.of('DeleteMessage')).toEqual([]);
-    expect(sqs.of('ChangeMessageVisibility').map(({ input }) => input.ReceiptHandle)).toEqual([
-      'receipt-A2',
+    // A1 waits a backoff by its receive count, as a retry does; A2 comes back with it, in order.
+    expect(
+      sqs
+        .of('ChangeMessageVisibility')
+        .map(({ input }) => [input.ReceiptHandle, input.VisibilityTimeout]),
+    ).toEqual([
+      ['receipt-A1', 4],
+      ['receipt-A2', 0],
     ]);
-    expect(metrics.increments).toEqual([]);
+    expect(metrics.increments).toEqual([
+      { name: 'queue_message_retries_total', labels: { reason: 'DEAD_LETTER_SEND_FAILED' } },
+    ]);
     const [failed] = logger.withMessage('queue call failed');
     expect(failed?.level).toBe('warn');
     expect(failed?.correlationId).toBe('correlation-A1');
@@ -544,7 +599,7 @@ describe('SqsQueueConsumer', () => {
   });
 
   it('retries a message whose handler throws, naming only the error', async () => {
-    const { sqs, logger, consumer, stop } = setup({ A1: new TypeError('secret-value') });
+    const { sqs, metrics, logger, consumer, stop } = setup({ A1: new TypeError('secret-value') });
     sqs.push(sqsMessage('A1', 'A', 2));
 
     consumer.start();
@@ -559,7 +614,50 @@ describe('SqsQueueConsumer', () => {
       reason: 'UNEXPECTED_ERROR',
       detail: 'TypeError',
     });
+    // The label is the reason alone, never the detail.
+    expect(metrics.increments).toEqual([
+      { name: 'queue_message_retries_total', labels: { reason: 'UNEXPECTED_ERROR' } },
+    ]);
     expect(JSON.stringify(logger.lines)).not.toContain('secret-value');
+  });
+
+  it('logs the stack frames of an error that escaped the handler, never its message', async () => {
+    const marker = 'marker-5521';
+    const { sqs, logger, consumer, stop } = setup({
+      A1: new TypeError(`cannot read ${marker}\n    at ${marker} (leak:1:1)`),
+    });
+    sqs.push(sqsMessage('A1', 'A', 2));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    const [line, ...others] = logger.withMessage('queue message handler failed');
+    expect(others).toEqual([]);
+    expect(line?.level).toBe('error');
+    expect(line?.correlationId).toBe('correlation-A1');
+    expect(line?.fields).toMatchObject({
+      brokerMessageId: 'broker-A1',
+      receiveCount: 2,
+      errorName: 'TypeError',
+    });
+    const frames = String(line?.fields.stack).split('\n');
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.every((frame) => frame.trimStart().startsWith('at '))).toBe(true);
+    expect(JSON.stringify(logger.lines)).not.toContain(marker);
+  });
+
+  it('logs nothing of its own when the handler answers with a disposition', async () => {
+    const { sqs, logger, consumer, stop } = setup({
+      A1: { action: 'RETRY', reason: 'UNEXPECTED_ERROR', detail: 'TypeError', messageId: 'm' },
+    });
+    sqs.push(sqsMessage('A1', 'A'));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    expect(logger.withMessage('queue message handler failed')).toEqual([]);
   });
 
   it('reads a missing or invalid receive count as 1, a missing group as unknown-group, and replaces an unsafe correlation id', async () => {
@@ -611,6 +709,98 @@ describe('SqsQueueConsumer', () => {
       }),
     ]);
     expect(JSON.stringify(logger.lines)).not.toContain('secret-value');
+  });
+
+  it('counts consecutive failures again from 1 after a receive that succeeds', async () => {
+    const { sqs, script, logger, consumer, stop } = setup();
+    sqs.fail('ReceiveMessage', new Error('first'));
+    sqs.fail('ReceiveMessage', new Error('second'));
+    sqs.push(sqsMessage('A1', 'A'));
+
+    consumer.start();
+    // The third receive succeeds; the fourth fails.
+    await sqs.receivesStarted(3);
+    sqs.fail('ReceiveMessage', new Error('third'));
+    await sqs.receivesStarted(5);
+    await stop();
+
+    expect(script.bodies()).toEqual(['A1']);
+    expect(
+      logger.withMessage('worker pass failed').map((line) => line.fields.consecutiveFailures),
+    ).toEqual([1, 2, 1]);
+  });
+
+  it('clears its drain timers when stop() finishes before the drain timeout', async () => {
+    const drainTimeoutMs = 43_210;
+    const setTimer = spyOn(globalThis, 'setTimeout');
+    const clearTimer = spyOn(globalThis, 'clearTimeout');
+    try {
+      const { sqs, consumer, stop } = setup({}, { drainTimeoutMs });
+      consumer.start();
+      await sqs.receivesStarted(1);
+      await stop();
+
+      const drainTimers = setTimer.mock.calls
+        .map((call, index) => ({ delay: call[1], timer: setTimer.mock.results[index]?.value }))
+        .filter(({ delay }) => typeof delay === 'number' && delay >= drainTimeoutMs);
+      expect(drainTimers).toHaveLength(2);
+      const cleared = new Set<unknown>(clearTimer.mock.calls.map((call) => call[0]));
+      for (const { timer } of drainTimers) {
+        expect(cleared.has(timer)).toBe(true);
+      }
+    } finally {
+      setTimer.mockRestore();
+      clearTimer.mockRestore();
+    }
+  });
+
+  it('gives up the releases of a stop when SQS hangs, and says it did not finish in time', async () => {
+    const a1 = deferred<Disposition>();
+    const { sqs, script, logger, consumer } = setup({ A1: a1 }, { drainTimeoutMs: 20 });
+    sqs.hang('ChangeMessageVisibility');
+    sqs.push(sqsMessage('A1', 'A'), sqsMessage('A2', 'A'));
+
+    consumer.start();
+    await script.reached('A1');
+    await consumer.stop();
+
+    const releases = sqs.of('ChangeMessageVisibility');
+    expect(releases.map(({ input }) => [input.ReceiptHandle, input.VisibilityTimeout])).toEqual([
+      ['receipt-A1', 0],
+      ['receipt-A2', 0],
+    ]);
+    // Both releases were cut short when stop() ran out of time.
+    expect(releases.every(({ abortSignal }) => (abortSignal as AbortSignal).aborted)).toBe(true);
+    expect(logger.withMessage('queue call failed').map((line) => line.fields.operation)).toEqual([
+      'ChangeMessageVisibility',
+      'ChangeMessageVisibility',
+    ]);
+    expect(logger.withMessage('worker stopped')[0]?.fields).toMatchObject({
+      finishedInTime: false,
+      released: 1,
+      unfinished: 1,
+    });
+    a1.resolve(ACK);
+  });
+
+  it('says it did not finish in time when its releases outlast the drain timeout', async () => {
+    const { sqs, logger, consumer } = setup(
+      { A1: { action: 'RETRY', reason: 'LOCK_TIMEOUT' } },
+      { drainTimeoutMs: 20 },
+    );
+    // The backoff of A1 is answered; the release of A2 after it hangs.
+    sqs.hang('ChangeMessageVisibility', (input) => input.VisibilityTimeout === 0);
+    sqs.push(sqsMessage('A1', 'A'), sqsMessage('A2', 'A'));
+
+    consumer.start();
+    // Nothing is being handled any more: only the release of A2 is left when stop() is called.
+    await pollFor(() => sqs.of('ChangeMessageVisibility').length === 2);
+    await consumer.stop();
+
+    expect(logger.withMessage('worker stopped')[0]?.fields).toMatchObject({
+      finishedInTime: false,
+      unfinished: 0,
+    });
   });
 
   it('resolves stop() at once when it never started, and shares one stop between callers', async () => {

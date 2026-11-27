@@ -12,10 +12,11 @@ import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { exponentialBackoffMs } from '../../shared/backoff.ts';
 import { safeErrorFields } from '../../shared/error-fields.ts';
 import type { Metrics } from '../../shared/metrics.ts';
-import type {
-  Disposition,
-  QueueMessage,
-  QueueMessageHandler,
+import {
+  boundedDetail,
+  type Disposition,
+  type QueueMessage,
+  type QueueMessageHandler,
 } from '../application/queue-message.ts';
 import { deadLetterMessage } from './dead-letter.ts';
 import type { QueueUrls } from './queue-urls.ts';
@@ -37,9 +38,17 @@ const WORKER = 'queue-consumer';
 /** Group of a message that came without one (never on a FIFO queue). */
 const UNKNOWN_GROUP = 'unknown-group';
 const RETRIES_EXHAUSTED = 'RETRIES_EXHAUSTED';
+/** The retry reason of a message whose copy could not be sent to the dead-letter queue. */
+const DEAD_LETTER_SEND_FAILED = 'DEAD_LETTER_SEND_FAILED';
 const MAX_RETRY_VISIBILITY_SECONDS = 300;
 /** A receive may take its long poll plus this margin before it is aborted. */
 const RECEIVE_DEADLINE_MARGIN_SECONDS = 5;
+/**
+ * After the drain timeout, how long the releases it starts may take. Then every queue call still
+ * running is aborted and stop() resolves: what was not released comes back after its visibility
+ * timeout.
+ */
+const RELEASE_GRACE_MS = 1_000;
 
 /** Visibility of a retried message, in seconds: 1, 2, 4, ... capped at 300. */
 export function retryVisibilitySeconds(receiveCount: number): number {
@@ -106,8 +115,9 @@ function assertInteger(value: number, min: number, max: number, name: string): v
  * applies the disposition: delete, visibility backoff, or dead-letter queue then delete.
  *
  * The groups of a batch run in parallel and the messages of a group in order; the next receive
- * waits for the whole batch. After a RETRY, or a dead letter that could not be sent, the rest of
- * the group is released (visibility 0) so the group comes back in its original order.
+ * waits for the whole batch. After a RETRY, or a dead letter that could not be sent (which backs
+ * off like a retry), the rest of the group is released (visibility 0) so the group comes back in
+ * its original order.
  */
 export class SqsQueueConsumer {
   /** The running loop, until it has really ended. */
@@ -117,6 +127,8 @@ export class SqsQueueConsumer {
   private stopped: Promise<void> | undefined;
   /** Ends the current failure pause early. */
   private wake: (() => void) | undefined;
+  /** Aborts every delete, visibility change and send still running when stop() runs out of time. */
+  private calls = new AbortController();
   private readonly handling = new Set<Handling>();
   /** Messages given back without being handled once stop() was called. */
   private released = 0;
@@ -147,6 +159,7 @@ export class SqsQueueConsumer {
       return;
     }
     this.stopping = false;
+    this.calls = new AbortController();
     this.released = 0;
     this.unfinished = 0;
     this.running = this.loop().finally(() => {
@@ -157,7 +170,9 @@ export class SqsQueueConsumer {
 
   /**
    * Stops receiving, lets messages being handled finish until drainTimeoutMs, releases the rest.
-   * A receive in progress is not aborted: what it brings is released without being handled.
+   * A receive in progress is not aborted: what it brings is released without being handled. The
+   * releases the drain timeout starts get a short grace; then every queue call still running is
+   * aborted, so a hanging SQS cannot hold stop() past drainTimeoutMs plus that grace.
    */
   stop(): Promise<void> {
     if (this.stopped !== undefined) {
@@ -174,19 +189,23 @@ export class SqsQueueConsumer {
   }
 
   private async drain(running: Promise<void>): Promise<void> {
+    // True only when the loop, releases included, ended before the drain timeout.
     let finishedInTime = true;
     const deadline = setTimeout(() => {
-      if (this.handling.size > 0) {
-        finishedInTime = false;
-      }
+      finishedInTime = false;
       for (const handling of this.handling) {
         handling.abandon();
       }
     }, this.options.drainTimeoutMs);
+    const cutOff = setTimeout(
+      () => this.calls.abort(),
+      this.options.drainTimeoutMs + RELEASE_GRACE_MS,
+    );
     try {
       await running;
     } finally {
       clearTimeout(deadline);
+      clearTimeout(cutOff);
     }
     this.logger.info(
       {
@@ -344,11 +363,22 @@ export class SqsQueueConsumer {
     });
   }
 
-  /** The handler's disposition; a handler that throws (a bug of its own) asks for a retry. */
+  /**
+   * The handler's disposition; a handler that throws (a bug of its own) asks for a retry. The
+   * disposition keeps only the error name, so the stack frames are logged here.
+   */
   private async decide(message: QueueMessage): Promise<Disposition> {
     try {
       return await this.handler.handle(message);
     } catch (error) {
+      this.logger.error(
+        {
+          brokerMessageId: message.brokerMessageId,
+          receiveCount: message.receiveCount,
+          ...safeErrorFields(error),
+        },
+        'queue message handler failed',
+      );
       return {
         action: 'RETRY',
         reason: 'UNEXPECTED_ERROR',
@@ -365,10 +395,11 @@ export class SqsQueueConsumer {
     return {
       action: 'DEAD_LETTER',
       reason: RETRIES_EXHAUSTED,
-      detail:
+      detail: boundedDetail(
         disposition.detail === undefined
           ? disposition.reason
           : `${disposition.reason}: ${disposition.detail}`,
+      ),
       ...(disposition.messageId === undefined ? {} : { messageId: disposition.messageId }),
     };
   }
@@ -381,21 +412,30 @@ export class SqsQueueConsumer {
         await this.deleteMessage(received);
         return true;
       case 'RETRY':
-        this.metrics.increment('queue_message_retries_total', { reason: disposition.reason });
-        await this.changeVisibility(
-          received,
-          retryVisibilitySeconds(received.message.receiveCount),
-        );
+        await this.backOff(received, disposition.reason);
         return true;
       case 'DEAD_LETTER': {
         // Send first and delete only then: a failed send leaves the message to come back.
         const sent = await this.sendToDeadLetterQueue(received, disposition);
-        if (sent && !handling.abandoned) {
+        if (handling.abandoned) {
+          // The drain timeout released it already.
+          return sent;
+        }
+        if (sent) {
           await this.deleteMessage(received);
+        } else {
+          // Not back at once: the group waits out a backoff instead of spinning on the message.
+          await this.backOff(received, DEAD_LETTER_SEND_FAILED);
         }
         return sent;
       }
     }
+  }
+
+  /** The visibility of a retry, by the receive count of the message. */
+  private async backOff(received: Received, reason: string): Promise<void> {
+    this.metrics.increment('queue_message_retries_total', { reason });
+    await this.changeVisibility(received, retryVisibilitySeconds(received.message.receiveCount));
   }
 
   private async sendToDeadLetterQueue(
@@ -472,8 +512,9 @@ export class SqsQueueConsumer {
     );
   }
 
+  /** The deadline of one call, cut short when stop() runs out of time. */
   private callDeadline(): AbortSignal {
-    return AbortSignal.timeout(SQS_CALL_TIMEOUT_MS);
+    return AbortSignal.any([AbortSignal.timeout(SQS_CALL_TIMEOUT_MS), this.calls.signal]);
   }
 
   private callFailed(operation: QueueOperation, received: Received, error: unknown): void {
