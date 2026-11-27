@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
-import type { MikroORM } from '@mikro-orm/postgresql';
+import { MikroORM } from '@mikro-orm/postgresql';
+import { buildMikroOrmOptions } from '../../../src/database/mikro-orm.config.ts';
+import { MikroOrmTransactionRunner } from '../../../src/database/mikro-orm-transaction-runner.ts';
 import type {
   ApplyContext,
   ApplyWagerTransactionOutcome,
@@ -13,6 +15,7 @@ import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/per
 import { arrive, at, createWorker, signal } from '../pending-references/support.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
+import { pollUntil } from '../support/poll.ts';
 import {
   backendPid,
   bound,
@@ -44,25 +47,54 @@ import {
 // The counterpart is written inside the wallet's lock and adds no row that two wallets share:
 // transactions on different wallets never wait for each other, the ones on one wallet queue as
 // before, and every write path sends its statements in the order the schema demands, so the lock
-// order is unchanged and no new deadlock can form. Nothing sleeps to force an order: overlap is
-// proven by what PostgreSQL reports.
+// order is unchanged and no new deadlock can form: PostgreSQL counts none. Nothing sleeps to force
+// an order: overlap is proven by what PostgreSQL reports.
 
 const CONTEXT: ApplyContext = { correlationId: 'correlation-double-entry' };
 const TIMEOUT_MS = 60_000;
 /** One per pooled connection of the runner: every one of them holds a transaction at once. */
 const HELD_AT_ONCE = 20;
 
+/**
+ * The concurrent movements run on a pool of their own, tagged with this application name. A
+ * backend flushes its statistics when it exits, so once this pool is closed and its sessions are
+ * gone, the deadlock count of the database is final.
+ */
+const MOVERS = 'double-entry-concurrency';
+
 let db: TestDatabase;
 let observer: MikroORM;
 let recorder: StatementRecorder;
+let moversOrm: MikroORM | undefined;
+/** The test database, reached through the movers' pool. */
+let movers: TestDatabase;
+let deadlocksBefore: number;
+
+/** Deadlocks PostgreSQL has counted in the test database. */
+async function deadlocks(): Promise<number> {
+  const [row] = await observer.em.fork().execute<{ deadlocks: number }[]>(
+    `SELECT COALESCE(SUM(deadlocks), 0)::integer AS deadlocks
+       FROM pg_stat_database WHERE datname = current_database()`,
+  );
+  return row?.deadlocks ?? -1;
+}
 
 beforeAll(async () => {
   db = await createTestDatabase();
   observer = await createObserver(db);
   recorder = await statementRecorder(db);
+  const options = buildMikroOrmOptions(db.config);
+  moversOrm = await MikroORM.init({
+    ...options,
+    contextName: MOVERS,
+    driverOptions: { ...options.driverOptions, application_name: MOVERS },
+  });
+  movers = { ...db, orm: moversOrm, runner: new MikroOrmTransactionRunner(moversOrm) };
+  deadlocksBefore = await deadlocks();
 });
 
 afterAll(async () => {
+  await moversOrm?.close(true);
   await recorder?.close();
   await observer?.close(true);
   await db?.drop();
@@ -110,7 +142,7 @@ describe('transactions on different wallets', () => {
       for (let index = 0; index < HELD_AT_ONCE; index += 1) {
         owners.push(await newWallet(db, '100.00'));
       }
-      const real = new MikroOrmWalletRepository(db.runner);
+      const real = new MikroOrmWalletRepository(movers.runner);
       const holders: number[] = [];
       const allHolding = signal();
       const release = signal();
@@ -118,14 +150,14 @@ describe('transactions on different wallets', () => {
         ...bound(real),
         applyMovement: async (wallet, entry, counterpart) => {
           await real.applyMovement(wallet, entry, counterpart);
-          holders.push(await backendPid(db));
+          holders.push(await backendPid(movers));
           if (holders.length === HELD_AT_ONCE) {
             allHolding.resolve();
           }
           await release.promise;
         },
       };
-      const harness = createHarness(db, { wallets });
+      const harness = createHarness(movers, { wallets });
       const stakesBefore = await committedStakes();
 
       const running = executeAll(
@@ -180,7 +212,7 @@ describe('transactions on different wallets', () => {
   it(
     'apply movements and reversals of every kind on ten wallets at once without a deadlock, every transaction balanced',
     async () => {
-      const harness = createHarness(db);
+      const harness = createHarness(movers);
       const { Bet, Win, Loss, Refund, Rollback } = WagerTransactionKind;
       const perWallet: SubmitWagerTransactionCommand[][] = [];
       const owners: WalletRef[] = [];
@@ -239,7 +271,7 @@ describe('transactions on one wallet', () => {
     'fifty bets in parallel write one counterpart per processed bet and none for the rejected ones',
     async () => {
       const wallet = await newWallet(db, '100.00');
-      const harness = createHarness(db);
+      const harness = createHarness(movers);
 
       const transactions = transactionsOf(
         await executeAll(
@@ -272,7 +304,7 @@ describe('transactions on one wallet', () => {
     async () => {
       for (let round = 0; round < 5; round += 1) {
         const wallet = await newWallet(db, '100.00');
-        const real = new MikroOrmWalletRepository(db.runner);
+        const real = new MikroOrmWalletRepository(movers.runner);
         let held = false;
         let waiters = 0;
         const wallets: WalletRepository = {
@@ -281,12 +313,12 @@ describe('transactions on one wallet', () => {
             const locked = await real.lockById(id);
             if (!held) {
               held = true;
-              waiters = await waitForLockWaiters(observer, 1, await backendPid(db));
+              waiters = await waitForLockWaiters(observer, 1, await backendPid(movers));
             }
             return locked;
           },
         };
-        const harness = createHarness(db, { wallets });
+        const harness = createHarness(movers, { wallets });
 
         const transactions = transactionsOf(
           await executeAll(harness, [
@@ -309,6 +341,27 @@ describe('transactions on one wallet', () => {
     },
     TIMEOUT_MS,
   );
+});
+
+describe('deadlocks', () => {
+  it('PostgreSQL counted none in the database during every concurrent movement above', async () => {
+    await moversOrm?.close(true);
+    moversOrm = undefined;
+    await pollUntil(
+      'the sessions of the closed pool to end',
+      async () => {
+        const [row] = await observer.em.fork().execute<{ count: number }[]>(
+          `SELECT count(*)::integer AS count FROM pg_stat_activity
+            WHERE datname = current_database() AND application_name = ?`,
+          [MOVERS],
+        );
+        return row?.count === 0 ? true : undefined;
+      },
+      { timeoutMs: 10_000, intervalMs: 50 },
+    );
+
+    expect(await deadlocks()).toBe(deadlocksBefore);
+  });
 });
 
 describe('the statements of each write path, in order', () => {
