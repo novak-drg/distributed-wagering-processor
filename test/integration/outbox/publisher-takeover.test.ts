@@ -149,10 +149,10 @@ describe('commit, death before publishing, another instance takes over', () => {
     const published = signal();
     const release = signal();
     let dyingSettled = false;
-    // The dying instance sends the batch, then dies at its first write: nothing it did commits.
+    // The dying instance sends the batch, then dies at its write: nothing it did commits.
     const dyingOutbox: OutboxRepository = {
       ...bound(harness.real.outbox),
-      update: async (_message: OutboxMessage) => {
+      updateAll: async (_messages: readonly OutboxMessage[]) => {
         published.resolve();
         await release.promise;
         throw new ProcessDied('the process died before its commit');

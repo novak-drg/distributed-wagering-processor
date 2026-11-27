@@ -86,13 +86,19 @@ interface StoredState {
 
 class FakeOutbox implements OutboxRepository {
   readonly claims: { now: Date; limit: number; inTransaction: boolean }[] = [];
-  readonly updates: StoredState[] = [];
+  /** The state of the messages of each updateAll call, as they were at the call. */
+  readonly batches: StoredState[][] = [];
   updateError: Error | undefined;
 
   constructor(
     private readonly runner: FakeRunner,
     private readonly due: OutboxMessage[],
   ) {}
+
+  /** Every message written, over all the calls. */
+  get updates(): StoredState[] {
+    return this.batches.flat();
+  }
 
   async insertAll(): Promise<void> {
     throw new Error('not used');
@@ -103,19 +109,21 @@ class FakeOutbox implements OutboxRepository {
     return this.due.slice(0, limit);
   }
 
-  async update(message: OutboxMessage): Promise<void> {
+  async updateAll(messages: readonly OutboxMessage[]): Promise<void> {
     if (!this.runner.inTransaction) {
-      throw new Error('update outside the transaction');
+      throw new Error('updateAll outside the transaction');
     }
     if (this.updateError !== undefined) {
       throw this.updateError;
     }
-    this.updates.push({
-      id: message.id,
-      attempts: message.attempts,
-      nextAttemptAt: message.nextAttemptAt?.toISOString(),
-      publishedAt: message.publishedAt?.toISOString(),
-    });
+    this.batches.push(
+      messages.map((message) => ({
+        id: message.id,
+        attempts: message.attempts,
+        nextAttemptAt: message.nextAttemptAt?.toISOString(),
+        publishedAt: message.publishedAt?.toISOString(),
+      })),
+    );
   }
 }
 
@@ -236,7 +244,7 @@ describe('OutboxPublisher', () => {
 
     expect(await outboxPublisher.publishDue()).toEqual({ claimed: 0, published: 0, failed: 0 });
     expect(publisher.calls).toEqual([]);
-    expect(outbox.updates).toEqual([]);
+    expect(outbox.batches).toEqual([]);
     expect(metrics.counters).toEqual([]);
     expect(metrics.observations).toEqual([]);
     expect(logger.lines).toEqual([]);
@@ -366,6 +374,8 @@ describe('OutboxPublisher', () => {
         publishedAt: undefined,
       },
     ]);
+    // One write for the whole pass, published and retried rows together.
+    expect(outbox.batches).toHaveLength(1);
     expect(metrics.counters.filter((c) => c.name === 'outbox_publish_retries_total')).toEqual([
       { name: 'outbox_publish_retries_total', labels: { reason: 'InvalidMessageContents' } },
       { name: 'outbox_publish_retries_total', labels: { reason: 'InternalError' } },
@@ -553,7 +563,7 @@ describe('OutboxPublisher', () => {
     expect(logger.lines).toEqual([]);
   });
 
-  it('records nothing when writing a row fails, and rejects with that error', async () => {
+  it('records nothing when writing the rows fails, and rejects with that error', async () => {
     const { outbox, metrics, logger, outboxPublisher } = setup([message('event-1')]);
     const updateError = new Error('update failed');
     outbox.updateError = updateError;
@@ -569,5 +579,21 @@ describe('OutboxPublisher', () => {
 
     expect(await outboxPublisher.publishDue()).toEqual({ claimed: 10, published: 10, failed: 0 });
     expect(publisher.calls[0]?.ids).toHaveLength(10);
+  });
+
+  it('writes the whole batch with one updateAll call, in claim order, after marking it', async () => {
+    const due = Array.from({ length: 10 }, (_, index) => message(`event-${index}`));
+    const { outbox, outboxPublisher } = setup(due, (ids) => ({
+      published: new Set(ids.filter((_, index) => index % 2 === 0)),
+      failed: new Map(ids.filter((_, index) => index % 2 === 1).map((id) => [id, 'InternalError'])),
+    }));
+
+    expect(await outboxPublisher.publishDue()).toEqual({ claimed: 10, published: 5, failed: 5 });
+    expect(outbox.batches).toHaveLength(1);
+    expect(outbox.batches[0]?.map((state) => state.id)).toEqual(due.map((m) => m.id));
+    // Each message as it was marked: published, or retried with one more attempt.
+    expect(
+      outbox.batches[0]?.map((state) => [state.publishedAt !== undefined, state.attempts]),
+    ).toEqual(due.map((_, index) => (index % 2 === 0 ? [true, 0] : [false, 1])));
   });
 });
