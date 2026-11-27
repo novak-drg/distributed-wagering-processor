@@ -24,6 +24,12 @@ x-app: &app
     SQS_MAX_RECEIVE_COUNT: "10"
     # Empty unless the stack is started with `bun run observability:up`: then no tracing, no network.
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    # anonymous unless the stack is started with `bun run auth:up`.
+    AUTH_MODE: ${AUTH_MODE:-anonymous}
+    # Read only when AUTH_MODE is oidc.
+    OIDC_ISSUER: http://localhost:${KEYCLOAK_HOST_PORT:-8080}/realms/wagering
+    OIDC_AUDIENCE: wagering-api
+    OIDC_JWKS_URL: http://keycloak:8080/realms/wagering/protocol/openid-connect/certs
 
 x-instance: &instance
   <<: *app
@@ -159,6 +165,35 @@ services:
     depends_on:
       - prometheus
       - tempo
+
+  # Optional identity provider, started by `bun run auth:up`.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    profiles: [auth]
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      # One issuer for tokens requested from the host and from inside the network alike.
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_HOST_PORT:-8080}
+      # Clients inside the network (the application) reach the keys at keycloak:8080.
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    volumes:
+      - ./infra/keycloak/wagering-realm.json:/opt/keycloak/data/import/wagering-realm.json:ro
+    ports:
+      - "${KEYCLOAK_HOST_PORT:-8080}:8080"
+    healthcheck:
+      # The image has bash but neither curl nor wget.
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\": \"UP\"' <&3"
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 60s
 
 volumes:
   postgres-data:

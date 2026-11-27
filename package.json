@@ -26,7 +26,11 @@
     "infra:down": "docker compose down -v",
     "observability:up": "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability --profile replicas up -d --build --wait",
     "observability:down": "docker compose --profile observability --profile replicas down",
-    "observability:check": "bun run src/tools/check-observability.ts"
+    "observability:check": "bun run src/tools/check-observability.ts",
+    "auth:up": "AUTH_MODE=oidc docker compose --profile auth up -d --build --wait",
+    "auth:down": "docker compose --profile auth down",
+    "auth:token": "bun run src/tools/get-token.ts",
+    "test:keycloak": "bun test --timeout 60000 test/keycloak"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "3.1178.0",

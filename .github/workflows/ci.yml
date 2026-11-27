@@ -47,6 +47,7 @@ jobs:
       SQS_WAGER_DLQ_NAME: wager-transactions-dlq.fifo
       SQS_EVENTS_QUEUE_NAME: wager-events.fifo
       SQS_MAX_RECEIVE_COUNT: "10"
+      AUTH_MODE: anonymous
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -82,9 +83,13 @@ jobs:
             test -s "metrics-${port}.txt"
             docker run --rm -i --entrypoint promtool prom/prometheus:v3.16.0 check metrics < "metrics-${port}.txt"
           done
+      - name: Keycloak for the end-to-end authentication test
+        run: docker compose --profile auth up -d --wait keycloak
+      - name: Authentication against the real Keycloak
+        run: bun run test:keycloak
       - name: Compose logs
         if: failure()
-        run: docker compose --profile replicas logs --no-color
+        run: docker compose --profile replicas --profile auth --profile observability logs --no-color
       - name: Tear down
         if: always()
-        run: docker compose --profile replicas down -v
+        run: docker compose --profile replicas --profile auth --profile observability down -v
