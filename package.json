@@ -30,7 +30,7 @@
     "auth:up": "AUTH_MODE=oidc docker compose --profile auth up -d --build --wait",
     "auth:down": "docker compose --profile auth down",
     "auth:token": "bun run src/tools/get-token.ts",
-    "test:keycloak": "bun test --timeout 60000 test/keycloak"
+    "test:keycloak": "bun test --timeout 60000 --preload ./test/integration/support/log-sweep.ts test/keycloak"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "3.1178.0",
