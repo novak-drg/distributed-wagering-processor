@@ -199,6 +199,7 @@ export const TABLES = [
   'wager_transactions',
   'wallets',
   'wallet_ledger_entries',
+  'system_ledger_entries',
   'outbox_messages',
 ] as const;
 export type Table = (typeof TABLES)[number];
@@ -230,12 +231,12 @@ async function stateWith(query: Query): Promise<DatabaseState> {
   return state;
 }
 
-/** The five tables as committed, seen from outside any transaction. */
+/** The six tables as committed, seen from outside any transaction. */
 export function databaseState(db: TestDatabase): Promise<DatabaseState> {
   return stateWith((sql) => db.sql<TableState>(sql));
 }
 
-/** The five tables as the current runner transaction sees them, uncommitted writes included. */
+/** The six tables as the current runner transaction sees them, uncommitted writes included. */
 export function stateInsideTransaction(db: TestDatabase): Promise<DatabaseState> {
   return stateWith((sql) => db.runner.transactionalEntityManager().execute<TableState[]>(sql));
 }

@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { Money } from '../../../src/shared/money.ts';
+import { SystemAccount } from '../../../src/wallet/domain/system-account.ts';
+import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
 import type { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger-entry.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
@@ -82,7 +84,14 @@ async function move(
     },
     db.runner.transactionalEntityManager(),
   );
-  await wallets.applyMovement(wallet, entry);
+  await wallets.applyMovement(
+    wallet,
+    entry,
+    SystemLedgerEntry.counterpartOf(
+      entry,
+      kind === 'BET' ? SystemAccount.Stakes : SystemAccount.Payouts,
+    ),
+  );
   return entry;
 }
 

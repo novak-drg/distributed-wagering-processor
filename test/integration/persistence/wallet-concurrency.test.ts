@@ -21,6 +21,7 @@ import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-trans
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { WalletBalanceChanged } from '../../../src/wallet/domain/events/wallet-balance-changed.ts';
 import { LedgerDirection } from '../../../src/wallet/domain/ledger-direction.ts';
+import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger-entry.ts';
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
@@ -125,7 +126,10 @@ async function openWallet(balance: string): Promise<Wallet> {
   await db.runner.run(async () => {
     await wallets.insert(wallet);
     await transactions.insert(opening);
-    await wallets.appendOpeningEntry(openingEntry);
+    await wallets.appendOpeningEntry(
+      openingEntry,
+      SystemLedgerEntry.counterpartOf(openingEntry, opening.systemAccountFor()),
+    );
   });
   return wallet;
 }
@@ -253,7 +257,11 @@ async function submit(
   const entry = move(wallet, transaction, at);
   await transactions.insert(transaction);
   if (entry !== undefined) {
-    await wallets.applyMovement(wallet, entry);
+    await wallets.applyMovement(
+      wallet,
+      entry,
+      SystemLedgerEntry.counterpartOf(entry, transaction.systemAccountFor()),
+    );
   }
   await outbox.insertAll(
     eventsOf(wallet, transaction, entry, at).map((event) => OutboxMessage.enqueue(event)),

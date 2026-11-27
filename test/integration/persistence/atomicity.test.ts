@@ -25,6 +25,7 @@ import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-trans
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { WalletBalanceChanged } from '../../../src/wallet/domain/events/wallet-balance-changed.ts';
 import { LedgerDirection } from '../../../src/wallet/domain/ledger-direction.ts';
+import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger-entry.ts';
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
@@ -33,8 +34,8 @@ import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId, walletBalances } from '../support/fixtures.ts';
 import { pollUntil } from '../support/poll.ts';
 
-// Sections 6.5 and 11: inbox, transaction, balance, ledger entry and outbox share one SQL
-// transaction, so they are kept or discarded together. The flow below is the smallest one that
+// Sections 6.5 and 11: inbox, transaction, balance, ledger entry, its house counterpart and outbox
+// share one SQL transaction, so they are kept or discarded together. The flow below is the smallest one that
 // drives every repository in the order the triggers demand (the wallet locked first, the
 // transaction stored before the movement that writes its entry); it is not the use case.
 
@@ -49,6 +50,7 @@ const TABLES = [
   'wager_transactions',
   'wallets',
   'wallet_ledger_entries',
+  'system_ledger_entries',
   'outbox_messages',
 ] as const;
 type Table = (typeof TABLES)[number];
@@ -133,12 +135,12 @@ async function stateWith(query: Query): Promise<DatabaseState> {
   return state;
 }
 
-/** The five tables as committed, seen from outside any transaction. */
+/** The six tables as committed, seen from outside any transaction. */
 function databaseState(): Promise<DatabaseState> {
   return stateWith((sql) => db.sql<TableState>(sql));
 }
 
-/** The five tables as the current runner transaction sees them, uncommitted writes included. */
+/** The six tables as the current runner transaction sees them, uncommitted writes included. */
 function stateInsideTransaction(): Promise<DatabaseState> {
   return stateWith((sql) => db.runner.transactionalEntityManager().execute<TableState[]>(sql));
 }
@@ -199,10 +201,14 @@ async function openWallet(balance: string, playerId = `player-${newId()}`): Prom
   if (openingEntry === undefined) {
     throw new Error('openWallet needs a positive balance');
   }
+  const opening = openingTransaction(wallet, money, openingTransactionId);
   await db.runner.run(async () => {
     await wallets.insert(wallet);
-    await transactions.insert(openingTransaction(wallet, money, openingTransactionId));
-    await wallets.appendOpeningEntry(openingEntry);
+    await transactions.insert(opening);
+    await wallets.appendOpeningEntry(
+      openingEntry,
+      SystemLedgerEntry.counterpartOf(openingEntry, opening.systemAccountFor()),
+    );
   });
   return wallet;
 }
@@ -349,7 +355,11 @@ async function consumeInTransaction(
   const entry = debitOrReject(wallet, transaction, at);
   await transactions.insert(transaction);
   if (entry !== undefined) {
-    await wallets.applyMovement(wallet, entry);
+    await wallets.applyMovement(
+      wallet,
+      entry,
+      SystemLedgerEntry.counterpartOf(entry, transaction.systemAccountFor()),
+    );
   }
   const messages = eventsOf(wallet, transaction, entry, delivery.messageId, at).map((event) =>
     OutboxMessage.enqueue(event),
@@ -438,7 +448,7 @@ async function isBlockedBy(waiting: number, holder: number): Promise<boolean> {
 
 // ---- tests ---------------------------------------------------------------------------------
 
-describe('one delivery across the five tables', () => {
+describe('one delivery across the six tables', () => {
   it('discards the inbox, transaction, balance, entry and outbox rows when the work throws after writing them', async () => {
     const wallet = await openWallet('100.00');
     const delivery = deliveryFor(wallet, '30.00');
@@ -464,6 +474,7 @@ describe('one delivery across the five tables', () => {
         inbox_messages: 1,
         wager_transactions: 1,
         wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
         outbox_messages: 2,
       }),
     );
@@ -477,7 +488,7 @@ describe('one delivery across the five tables', () => {
     await expectConsistent(wallet.id);
   });
 
-  it('commits the five together, and what they hold agrees', async () => {
+  it('commits the six together, and what they hold agrees', async () => {
     const wallet = await openWallet('100.00');
     const delivery = deliveryFor(wallet, '30.00');
     const before = await databaseState();
@@ -490,6 +501,7 @@ describe('one delivery across the five tables', () => {
         inbox_messages: 1,
         wager_transactions: 1,
         wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
         outbox_messages: 2,
       }),
     );
@@ -641,7 +653,11 @@ describe('a database failure in the middle of the run', () => {
         transaction.reject(FailureCode.InsufficientFunds, locked.balance, at);
         await transactions.insert(transaction);
         // applyMovement runs its guarded UPDATE first; the trigger fires on the INSERT after it.
-        await wallets.applyMovement(locked, entry);
+        await wallets.applyMovement(
+          locked,
+          entry,
+          SystemLedgerEntry.counterpartOf(entry, transaction.systemAccountFor()),
+        );
       }),
     );
 
@@ -700,7 +716,12 @@ describe('opening a wallet with a balance', () => {
     const wallet = await openWallet('250.00');
 
     expect(rowCounts(await databaseState())).toEqual(
-      plus(rowCounts(before), { wallets: 1, wager_transactions: 1, wallet_ledger_entries: 1 }),
+      plus(rowCounts(before), {
+        wallets: 1,
+        wager_transactions: 1,
+        wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
+      }),
     );
     await expectWallet(wallet.id, '250.00', 1);
     const opening = await transactions.findByProviderAndExternalId(
@@ -747,7 +768,10 @@ describe('opening a wallet with a balance', () => {
         await wallets.insert(wallet);
         await transactions.insert(opening);
         if (openingEntry !== undefined) {
-          await wallets.appendOpeningEntry(openingEntry);
+          await wallets.appendOpeningEntry(
+            openingEntry,
+            SystemLedgerEntry.counterpartOf(openingEntry, opening.systemAccountFor()),
+          );
         }
       }),
     );

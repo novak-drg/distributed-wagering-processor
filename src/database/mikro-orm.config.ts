@@ -5,6 +5,7 @@ import type { AppConfig } from '../config/env.schema.ts';
 import { InboxMessageRecord } from '../messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../wagering/infrastructure/persistence/wager-transaction.record.ts';
+import { SystemLedgerEntryRecord } from '../wallet/infrastructure/persistence/system-ledger-entry.record.ts';
 import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';
 import { WalletLedgerEntryRecord } from '../wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import { TimeoutClosingClient } from './timeout-closing-client.ts';
@@ -65,6 +66,7 @@ export function buildMikroOrmOptions(config: AppConfig, overrides: MikroOrmOptio
     entities: [
       WalletRecord,
       WalletLedgerEntryRecord,
+      SystemLedgerEntryRecord,
       WagerTransactionRecord,
       InboxMessageRecord,
       OutboxMessageRecord,

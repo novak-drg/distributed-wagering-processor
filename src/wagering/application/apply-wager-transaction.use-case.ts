@@ -28,7 +28,7 @@ import type {
   SubmitWagerTransactionCommand,
 } from './apply-wager-transaction.contract.ts';
 import { computePayloadHash } from './payload-hash.ts';
-import { WagerTransactionSettlement } from './wager-transaction-settlement.ts';
+import { settledMovement, WagerTransactionSettlement } from './wager-transaction-settlement.ts';
 
 const IDEMPOTENCY_CONFLICT: ApplyWagerTransactionOutcome = { type: 'IDEMPOTENCY_CONFLICT' };
 const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
@@ -89,8 +89,8 @@ function assertCommandFields(command: SubmitWagerTransactionCommand): void {
 
 /**
  * Applies a provider transaction to its wallet, from the API or from the queue. One SQL
- * transaction writes the inbox row (queue only), the transaction, the balance, the ledger entry and
- * the events, or nothing. Every decision is taken with the wallet returned by lockById.
+ * transaction writes the inbox row (queue only), the transaction, the balance, the ledger entry,
+ * its house counterpart and the events, or nothing. Every decision is taken with the wallet returned by lockById.
  *
  * Two instants: `createdAt` and the inbox `receivedAt` are read on receipt, before any I/O; every
  * other instant (processedAt, the ledger entry, the wallet update, the events, the inbox
@@ -247,15 +247,15 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     if (settlement.type === 'WAIT') {
       tx.markPendingReference(appliedAt);
     }
-    const entry = settlement.type === 'DECIDED' ? settlement.entry : undefined;
+    const movement = settledMovement(settlement);
 
     await this.transactions.insert(tx);
-    if (entry !== undefined) {
-      await this.wallets.applyMovement(wallet, entry);
+    if (movement !== undefined) {
+      await this.wallets.applyMovement(wallet, movement.entry, movement.counterpart);
     }
     await this.outbox.insertAll(
       this.settlement
-        .eventsOf(tx, wallet, entry, context, appliedAt)
+        .eventsOf(tx, wallet, movement?.entry, context, appliedAt)
         .map((event) => OutboxMessage.enqueue(event)),
     );
     await this.finishDelivery(delivery, appliedAt);

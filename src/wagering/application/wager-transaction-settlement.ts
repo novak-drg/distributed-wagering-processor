@@ -3,6 +3,7 @@ import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { EventContext, IntegrationEvent } from '../../shared/integration-event.ts';
 import { WalletBalanceChanged } from '../../wallet/domain/events/wallet-balance-changed.ts';
 import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';
+import { SystemLedgerEntry } from '../../wallet/domain/system-ledger-entry.ts';
 import type { Wallet, WalletMovementProps } from '../../wallet/domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
 import { WagerTransactionPendingReference } from '../domain/events/wager-transaction-pending-reference.ts';
@@ -15,10 +16,38 @@ import type { WagerTransactionRepository } from '../domain/wager-transaction-rep
 import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
 
 export type Settlement =
-  /** tx is now PROCESSED or REJECTED; entry is the ledger entry to write when the balance moved. */
-  | { readonly type: 'DECIDED'; readonly entry?: WalletLedgerEntry }
+  /** tx is now PROCESSED or REJECTED; entry and counterpart are present together, when the balance moved. */
+  | {
+      readonly type: 'DECIDED';
+      readonly entry?: WalletLedgerEntry;
+      readonly counterpart?: SystemLedgerEntry;
+    }
   /** The reference is missing or not resolved yet; tx is unchanged. */
   | { readonly type: 'WAIT' };
+
+/** What a settlement that moved the balance writes: the wallet entry and its house counterpart. */
+export interface SettledMovement {
+  readonly entry: WalletLedgerEntry;
+  readonly counterpart: SystemLedgerEntry;
+}
+
+/**
+ * The movement of a DECIDED settlement, undefined when the balance did not move. An entry without
+ * its counterpart, or the reverse, is a programming error, never a path.
+ */
+export function settledMovement(settlement: Settlement): SettledMovement | undefined {
+  if (settlement.type !== 'DECIDED') {
+    return undefined;
+  }
+  const { entry, counterpart } = settlement;
+  if (entry === undefined && counterpart === undefined) {
+    return undefined;
+  }
+  if (entry === undefined || counterpart === undefined) {
+    throw new Error('a settled ledger entry and its counterpart must come together');
+  }
+  return { entry, counterpart };
+}
 
 export interface SettlementContext {
   readonly correlationId: string;
@@ -38,7 +67,10 @@ export class WagerTransactionSettlement {
     private readonly ids: IdGenerator,
   ) {}
 
-  /** Moves tx to PROCESSED or REJECTED, or answers WAIT; the entry is returned, not written. */
+  /**
+   * Moves tx to PROCESSED or REJECTED, or answers WAIT; the entry and its counterpart are
+   * returned, not written.
+   */
   async settle(tx: WagerTransaction, wallet: Wallet, now: Date): Promise<Settlement> {
     if (wallet.playerId !== tx.playerId) {
       // The balance belongs to someone else: it is neither recorded nor answered.
@@ -83,6 +115,8 @@ export class WagerTransactionSettlement {
       at: now,
     };
     const debit = tx.ledgerDirectionFor(reference) === LedgerDirection.Debit;
+    // Decided before the wallet moves, like the direction: the house side of the same reference.
+    const account = tx.systemAccountFor(reference);
     let entry: WalletLedgerEntry;
     try {
       entry = debit ? wallet.debit(movement) : wallet.credit(movement);
@@ -98,9 +132,10 @@ export class WagerTransactionSettlement {
       }
       throw error;
     }
+    const counterpart = SystemLedgerEntry.counterpartOf(entry, account);
     // The balance after the movement: section 9 answers 975.00 to a 25.00 bet over 1000.00.
     tx.markProcessed(reference?.id, wallet.balance, now);
-    return { type: 'DECIDED', entry };
+    return { type: 'DECIDED', entry, counterpart };
   }
 
   /** The events of tx in its current status, in the order they are published. */

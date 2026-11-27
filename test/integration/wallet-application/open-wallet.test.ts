@@ -34,7 +34,7 @@ import {
 // Balances and amounts these tests expect: no log line may hold them.
 markSensitiveAmount('20.00');
 
-// OpenWalletUseCase over the real repositories: what each opening leaves in the five tables.
+// OpenWalletUseCase over the real repositories: what each opening leaves in the six tables.
 
 let db: TestDatabase;
 
@@ -107,6 +107,7 @@ describe('opening a wallet with a positive balance', () => {
         wallets: 1,
         wager_transactions: 1,
         wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
         outbox_messages: 2,
       }),
     );
@@ -170,6 +171,16 @@ describe('opening a wallet with a positive balance', () => {
         walletVersion: 1,
       },
     ]);
+    // The house side: the money that opened the wallet came in through FUNDING.
+    expect(
+      await db.sql(
+        `SELECT s.account, s.direction, s.amount::text AS amount, s.currency
+           FROM system_ledger_entries s
+           JOIN wallet_ledger_entries e ON e.id = s.wallet_entry_id
+          WHERE s.transaction_id = ? AND e.wallet_id = ?`,
+        [opening.id, wallet.id],
+      ),
+    ).toEqual([{ account: 'FUNDING', direction: 'DEBIT', amount: '250.00', currency: CURRENCY }]);
 
     const events = await storedOutbox([opening.id, wallet.id]);
     expect(events.map((event) => [event.eventType, event.aggregateId])).toEqual([
@@ -211,7 +222,7 @@ describe('opening a wallet with a positive balance', () => {
     await expectConsistent(wallet.id);
   });
 
-  it('keeps nothing when the run fails after its last write: all four writes share one SQL transaction', async () => {
+  it('keeps nothing when the run fails after its last write: all five writes share one SQL transaction', async () => {
     const playerId = newPlayerId();
     const real = walletApplication(db).outbox;
     const seen: { inside?: DatabaseState } = {};
@@ -238,6 +249,7 @@ describe('opening a wallet with a positive balance', () => {
         wallets: 1,
         wager_transactions: 1,
         wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
         outbox_messages: 2,
       }),
     );
@@ -423,6 +435,7 @@ describe('a wallet that already exists', () => {
         wallets: 1,
         wager_transactions: 1,
         wallet_ledger_entries: 1,
+        system_ledger_entries: 1,
         outbox_messages: 2,
       }),
     );

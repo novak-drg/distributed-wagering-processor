@@ -6,9 +6,14 @@ import type {
   ReconciliationReport,
 } from '../../../src/wallet/application/wallet.contract.ts';
 import type { LedgerReader } from '../../../src/wallet/domain/ledger-reader.ts';
-import { WalletLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
+import { SystemLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
+import {
+  WalletLedgerEntryRecord,
+  type WalletLedgerEntryRow,
+} from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
+  counterpartRow,
   insertProcessedTransaction,
   newId,
   openEmptyWallet,
@@ -88,7 +93,8 @@ async function forgeStoredBalance(walletId: string, balance: string): Promise<vo
 
 /**
  * Commits a PROCESSED BET of `amount` and a DEBIT entry from `amount` to 0.00 at version 2 on a
- * wallet whose balance stays where it is: the ledger triggers off for that INSERT.
+ * wallet whose balance stays where it is: the ledger triggers off for that INSERT. The entry still
+ * gets its house counterpart, so the only divergence is between balance and ledger.
  */
 async function forgeDebitEntry(
   wallet: { id: string; playerId: string },
@@ -105,8 +111,7 @@ async function forgeDebitEntry(
       observedBalanceAmount: '0.00',
     });
     await em.insert(WagerTransactionRecord, bet);
-    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
-    await em.insert(WalletLedgerEntryRecord, {
+    const entry: WalletLedgerEntryRow = {
       id: newId(),
       walletId: wallet.id,
       transactionId: bet.id,
@@ -117,8 +122,11 @@ async function forgeDebitEntry(
       balanceAfter: '0.00',
       walletVersion: 2,
       createdAt: new Date(),
-    });
+    };
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    await em.insert(WalletLedgerEntryRecord, entry);
     await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+    await em.insert(SystemLedgerEntryRecord, counterpartRow(entry, 'STAKES'));
   });
 }
 

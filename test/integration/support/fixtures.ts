@@ -6,6 +6,10 @@ import {
   type WagerTransactionRow,
 } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
 import {
+  SystemLedgerEntryRecord,
+  type SystemLedgerEntryRow,
+} from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
+import {
   WalletRecord,
   type WalletRow,
 } from '../../../src/wallet/infrastructure/persistence/wallet.record.ts';
@@ -90,7 +94,127 @@ export async function insertRow<T extends object>(
   );
 }
 
-export interface OpenWalletOptions {
+/** A house account of the double-entry ledger, as stored. */
+export type SystemAccountName = 'FUNDING' | 'STAKES' | 'PAYOUTS';
+
+/**
+ * The house account on the other side of a movement of `kind`, by the schema's rule: a reversal
+ * goes back through the account the money left from, so a ROLLBACK follows `referenceKind`, the
+ * kind it reverses.
+ */
+export function systemAccountOf(kind: string, referenceKind?: string | null): SystemAccountName {
+  switch (kind) {
+    case 'OPENING':
+      return 'FUNDING';
+    case 'BET':
+    case 'REFUND':
+      return 'STAKES';
+    case 'WIN':
+      return 'PAYOUTS';
+    case 'ROLLBACK':
+      if (referenceKind === 'BET' || referenceKind === 'REFUND') {
+        return 'STAKES';
+      }
+      if (referenceKind === 'WIN') {
+        return 'PAYOUTS';
+      }
+      throw new Error('a ROLLBACK has a house account only when it reverses a BET, WIN or REFUND');
+    default:
+      throw new Error(`a ${kind} has no house account`);
+  }
+}
+
+/**
+ * The house side of `entry` on `account`: the same entry, transaction, amount, currency and
+ * instant, in the opposite direction. Anything in `overrides` wins, so a test can break one rule.
+ */
+export function counterpartRow(
+  entry: WalletLedgerEntryRow,
+  account: string,
+  overrides: Partial<SystemLedgerEntryRow> = {},
+): SystemLedgerEntryRow {
+  return {
+    walletEntryId: entry.id,
+    transactionId: entry.transactionId,
+    account,
+    direction: entry.direction === 'CREDIT' ? 'DEBIT' : 'CREDIT',
+    amount: entry.amount,
+    currency: entry.currency,
+    createdAt: entry.createdAt,
+    ...overrides,
+  };
+}
+
+/**
+ * Raw INSERT of the counterpart of the stored entry `entryId`, on the account systemAccountOf gives
+ * its transaction (and, for a ROLLBACK, its reference). For tests that write entries by SQL; the
+ * mirror trigger checks it like any other.
+ */
+export async function insertCounterpart(sql: Sql, entryId: string): Promise<SystemLedgerEntryRow> {
+  const [source] = await sql<{
+    id: string;
+    transaction_id: string;
+    direction: string;
+    amount: string;
+    currency: string;
+    /** ISO 8601: raw queries return timestamptz unparsed. */
+    created_at: string;
+    kind: string;
+    reference_kind: string | null;
+  }>(
+    `SELECT e.id, e.transaction_id, e.direction, e.amount::text AS amount, e.currency,
+            to_json(e.created_at) #>> '{}' AS created_at, t.kind, r.kind AS reference_kind
+       FROM wallet_ledger_entries e
+       JOIN wager_transactions t ON t.id = e.transaction_id
+       LEFT JOIN wager_transactions r ON r.id = t.reference_transaction_id
+      WHERE e.id = ?`,
+    [entryId],
+  );
+  if (source === undefined) {
+    throw new Error(`ledger entry ${entryId} does not exist`);
+  }
+  const row: SystemLedgerEntryRow = {
+    walletEntryId: source.id,
+    transactionId: source.transaction_id,
+    account: systemAccountOf(source.kind, source.reference_kind),
+    direction: source.direction === 'CREDIT' ? 'DEBIT' : 'CREDIT',
+    amount: source.amount,
+    currency: source.currency,
+    createdAt: new Date(source.created_at),
+  };
+  // Amount, currency and instant are copied from the entry by SQL, never sent back from here.
+  await sql(
+    `INSERT INTO system_ledger_entries
+       (wallet_entry_id, transaction_id, account, direction, amount, currency, created_at)
+     SELECT e.id, e.transaction_id, ?, ?, e.amount, e.currency, e.created_at
+       FROM wallet_ledger_entries e
+      WHERE e.id = ?`,
+    [row.account, row.direction, entryId],
+  );
+  return row;
+}
+
+/** Inserts the counterpart of `entry` through the record, inside `em`'s transaction. */
+async function writeCounterpart(
+  em: EntityManager,
+  entry: WalletLedgerEntryRow,
+  account: SystemAccountName,
+): Promise<SystemLedgerEntryRow> {
+  const counterpart = counterpartRow(entry, account);
+  await em.insert(SystemLedgerEntryRecord, counterpart);
+  return counterpart;
+}
+
+export interface CounterpartOption {
+  /**
+   * Writes the wallet entry without its house counterpart, as before the double-entry ledger: for
+   * a database migrated without system_ledger_entries. With the table there, the deferred check
+   * refuses such an entry at COMMIT.
+   */
+  withoutCounterpart?: boolean;
+}
+
+export interface OpenWalletOptions extends CounterpartOption {
   id?: string;
   playerId?: string;
   currency?: string;
@@ -105,11 +229,14 @@ export interface OpenedWalletFixture {
   openingTransaction?: WagerTransactionRow;
   /** Present only when the balance is positive. */
   openingEntry?: WalletLedgerEntryRow;
+  /** The FUNDING debit of the opening entry; absent with a zero balance or withoutCounterpart. */
+  openingCounterpart?: SystemLedgerEntryRow;
 }
 
 /**
  * Opens a wallet the way the schema demands, in one committed transaction of its own: the wallet
- * and, for a positive balance, the PROCESSED OPENING transaction and its CREDIT entry at version 1.
+ * and, for a positive balance, the PROCESSED OPENING transaction, its CREDIT entry at version 1
+ * and the FUNDING debit on the other side.
  */
 export async function openWallet(
   db: TestDatabase,
@@ -162,18 +289,21 @@ export async function openWallet(
     walletVersion: 1,
     createdAt: at,
   };
-  await db.orm.em.fork().transactional(async (em) => {
+  const openingCounterpart = await db.orm.em.fork().transactional(async (em) => {
     await em.insert(WalletRecord, wallet);
     await em.insert(WagerTransactionRecord, openingTransaction);
     await em.insert(WalletLedgerEntryRecord, openingEntry);
+    return options.withoutCounterpart === true
+      ? undefined
+      : writeCounterpart(em, openingEntry, 'FUNDING');
   });
-  return { wallet, openingTransaction, openingEntry };
+  return { wallet, openingTransaction, openingEntry, openingCounterpart };
 }
 
 /** A wallet with balance zero: no OPENING transaction and no entry. */
 export function openEmptyWallet(
   db: TestDatabase,
-  options: Omit<OpenWalletOptions, 'balance'> = {},
+  options: Omit<OpenWalletOptions, 'balance' | 'withoutCounterpart'> = {},
 ): Promise<OpenedWalletFixture> {
   return openWallet(db, { ...options, balance: '0.00' });
 }
@@ -269,11 +399,14 @@ export interface AppliedMovement {
   /** The wallet row after the movement. */
   wallet: WalletRow;
   entry: WalletLedgerEntryRow;
+  /** The house side of the entry. */
+  counterpart: SystemLedgerEntryRow;
 }
 
 interface PlannedMovement {
   wallet: WalletRow;
   direction: 'DEBIT' | 'CREDIT';
+  account: SystemAccountName;
   before: Money;
   after: Money;
 }
@@ -291,55 +424,65 @@ async function lockWalletRow(em: EntityManager, walletId: string): Promise<Walle
   return wallet;
 }
 
-/** The direction the ledger demands for `source`: a ROLLBACK inverts the kind it reverses. */
-async function directionOf(em: EntityManager, source: MovementSource): Promise<'DEBIT' | 'CREDIT'> {
-  switch (source.kind) {
+/** The direction the ledger demands for a `kind`: a ROLLBACK inverts `referenceKind`, the kind it reverses. */
+function directionOf(kind: string, referenceKind: string | undefined): 'DEBIT' | 'CREDIT' {
+  switch (kind) {
     case 'BET':
       return 'DEBIT';
     case 'OPENING':
     case 'WIN':
     case 'REFUND':
       return 'CREDIT';
-    case 'ROLLBACK': {
-      const reference =
-        source.referenceTransactionId === null
-          ? null
-          : await em.findOne(
-              WagerTransactionRecord,
-              { id: source.referenceTransactionId },
-              { disableIdentityMap: true },
-            );
-      if (reference?.kind === 'BET') {
+    case 'ROLLBACK':
+      if (referenceKind === 'BET') {
         return 'CREDIT';
       }
-      if (reference?.kind === 'WIN' || reference?.kind === 'REFUND') {
+      if (referenceKind === 'WIN' || referenceKind === 'REFUND') {
         return 'DEBIT';
       }
       throw new Error('a ROLLBACK moves the balance only when it reverses a BET, WIN or REFUND');
-    }
     default:
-      throw new Error(`a ${source.kind} does not move the balance`);
+      throw new Error(`a ${kind} does not move the balance`);
   }
+}
+
+/** The kind a ROLLBACK reverses, read inside `em`'s transaction; undefined for any other kind. */
+async function referenceKindOf(
+  em: EntityManager,
+  source: MovementSource,
+): Promise<string | undefined> {
+  if (source.kind !== 'ROLLBACK' || source.referenceTransactionId === null) {
+    return undefined;
+  }
+  const reference = await em.findOne(
+    WagerTransactionRecord,
+    { id: source.referenceTransactionId },
+    { disableIdentityMap: true },
+  );
+  return reference?.kind;
 }
 
 async function planMovement(em: EntityManager, source: MovementSource): Promise<PlannedMovement> {
   const wallet = await lockWalletRow(em, source.walletId);
-  const direction = await directionOf(em, source);
+  const referenceKind = await referenceKindOf(em, source);
+  const direction = directionOf(source.kind, referenceKind);
+  const account = systemAccountOf(source.kind, referenceKind);
   const before = Money.from({ amount: wallet.balance, currency: wallet.currency });
   const amount = Money.from({ amount: source.amount, currency: source.currency });
   const after = direction === 'CREDIT' ? before.add(amount) : before.subtract(amount);
   if (after.isNegative()) {
     throw new Error('the wallet has not enough balance for this movement');
   }
-  return { wallet, direction, before, after };
+  return { wallet, direction, account, before, after };
 }
 
+/** The wallet UPDATE and the entry INSERT, in the application's order; the counterpart is the caller's. */
 async function writeMovement(
   em: EntityManager,
   source: MovementSource,
   planned: PlannedMovement,
   at: Date,
-): Promise<AppliedMovement> {
+): Promise<Omit<AppliedMovement, 'counterpart'>> {
   const { wallet: current, direction, before, after } = planned;
   const wallet: WalletRow = {
     ...current,
@@ -375,10 +518,10 @@ async function writeMovement(
 
 /**
  * Inside `em`'s transaction, moves the wallet of a PROCESSED transaction already written in that
- * same transaction (by a repository or by SQL) and appends its ledger entry: the movement the
- * schema demands before such a transaction can be committed. The wallet row is locked, read as it
- * is now and moved by one version. Not for OPENING, whose entry belongs to the wallet insert
- * (openWallet), nor for LOSS, which moves nothing.
+ * same transaction (by a repository or by SQL) and appends its ledger entry and the house
+ * counterpart: the movement the schema demands before such a transaction can be committed. The
+ * wallet row is locked, read as it is now and moved by one version. Not for OPENING, whose entry
+ * belongs to the wallet insert (openWallet), nor for LOSS, which moves nothing.
  */
 export async function appendMovement(
   em: EntityManager,
@@ -388,15 +531,20 @@ export async function appendMovement(
   if (source.kind === 'OPENING') {
     throw new Error('the OPENING entry is written with the wallet: use openWallet');
   }
-  return writeMovement(em, source, await planMovement(em, source), at);
+  const planned = await planMovement(em, source);
+  const { wallet, entry } = await writeMovement(em, source, planned, at);
+  const counterpart = await writeCounterpart(em, entry, planned.account);
+  return { wallet, entry, counterpart };
 }
 
-export type ProcessedTransactionOptions = Omit<TransactionRowOptions, 'status'>;
+export type ProcessedTransactionOptions = Omit<TransactionRowOptions, 'status'> & CounterpartOption;
 
 export interface ProcessedTransactionFixture {
   transaction: WagerTransactionRow;
   /** Absent for a LOSS, which moves nothing. */
   entry?: WalletLedgerEntryRow;
+  /** The house side of the entry; absent for a LOSS or withoutCounterpart. */
+  counterpart?: SystemLedgerEntryRow;
   /** The wallet row after the transaction. */
   wallet: WalletRow;
 }
@@ -404,9 +552,9 @@ export interface ProcessedTransactionFixture {
 /**
  * Stores a PROCESSED transaction with the complete movement the schema demands, as the
  * application would: the wallet row locked, the transaction inserted, the balance moved by one
- * version and the ledger entry appended (a LOSS only gets the transaction). The observed balance
- * defaults to the balance after the movement. Commits on its own unless `em` is given, in which
- * case it runs inside that EntityManager's transaction.
+ * version, the ledger entry and its house counterpart appended (a LOSS only gets the
+ * transaction). The observed balance defaults to the balance after the movement. Commits on its
+ * own unless `em` is given, in which case it runs inside that EntityManager's transaction.
  */
 export async function insertProcessedTransaction(
   db: TestDatabase,
@@ -418,11 +566,12 @@ export async function insertProcessedTransaction(
       .fork()
       .transactional((inner) => insertProcessedTransaction(db, options, inner));
   }
-  const kind = options.kind ?? 'BET';
+  const { withoutCounterpart = false, ...rowOptions } = options;
+  const kind = rowOptions.kind ?? 'BET';
   if (kind === 'OPENING') {
     throw new Error('the OPENING transaction is written with the wallet: use openWallet');
   }
-  const draft = transactionRow({ ...options, kind, status: 'PROCESSED' });
+  const draft = transactionRow({ ...rowOptions, kind, status: 'PROCESSED' });
   const at = draft.processedAt ?? draft.createdAt;
   if (kind === 'LOSS') {
     const wallet = await lockWalletRow(em, draft.walletId);
@@ -440,7 +589,10 @@ export async function insertProcessedTransaction(
   };
   await em.insert(WagerTransactionRecord, transaction);
   const { wallet, entry } = await writeMovement(em, transaction, planned, at);
-  return { transaction, entry, wallet };
+  const counterpart = withoutCounterpart
+    ? undefined
+    : await writeCounterpart(em, entry, planned.account);
+  return { transaction, entry, counterpart, wallet };
 }
 
 export interface WalletBalances {

@@ -7,6 +7,7 @@ import {
 } from '../../shared/errors.ts';
 import type { Money } from '../../shared/money.ts';
 import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';
+import { SystemAccount } from '../../wallet/domain/system-account.ts';
 import { FailureCode, isInfrastructureFailure } from './failure-code.ts';
 import { WagerTransactionKind } from './wager-transaction-kind.ts';
 import { WagerTransactionStatus } from './wager-transaction-status.ts';
@@ -367,6 +368,36 @@ export class WagerTransaction {
           default:
             throw new InvalidWagerTransactionError(
               'ROLLBACK needs a BET, WIN or REFUND reference to know its direction',
+            );
+        }
+    }
+  }
+
+  /**
+   * The house account on the other side of this transaction's wallet entry. A reversal goes back
+   * through the account the money left from: ROLLBACK follows its reference's kind. LOSS has none.
+   */
+  systemAccountFor(reference?: WagerTransaction): SystemAccount {
+    switch (this.kind) {
+      case WagerTransactionKind.Opening:
+        return SystemAccount.Funding;
+      case WagerTransactionKind.Bet:
+      case WagerTransactionKind.Refund:
+        return SystemAccount.Stakes;
+      case WagerTransactionKind.Win:
+        return SystemAccount.Payouts;
+      case WagerTransactionKind.Loss:
+        throw new InvalidWagerTransactionError('LOSS never touches the balance');
+      case WagerTransactionKind.Rollback:
+        switch (reference?.kind) {
+          case WagerTransactionKind.Bet:
+          case WagerTransactionKind.Refund:
+            return SystemAccount.Stakes;
+          case WagerTransactionKind.Win:
+            return SystemAccount.Payouts;
+          default:
+            throw new InvalidWagerTransactionError(
+              'ROLLBACK needs a BET, WIN or REFUND reference to know its account',
             );
         }
     }

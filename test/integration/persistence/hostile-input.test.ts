@@ -34,6 +34,7 @@ const EXPECTED_TABLES = [
   'inbox_messages',
   'outbox_messages',
   'schema_migrations',
+  'system_ledger_entries',
   'wager_transactions',
   'wallet_ledger_entries',
   'wallets',
@@ -149,6 +150,7 @@ type Table =
   | 'wallets'
   | 'wager_transactions'
   | 'wallet_ledger_entries'
+  | 'system_ledger_entries'
   | 'inbox_messages'
   | 'outbox_messages';
 
@@ -157,6 +159,7 @@ const ROW_KEYS: Record<Table, string> = {
   wallets: 'id::text',
   wager_transactions: 'id::text',
   wallet_ledger_entries: 'id::text',
+  system_ledger_entries: 'wallet_entry_id::text',
   inbox_messages:
     "encode(convert_to(consumer_name, 'UTF8'), 'hex') || '/' || encode(convert_to(message_id, 'UTF8'), 'hex')",
   outbox_messages: 'id::text',
@@ -753,5 +756,6 @@ describe('the schema after every hostile write', () => {
     expect(after.rows.inbox_messages.size).toBe(CASES.length + 1);
     expect(after.rows.outbox_messages.size).toBe(CASES.length);
     expect(after.rows.wallet_ledger_entries.size).toBe(0);
+    expect(after.rows.system_ledger_entries.size).toBe(0);
   });
 });

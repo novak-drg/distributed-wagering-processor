@@ -19,6 +19,7 @@ import {
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
+import { SystemLedgerEntry } from '../../../src/wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
@@ -199,7 +200,10 @@ async function storeOpening(opening: WagerTransaction): Promise<void> {
   await db.runner.run(async () => {
     await wallets.insert(wallet);
     await repository.insert(opening);
-    await wallets.appendOpeningEntry(openingEntry);
+    await wallets.appendOpeningEntry(
+      openingEntry,
+      SystemLedgerEntry.counterpartOf(openingEntry, opening.systemAccountFor()),
+    );
   });
 }
 

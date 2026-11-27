@@ -1,4 +1,5 @@
 import type { Metrics } from '../../../shared/metrics.ts';
+import type { SystemLedgerEntry } from '../../domain/system-ledger-entry.ts';
 import type { Wallet } from '../../domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../domain/wallet-repository.ts';
@@ -14,8 +15,8 @@ export class LockTimingWalletRepository implements WalletRepository {
     return this.inner.insert(wallet);
   }
 
-  appendOpeningEntry(entry: WalletLedgerEntry): Promise<void> {
-    return this.inner.appendOpeningEntry(entry);
+  appendOpeningEntry(entry: WalletLedgerEntry, counterpart: SystemLedgerEntry): Promise<void> {
+    return this.inner.appendOpeningEntry(entry, counterpart);
   }
 
   findById(id: string): Promise<Wallet | undefined> {
@@ -32,7 +33,11 @@ export class LockTimingWalletRepository implements WalletRepository {
     }
   }
 
-  applyMovement(wallet: Wallet, entry: WalletLedgerEntry): Promise<void> {
-    return this.inner.applyMovement(wallet, entry);
+  applyMovement(
+    wallet: Wallet,
+    entry: WalletLedgerEntry,
+    counterpart: SystemLedgerEntry,
+  ): Promise<void> {
+    return this.inner.applyMovement(wallet, entry, counterpart);
   }
 }

@@ -22,6 +22,7 @@ import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
   appendMovement,
   INTERNAL_PROVIDER_ID,
+  insertCounterpart,
   insertProcessedTransaction,
   insertRow,
   insertTransaction,
@@ -214,7 +215,10 @@ interface MoveOptions {
   entry?: Partial<WalletLedgerEntryRow>;
 }
 
-/** One balance movement in the order the triggers demand: transaction, wallet, entry. */
+/**
+ * One balance movement in the order the triggers demand: transaction, wallet, entry, and the
+ * house counterpart of the entry once the entry is accepted.
+ */
 async function move(
   sql: Sql,
   wallet: WalletRow,
@@ -258,6 +262,7 @@ async function move(
     ...options.entry,
   });
   await insertEntry(sql, entry);
+  await insertCounterpart(sql, entry.id);
   return entry;
 }
 
@@ -567,15 +572,14 @@ describe('wager_transactions', () => {
       await inTransaction(async (sql) => {
         await insertWallet(sql, opened);
         await insertTx(sql, opening);
-        await insertEntry(
-          sql,
-          entryFor(opened, opening.id, {
-            balanceBefore: '0.00',
-            walletVersion: 1,
-            amount: '10.00',
-            balanceAfter: '10.00',
-          }),
-        );
+        const entry = entryFor(opened, opening.id, {
+          balanceBefore: '0.00',
+          walletVersion: 1,
+          amount: '10.00',
+          balanceAfter: '10.00',
+        });
+        await insertEntry(sql, entry);
+        await insertCounterpart(sql, entry.id);
       });
 
       await expectBalanced(opened.id, '10.00', 1);
@@ -1439,11 +1443,16 @@ describe('wallet_ledger_entries', () => {
       await expectBalanced(wallet.id, '100.00', 1);
     });
 
-    it('refuses a TRUNCATE of the ledger', async () => {
+    it('refuses a TRUNCATE of the ledger, also one that cascades to the house counterparts', async () => {
       const { wallet } = await openWallet(db);
 
+      // The counterparts' foreign key refuses a plain TRUNCATE before any trigger runs (0A000)...
+      expect(await failureOf(db.sql('TRUNCATE wallet_ledger_entries'))).toMatchObject({
+        code: '0A000',
+      });
+      // ...and the append-only trigger refuses the one that would empty both tables.
       await expectViolation(
-        db.sql('TRUNCATE wallet_ledger_entries'),
+        db.sql('TRUNCATE wallet_ledger_entries CASCADE'),
         'wallet_ledger_entries_append_only',
       );
       await expectBalanced(wallet.id, '100.00', 1);
