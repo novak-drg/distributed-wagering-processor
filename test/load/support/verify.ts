@@ -13,6 +13,8 @@ export type WalletScope = readonly string[] | 'all';
 const IDS_IN_DETAIL = 5;
 /** Requests in flight at once when the checks call the API. */
 const API_PARALLELISM = 8;
+/** How the detail of a check that had nothing to look at starts; such a check fails. */
+export const NOT_EXERCISED = 'not exercised';
 
 /** `column IN (?, ...)` for a list of wallets, TRUE for all of them. */
 function scoped(column: string, scope: WalletScope): { where: string; params: string[] } {
@@ -141,20 +143,67 @@ export async function ledgerChainUnbroken(
   };
 }
 
-/** POST /wallets/:id/reconciliation answers 200 with consistent: true for every wallet. */
+/** What the database holds of a wallet: its balance as decimal text and its ledger entries. */
+export interface WalletBooks {
+  readonly balance: string;
+  readonly entries: number;
+}
+
+/** The balance and the number of ledger entries of every wallet of the scope. */
+export async function walletBooks(
+  db: TestDatabase,
+  scope: WalletScope,
+): Promise<Map<string, WalletBooks>> {
+  const wallets = scoped('w.id', scope);
+  const entries = scoped('wallet_id', scope);
+  const rows = await db.sql<{ id: string; balance: string; entries: number }>(
+    `SELECT w.id, w.balance::text AS balance, COALESCE(e.entries, 0)::integer AS entries
+       FROM wallets w
+       LEFT JOIN (SELECT wallet_id, count(*) AS entries FROM wallet_ledger_entries
+                   WHERE ${entries.where} GROUP BY wallet_id) e ON e.wallet_id = w.id
+      WHERE ${wallets.where}`,
+    [...entries.params, ...wallets.params],
+  );
+  return new Map(rows.map((row) => [row.id, { balance: row.balance, entries: row.entries }]));
+}
+
+/**
+ * POST /wallets/:id/reconciliation answers 200 with consistent: true for every wallet, and with
+ * the storedBalance and checkedEntries the database holds.
+ */
 export async function reconciliationAgrees(
   api: ApiClient,
   walletIds: readonly string[],
+  books: ReadonlyMap<string, WalletBooks>,
 ): Promise<CheckResult> {
   const answers = await mapLimit(walletIds, API_PARALLELISM, async (walletId) => {
     const response = await api.post(`/wallets/${walletId}/reconciliation`);
-    return response.status === 200 && response.body.consistent === true;
+    const held = books.get(walletId);
+    const stored = response.body.storedBalance as { amount?: unknown } | undefined;
+    return {
+      consistent: response.status === 200 && response.body.consistent === true,
+      sameBooks:
+        held !== undefined &&
+        stored?.amount === held.balance &&
+        response.body.checkedEntries === held.entries,
+    };
   });
-  const disagree = walletIds.filter((_, index) => !answers[index]);
+  const disagree = walletIds.filter((_, index) => !answers[index]?.consistent);
+  const otherBooks = walletIds.filter((_, index) => !answers[index]?.sameBooks);
+  const failing = [...new Set([...disagree, ...otherBooks])];
   return {
     name: 'reconciliation consistent',
-    passed: disagree.length === 0,
-    detail: `${walletIds.length} wallets, ${disagree.length} not consistent${someIds(disagree)}`,
+    passed: walletIds.length > 0 && failing.length === 0,
+    detail: `${walletIds.length} wallets, ${disagree.length} not consistent, ${otherBooks.length} with another stored balance or entry count than the database${someIds(failing)}`,
+  };
+}
+
+/** The reconciliation that could not run: no instance was left running to ask. */
+export function reconciliationNotAsked(walletIds: readonly string[]): CheckResult {
+  return {
+    name: 'reconciliation consistent',
+    passed: false,
+    detail: `${walletIds.length} wallets not reconciled: no instance was running to ask`,
   };
 }
 
@@ -272,14 +321,159 @@ export async function outboxPublished(db: TestDatabase): Promise<CheckResult> {
   };
 }
 
+/** The events of the outbox, by what each transaction published. */
+const EVENT_TYPES = {
+  processed: 'WagerTransactionProcessed',
+  rejected: 'WagerTransactionRejected',
+  balanceChanged: 'WalletBalanceChanged',
+  pendingReference: 'WagerTransactionPendingReference',
+} as const;
+
+const KNOWN_EVENT_TYPES = Object.values(EVENT_TYPES)
+  .map((type) => `'${type}'`)
+  .join(', ');
+
+/**
+ * The outbox holds exactly the events each settled transaction of the scope publishes: one
+ * WagerTransactionProcessed when PROCESSED, one WagerTransactionRejected when REJECTED, one
+ * WalletBalanceChanged per ledger entry, at most one WagerTransactionPendingReference (sent when a
+ * wait for the reference started), none for FAILED. No event repeats for its transaction, and none
+ * belongs to a transaction that does not exist. An event belongs to the wallet and the transaction
+ * its payload names; WalletBalanceChanged has the wallet as aggregate, the others the transaction.
+ */
+export async function outboxComplete(db: TestDatabase, scope: WalletScope): Promise<CheckResult> {
+  const events = scoped('ev.wallet_id', scope);
+  const transactions = scoped('t.wallet_id', scope);
+  const entries = scoped('wallet_id', scope);
+  const [row] = await db.sql<{
+    events: number;
+    settled: number;
+    mismatched: number;
+    repeated: number;
+    orphans: number;
+    unknownTypes: number;
+  }>(
+    `WITH ev AS (
+       SELECT event_type,
+              CASE WHEN event_type = '${EVENT_TYPES.balanceChanged}'
+                   THEN payload #>> '{data,transactionId}' ELSE aggregate_id::text END AS transaction_id,
+              CASE WHEN event_type = '${EVENT_TYPES.balanceChanged}'
+                   THEN aggregate_id::text ELSE payload #>> '{data,walletId}' END AS wallet_id
+         FROM outbox_messages
+     ), scoped_events AS (
+       SELECT ev.* FROM ev WHERE ${events.where}
+     ), per_transaction AS (
+       SELECT transaction_id,
+              count(*) FILTER (WHERE event_type = '${EVENT_TYPES.processed}') AS processed,
+              count(*) FILTER (WHERE event_type = '${EVENT_TYPES.rejected}') AS rejected,
+              count(*) FILTER (WHERE event_type = '${EVENT_TYPES.balanceChanged}') AS balance_changed,
+              count(*) FILTER (WHERE event_type = '${EVENT_TYPES.pendingReference}') AS pending_reference,
+              count(*) AS events
+         FROM scoped_events GROUP BY transaction_id
+     ), ledger AS (
+       SELECT transaction_id::text AS transaction_id, count(*) AS entries
+         FROM wallet_ledger_entries WHERE ${entries.where} GROUP BY transaction_id
+     ), settled AS (
+       SELECT t.id::text AS id, t.status FROM wager_transactions t
+        WHERE t.status IN ('PROCESSED', 'REJECTED', 'FAILED') AND ${transactions.where}
+     )
+     SELECT (SELECT count(*) FROM scoped_events)::integer AS events,
+            (SELECT count(*) FROM settled)::integer AS settled,
+            (SELECT count(*) FROM settled s
+               LEFT JOIN per_transaction p ON p.transaction_id = s.id
+               LEFT JOIN ledger l ON l.transaction_id = s.id
+              WHERE COALESCE(p.processed, 0) <> (s.status = 'PROCESSED')::integer
+                 OR COALESCE(p.rejected, 0) <> (s.status = 'REJECTED')::integer
+                 OR COALESCE(p.balance_changed, 0) <> COALESCE(l.entries, 0)
+                 OR COALESCE(p.pending_reference, 0) > 1)::integer AS mismatched,
+            (SELECT count(*) FROM per_transaction
+              WHERE processed > 1 OR rejected > 1 OR balance_changed > 1
+                 OR pending_reference > 1)::integer AS repeated,
+            (SELECT COALESCE(sum(p.events), 0) FROM per_transaction p
+               LEFT JOIN wager_transactions x ON x.id::text = p.transaction_id
+              WHERE x.id IS NULL)::integer AS orphans,
+            (SELECT count(*) FROM scoped_events
+              WHERE event_type NOT IN (${KNOWN_EVENT_TYPES}))::integer AS "unknownTypes"`,
+    [...events.params, ...entries.params, ...transactions.params],
+  );
+  if (row === undefined) {
+    throw new Error('the outbox count returned no row');
+  }
+  return {
+    name: 'outbox holds every event once',
+    passed:
+      row.settled > 0 &&
+      row.mismatched === 0 &&
+      row.repeated === 0 &&
+      row.orphans === 0 &&
+      row.unknownTypes === 0,
+    detail: `${row.events} events for ${row.settled} settled transactions: ${row.mismatched} transactions without exactly their events, ${row.repeated} with an event repeated, ${row.orphans} events of no transaction, ${row.unknownTypes} of an unknown type`,
+  };
+}
+
+/** At least one provider transaction of the wallets is PROCESSED: the load had an effect. */
+export async function transactionsApplied(
+  db: TestDatabase,
+  walletIds: readonly string[],
+): Promise<CheckResult> {
+  const { where, params } = scoped('wallet_id', walletIds);
+  const applied = await count(
+    db,
+    `SELECT count(*)::integer AS count FROM wager_transactions
+      WHERE kind <> 'OPENING' AND status = 'PROCESSED' AND ${where}`,
+    params,
+  );
+  return {
+    name: 'at least one transaction applied',
+    passed: applied > 0,
+    detail: `${applied} transactions PROCESSED on ${walletIds.length} wallets`,
+  };
+}
+
+/**
+ * No transaction has more than one PROCESSED reversal (REFUND or ROLLBACK). With `exercised`, a
+ * scope without any reversal fails: the check was expected to have something to look at.
+ */
+export async function noReferenceReversedTwice(
+  db: TestDatabase,
+  scope: WalletScope,
+  options: { readonly exercised: boolean },
+): Promise<CheckResult> {
+  const { where, params } = scoped('wallet_id', scope);
+  const twice = await db.sql<{ id: string }>(
+    `SELECT reference_transaction_id AS id
+       FROM wager_transactions
+      WHERE status = 'PROCESSED' AND kind IN ('REFUND', 'ROLLBACK') AND ${where}
+      GROUP BY reference_transaction_id
+     HAVING count(*) > 1
+      ORDER BY reference_transaction_id`,
+    params,
+  );
+  const reversals = await count(
+    db,
+    `SELECT count(*)::integer AS count FROM wager_transactions
+      WHERE status = 'PROCESSED' AND kind IN ('REFUND', 'ROLLBACK') AND ${where}`,
+    params,
+  );
+  const unexercised = options.exercised && reversals === 0;
+  return {
+    name: 'no reference reversed twice',
+    passed: twice.length === 0 && !unexercised,
+    detail: `${unexercised ? `${NOT_EXERCISED}: ` : ''}${reversals} processed reversals, ${twice.length} references reversed more than once${someIds(twice.map((r) => r.id))}`,
+  };
+}
+
 /** pg_stat_database.deadlocks did not grow. */
 export function noDeadlock(deadlocks: number): CheckResult {
   return { name: 'no deadlock', passed: deadlocks === 0, detail: `${deadlocks} deadlocks` };
 }
 
 export interface InvariantOptions {
-  /** Reconciles every wallet of the scope through the API; skipped without it. */
-  readonly api?: ApiClient;
+  /**
+   * Reconciles every wallet of the scope through this API. Null: no instance was running to ask,
+   * and the check fails saying so. Absent: not reconciled, as at the end of the run.
+   */
+  readonly reconcileWith?: ApiClient | null;
   /** Growth of pg_stat_database.deadlocks over what is checked. */
   readonly deadlocks: number;
 }
@@ -291,30 +485,50 @@ export async function invariantChecks(
   options: InvariantOptions,
 ): Promise<CheckResult[]> {
   const checks = [await balanceEqualsLedger(db, scope), await ledgerChainUnbroken(db, scope)];
-  if (options.api !== undefined) {
+  if (options.reconcileWith !== undefined) {
     const walletIds =
       scope === 'all'
         ? (await db.sql<{ id: string }>('SELECT id FROM wallets ORDER BY id')).map((row) => row.id)
         : scope;
-    checks.push(await reconciliationAgrees(options.api, walletIds));
+    checks.push(
+      options.reconcileWith === null
+        ? reconciliationNotAsked(walletIds)
+        : await reconciliationAgrees(
+            options.reconcileWith,
+            walletIds,
+            await walletBooks(db, scope),
+          ),
+    );
   }
   checks.push(
     await oneEntryPerAppliedTransaction(db, scope),
     await noDuplicatedDebit(db, scope),
     await noNegativeBalance(db, scope),
     await outboxPublished(db),
+    await outboxComplete(db, scope),
     noDeadlock(options.deadlocks),
   );
   return checks;
 }
 
+export interface FinalCheckOptions {
+  /** Growth of pg_stat_database.deadlocks over the whole run. */
+  readonly deadlocks: number;
+  /** The run sent reversals (the mixed scenario ran): the reversal check must have some. */
+  readonly reversalsExpected: boolean;
+}
+
 /**
  * The checks of the whole database at the end of the run, when no instance is left to answer the
- * API: the invariants over every wallet, nothing left PENDING or PENDING_REFERENCE and every inbox
- * message processed.
+ * API: the invariants over every wallet, no reference reversed twice, nothing left PENDING or
+ * PENDING_REFERENCE and every inbox message processed.
  */
-export async function finalChecks(db: TestDatabase, deadlocks: number): Promise<CheckResult[]> {
-  const checks = await invariantChecks(db, 'all', { deadlocks });
+export async function finalChecks(
+  db: TestDatabase,
+  options: FinalCheckOptions,
+): Promise<CheckResult[]> {
+  const checks = await invariantChecks(db, 'all', { deadlocks: options.deadlocks });
+  checks.push(await noReferenceReversedTwice(db, 'all', { exercised: options.reversalsExpected }));
   const pending = await count(
     db,
     `SELECT count(*)::integer AS count FROM wager_transactions
@@ -345,6 +559,14 @@ export async function finalChecks(db: TestDatabase, deadlocks: number): Promise<
 /** Statuses whose answer tells the outcome; any other leaves it unknown until it is looked up. */
 export const KNOWN_OUTCOME_STATUSES: ReadonlySet<number> = new Set([200, 202, 409, 422]);
 
+/** What a submission asked for, as the database must have stored it under its key. */
+export interface SentTransactionFields {
+  readonly kind: string;
+  readonly walletId: string;
+  /** Decimal text with 2 places. */
+  readonly amount: string;
+}
+
 /** One answer the client got for one submission. */
 export interface ClientAnswer {
   readonly key: string;
@@ -355,6 +577,8 @@ export interface ClientAnswer {
   readonly transactionId?: string;
   readonly transactionStatus?: string;
   readonly failureCode?: string;
+  /** What was sent; compared with the stored transaction when present. */
+  readonly sent?: SentTransactionFields;
 }
 
 /** A provider transaction of the database (OPENING left out), as the oracle compares it. */
@@ -497,8 +721,9 @@ export function unknownOutcomesResolved(
 
 /**
  * Each answer of a transaction result (200, 202, 422) matches the transaction stored under its key:
- * same transactionId, status and failureCode. An unknown answer that its lookup found matches the
- * same way. 409 answers are left to the scenario, which knows what the key was first used for.
+ * same transactionId, status and failureCode, and the kind, wallet and amount that were sent. An
+ * unknown answer that its lookup found matches the same way. 409 answers are left to the scenario,
+ * which knows what the key was first used for. Nothing to compare fails as not exercised.
  */
 export function answersMatchDatabase(
   answers: readonly ClientAnswer[],
@@ -532,19 +757,54 @@ export function answersMatchDatabase(
     }
     compared += 1;
     const row = byKey.get(answer.key);
+    const { sent } = answer;
     if (
       row === undefined ||
       row.id !== expected.transactionId ||
       row.status !== expected.status ||
-      (row.failureCode ?? undefined) !== expected.failureCode
+      (row.failureCode ?? undefined) !== expected.failureCode ||
+      (sent !== undefined &&
+        (row.kind !== sent.kind || row.walletId !== sent.walletId || row.amount !== sent.amount))
     ) {
       differ += 1;
     }
   }
   return {
     name: 'answers match the database',
-    passed: differ === 0,
-    detail: `${compared} answers compared, ${differ} differ`,
+    passed: compared > 0 && differ === 0,
+    detail: `${compared === 0 ? `${NOT_EXERCISED}: ` : ''}${compared} answers compared, ${differ} differ`,
+  };
+}
+
+/**
+ * Every new BET ended PROCESSED, by its answer or by its lookup, or was looked up as never stored:
+ * a 422 (or a 409) to a fresh BET on a funded wallet is wrong. A 503 is not wrong here (it is a
+ * transient failure, counted in the error rate) and an unresolved lookup is left to its own check.
+ */
+export function betsAsExpected(
+  answers: readonly ClientAnswer[],
+  resolved: ReadonlyMap<string, ResolvedOutcome>,
+): CheckResult {
+  let settled = 0;
+  let unexpected = 0;
+  for (const answer of answers) {
+    const status = settledStatus(answer, resolved);
+    if (status === 'UNRESOLVED') {
+      continue;
+    }
+    settled += 1;
+    const known = KNOWN_OUTCOME_STATUSES.has(answer.status);
+    const fine = known
+      ? answer.status === 200 && status === 'PROCESSED'
+      : status === 'PROCESSED' || status === 'NOT_APPLIED';
+    if (!fine) {
+      unexpected += 1;
+    }
+  }
+  return {
+    name: 'answers as their operation expects',
+    passed: settled > 0 && unexpected === 0,
+    detail: `${settled === 0 ? `${NOT_EXERCISED}: ` : ''}${settled} BETs settled, ${unexpected} not PROCESSED (or looked up as never stored)`,
   };
 }
 

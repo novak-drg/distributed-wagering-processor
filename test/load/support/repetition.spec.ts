@@ -1,7 +1,11 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { findClosedPort } from '../../integration/support/app-factory.ts';
+import { pollUntil } from '../../integration/support/poll.ts';
 import { parsePrometheusText } from '../../integration/support/prometheus-text.ts';
+import type { ClosedLoopResult } from './closed-loop.ts';
+import type { LoadInstance } from './instances.ts';
 import {
+  answeredProcessed,
   clientAnswerOf,
   errorRateOf,
   externalTransactionIdOf,
@@ -9,7 +13,10 @@ import {
   metricsNotRead,
   networkErrorName,
   postTransaction,
+  readWindowMetrics,
   requestRecordOf,
+  sentFieldsOf,
+  windowChecks,
   windowMetricsOf,
 } from './repetition.ts';
 
@@ -48,7 +55,8 @@ describe('windowMetricsOf', () => {
       {
         name: 'instance metrics read',
         passed: true,
-        detail: '1 instances scraped at both edges of the window; 3 gauge readings, 1 missing',
+        detail:
+          '1 instances scraped when the interval opened and once quiet after it; 3 gauge readings, 1 missing',
       },
     ]);
   });
@@ -161,6 +169,131 @@ describe('errorRateOf', () => {
   test('is the share of statuses the scenario does not expect', () => {
     expect(errorRateOf({ '200': 90, '409': 5, '503': 5 }, new Set([200, 409]))).toBe(0.05);
     expect(errorRateOf({ '200': 10 }, new Set([200]))).toBe(0);
-    expect(errorRateOf({}, new Set([200]))).toBe(0);
+    // Without any request there is no rate: absent, never 0.
+    expect(errorRateOf({}, new Set([200]))).toBeUndefined();
+  });
+});
+
+describe('readWindowMetrics', () => {
+  // A stand-in for an instance whose LOCK_TIMEOUT counter the test moves between scrapes.
+  let lockTimeouts = 0;
+  let scrapes = 0;
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch() {
+      scrapes += 1;
+      return new Response(
+        [
+          '# HELP transient_failures_total help',
+          '# TYPE transient_failures_total counter',
+          `transient_failures_total{reason="LOCK_TIMEOUT"} ${lockTimeouts}`,
+          '# HELP outbox_pending_messages help',
+          '# TYPE outbox_pending_messages gauge',
+          'outbox_pending_messages 3',
+          '# HELP outbox_oldest_pending_age_seconds help',
+          '# TYPE outbox_oldest_pending_age_seconds gauge',
+          'outbox_oldest_pending_age_seconds 0.5',
+          '',
+        ].join('\n'),
+      );
+    },
+  });
+  afterAll(() => server.stop(true));
+  const instance: LoadInstance = {
+    name: 'fake-instance',
+    pid: 0,
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    logFile: '',
+    running: true,
+    kill: async () => {},
+  };
+
+  test('opened() waits for the opening scrape without taking it early', async () => {
+    lockTimeouts = 0;
+    scrapes = 0;
+    const started = performance.now();
+    const reading = readWindowMetrics([instance], { startDelayMs: 100, gaugesEndDelayMs: 100 });
+    await reading.opened();
+    expect(performance.now() - started).toBeGreaterThanOrEqual(90);
+    expect(scrapes).toBeGreaterThanOrEqual(1);
+    await reading.stop();
+  });
+
+  test('the closing scrape is taken when the result is asked: what came after the window counts', async () => {
+    lockTimeouts = 1;
+    scrapes = 0;
+    const reading = readWindowMetrics([instance], { startDelayMs: 0, gaugesEndDelayMs: 0 });
+    await reading.opened();
+    // The window is over: its only gauge reading is done.
+    await pollUntil('the gauge reading', async () => (scrapes >= 2 ? true : undefined), {
+      timeoutMs: 5_000,
+      intervalMs: 10,
+    });
+    // A lock timeout of a request of the window, answered after it, before the system was quiet.
+    lockTimeouts = 4;
+    const metrics = await reading.result();
+    expect(metrics.transientFailures).toEqual({ LOCK_TIMEOUT: 3 });
+    expect(metrics.gaugeSeries).toHaveLength(1);
+    expect(metrics.checks[0]?.passed).toBe(true);
+  });
+});
+
+describe('windowChecks', () => {
+  const loop = (started: number, succeeded: number): ClosedLoopResult => ({
+    windowMs: 1000,
+    windowStartMs: 0,
+    windowEndMs: 1000,
+    samplesMs: new Float64Array(started).fill(10),
+    byStatus: {},
+    byCode: {},
+    succeeded,
+    completedInWindow: started,
+    httpRequestsCompletedInWindow: started,
+    completedPerSecond: [started],
+    inFlightAtEnd: 0,
+    generatorCpuPercent: 1,
+    requestsSent: started,
+  });
+
+  test('half of the requests started in the window must have the success they expect', () => {
+    const [, half] = windowChecks(loop(10, 5));
+    expect(half).toEqual({
+      name: 'requests answered as expected',
+      passed: true,
+      detail:
+        '5 of 10 requests started in the window had the success their operation expects; at least 50% required',
+    });
+    expect(windowChecks(loop(10, 4))[1]?.passed).toBe(false);
+  });
+
+  test('a server that answers every request with 503 fails, whatever the statuses expected', () => {
+    // A 503 never counts as a success, so nothing succeeded.
+    const checks = windowChecks(loop(5000, 0));
+    expect(checks.map((check) => check.passed)).toEqual([true, false]);
+  });
+
+  test('a window without any request fails both checks', () => {
+    const checks = windowChecks(loop(0, 0));
+    expect(checks.map((check) => check.passed)).toEqual([false, false]);
+    expect(checks[1]?.detail).toStartWith('not exercised: ');
+  });
+
+  test('only 200 PROCESSED is the success of a new BET', () => {
+    expect(answeredProcessed({ status: 200, body: { status: 'PROCESSED' } })).toBe(true);
+    expect(answeredProcessed({ status: 200, body: { status: 'REJECTED' } })).toBe(false);
+    expect(answeredProcessed({ status: 503, body: { code: 'TEMPORARILY_UNAVAILABLE' } })).toBe(
+      false,
+    );
+    expect(answeredProcessed({ status: 0, errorName: 'TypeError' })).toBe(false);
+  });
+});
+
+describe('sentFieldsOf', () => {
+  test('the kind, wallet and amount a body asks for', () => {
+    expect(
+      sentFieldsOf({ kind: 'BET', walletId: 'w1', money: { amount: '1.00', currency: 'BRL' } }),
+    ).toEqual({ kind: 'BET', walletId: 'w1', amount: '1.00' });
+    expect(sentFieldsOf({})).toBeUndefined();
   });
 });

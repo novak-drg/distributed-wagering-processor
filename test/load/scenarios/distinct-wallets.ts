@@ -1,5 +1,6 @@
 import { Money } from '../../../src/shared/money.ts';
 import {
+  answeredProcessed,
   CURRENCY,
   clientAnswerOf,
   externalTransactionIdOf,
@@ -16,6 +17,7 @@ import type { CheckResult } from '../support/report.ts';
 import {
   answersMatchDatabase,
   balancesMatchClient,
+  betsAsExpected,
   type ClientAnswer,
   KNOWN_OUTCOME_STATUSES,
   noTransactionNotSent,
@@ -122,7 +124,7 @@ export const distinctWallets: Scenario = {
         walletId: wallet.id,
         answer: clientAnswerOf(submission, externalTransactionId, answer),
       });
-      return requestRecordOf(answer);
+      return { ...requestRecordOf(answer), succeeded: answeredProcessed(answer) };
     };
 
     const walletIds = wallets.map((wallet) => wallet.id);
@@ -139,6 +141,7 @@ export const distinctWallets: Scenario = {
       const stored = await storedTransactionsOf(context.db, walletIds);
       return [
         unknownOutcomesResolved(answers, resolved),
+        betsAsExpected(answers, resolved),
         answersMatchDatabase(answers, stored, resolved),
         noTransactionNotSent(new Set(answers.map((answer) => answer.key)), stored),
         balancesMatchClient(

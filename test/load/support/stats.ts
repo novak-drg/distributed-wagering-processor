@@ -74,8 +74,10 @@ export function spread(values: readonly number[]): Spread {
 /** NaN in every field: written as null in report.json. */
 export const NO_SPREAD: Spread = { median: Number.NaN, min: Number.NaN, max: Number.NaN };
 
-/** The spread of the values that exist; NO_SPREAD when no repetition has one. */
+/** The spread of the values that exist (a finite number); NO_SPREAD when no repetition has one. */
 export function spreadOfPresent(values: readonly (number | undefined)[]): Spread {
-  const present = values.filter((value): value is number => value !== undefined);
+  const present = values.filter(
+    (value): value is number => value !== undefined && Number.isFinite(value),
+  );
   return present.length === 0 ? NO_SPREAD : spread(present);
 }

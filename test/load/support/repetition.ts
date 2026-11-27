@@ -2,7 +2,9 @@ import type { ApiClient } from '../../integration/api/support.ts';
 import type { TestDatabase } from '../../integration/support/database.ts';
 import type { ScenarioContext } from '../scenarios/scenario.ts';
 import type { ScenarioName } from './args.ts';
-import { type RequestRecord, runClosedLoop } from './closed-loop.ts';
+import { type ClosedLoopResult, type RequestRecord, runClosedLoop } from './closed-loop.ts';
+import { cpuReportOf, cpuSnapshot } from './cpu.ts';
+import type { LoadInstance } from './instances.ts';
 import {
   counterDelta,
   counterDeltaByLabel,
@@ -13,18 +15,23 @@ import {
   sampleOutboxGauges,
   scrapeAll,
 } from './metrics.ts';
-import { waitForOutboxPublished, waitForQuiet } from './quiet.ts';
+import { QUIET_LIMITS, waitForOutboxPublished, waitForQuiet } from './quiet.ts';
 import type { CheckResult, OutboxGaugeSample, RepetitionReport } from './report.ts';
 import { summarize } from './stats.ts';
-import { type ClientAnswer, invariantChecks, mapLimit } from './verify.ts';
+import {
+  type ClientAnswer,
+  invariantChecks,
+  mapLimit,
+  NOT_EXERCISED,
+  type SentTransactionFields,
+  transactionsApplied,
+} from './verify.ts';
 
 // What every scenario's repetition shares: wallets opened over HTTP before any measurement, the
 // submission of one transaction, the database counters around the window, the end-of-load wait
 // and the invariants. An HTTP scenario only brings its requests and its oracle.
 
 export const CURRENCY = 'BRL';
-/** How long the system may take to become quiet after the load; not quiet by then is a failure. */
-export const QUIET_TIMEOUT_MS = 120_000;
 /**
  * One request's deadline: far above anything the server can take (5 s for a pooled connection,
  * 5 s of lock wait, 15 s per statement), so it only ends a request that would never answer.
@@ -160,6 +167,20 @@ export function requestRecordOf(answer: TransactionAnswer): RequestRecord {
   return typeof code === 'string' ? { status: answer.status, code } : { status: answer.status };
 }
 
+/** 200 PROCESSED: the success a new BET, WIN or REFUND expects. */
+export function answeredProcessed(answer: TransactionAnswer): boolean {
+  return answer.status === 200 && answer.body?.status === 'PROCESSED';
+}
+
+/** The kind, wallet and amount a submission's body asks for; undefined when it does not say. */
+export function sentFieldsOf(body: JsonBody): SentTransactionFields | undefined {
+  const { kind, walletId, money } = body as { kind?: unknown; walletId?: unknown; money?: unknown };
+  const amount = (money as { amount?: unknown } | undefined)?.amount;
+  return typeof kind === 'string' && typeof walletId === 'string' && typeof amount === 'string'
+    ? { kind, walletId, amount }
+    : undefined;
+}
+
 /** The oracle's view of an answer to a submission of `externalTransactionId`. */
 export function clientAnswerOf(
   submission: TransactionSubmission,
@@ -172,6 +193,7 @@ export function clientAnswerOf(
   const transactionId = text(body?.transactionId);
   const transactionStatus = text(body?.status);
   const failureCode = text(body?.failureCode);
+  const sent = sentFieldsOf(submission.body);
   return {
     key: submission.key,
     externalTransactionId,
@@ -179,6 +201,7 @@ export function clientAnswerOf(
     ...(transactionId === undefined ? {} : { transactionId }),
     ...(transactionStatus === undefined ? {} : { transactionStatus }),
     ...(failureCode === undefined ? {} : { failureCode }),
+    ...(sent === undefined ? {} : { sent }),
   };
 }
 
@@ -241,7 +264,11 @@ export const epochMsOf = (performanceMs: number): number => performance.timeOrig
 /** Between two gauge readings of a window. */
 export const GAUGE_INTERVAL_MS = 1_000;
 
-/** The numbers of a window that only the instances' /metrics give. */
+/**
+ * The numbers that only the instances' /metrics give. The counters and histograms are differences
+ * between a scrape when the measured interval opens and one taken once the system is quiet after
+ * it, so they count everything the interval's requests caused, what was published after it too.
+ */
 export interface WindowMetrics {
   /** transient_failures_total by reason: lock conflicts that became failures, among others. */
   readonly transientFailures: Readonly<Record<string, number>>;
@@ -291,7 +318,7 @@ export function metricsNotRead(detail: string): WindowMetrics {
   };
 }
 
-/** The differences between the scrapes at the edges of a window, with its gauge readings. */
+/** The differences between the opening and the closing scrape, with the gauge readings. */
 export function windowMetricsOf(
   before: MetricsScrape,
   after: MetricsScrape,
@@ -316,49 +343,58 @@ export function windowMetricsOf(
       {
         name: 'instance metrics read',
         passed: true,
-        detail: `${after.perInstance.length} instances scraped at both edges of the window; ${gauges.samples.length} gauge readings, ${gauges.missing} missing`,
+        detail: `${after.perInstance.length} instances scraped when the interval opened and once quiet after it; ${gauges.samples.length} gauge readings, ${gauges.missing} missing`,
       },
     ],
   };
 }
 
 export interface WindowMetricsTiming {
-  /** When the window opens, from now: the first scrape of every instance and gauge reading. */
+  /** When the interval opens, from now: the opening scrape and the first gauge reading. */
   readonly startDelayMs: number;
-  /** When it closes, from now: the second scrape. Without it, when result() is called. */
-  readonly endDelayMs?: number;
+  /** The last gauge reading is at or before this, from now; without it, until result(). */
+  readonly gaugesEndDelayMs?: number;
 }
 
-/** The /metrics of a window being read. */
+/** The /metrics of a measured interval being read. */
 export interface WindowMetricsReading {
-  /** The second scrape, unless its timer already took it, then the differences. Never rejects. */
+  /** Resolves once the opening scrape is done, whatever its outcome; never rejects. */
+  opened(): Promise<void>;
+  /**
+   * The closing scrape, taken now (once the system is quiet), and the differences from the
+   * opening one. Never rejects: a failed scrape is a failing check.
+   */
   result(): Promise<WindowMetrics>;
+  /** Ends the gauge readings; for a repetition that stops before taking the result. */
+  stop(): Promise<void>;
 }
 
 /**
- * Scrapes every instance of the context when the window opens and when it closes, and reads the
- * outbox gauges of the first instance every GAUGE_INTERVAL_MS in between.
+ * Scrapes every instance when the interval opens, reads the outbox gauges of the first instance
+ * every GAUGE_INTERVAL_MS from then on, and scrapes every instance again when result() is called.
+ * A scrape renders its counters only after reading its gauge sources, so whoever must not miss an
+ * observation of the first instants awaits opened() before starting the load.
  */
 export function readWindowMetrics(
-  context: ScenarioContext,
+  instances: readonly LoadInstance[],
   timing: WindowMetricsTiming,
 ): WindowMetricsReading {
-  const { instances } = context;
   const first = instances[0];
   if (first === undefined) {
     throw new Error('no instance to read metrics from');
   }
   const before = readingAt(timing.startDelayMs, () => scrapeAll(instances));
-  const after =
-    timing.endDelayMs === undefined
-      ? undefined
-      : readingAt(timing.endDelayMs, () => scrapeAll(instances));
-  const gauges = sampleOutboxGauges(first, { ...timing, intervalMs: GAUGE_INTERVAL_MS });
+  const gauges = sampleOutboxGauges(first, {
+    startDelayMs: timing.startDelayMs,
+    ...(timing.gaugesEndDelayMs === undefined ? {} : { endDelayMs: timing.gaugesEndDelayMs }),
+    intervalMs: GAUGE_INTERVAL_MS,
+  });
   return {
+    opened: () => before.settled(),
     async result() {
       try {
         const opened = await before.result();
-        const closed = await (after === undefined ? scrapeAll(instances) : after.result());
+        const closed = await scrapeAll(instances);
         return windowMetricsOf(opened, closed, await gauges.stop());
       } catch (error) {
         await gauges.stop();
@@ -366,6 +402,10 @@ export function readWindowMetrics(
           `a scrape failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+    },
+    async stop() {
+      before.cancel();
+      await gauges.stop();
     },
   };
 }
@@ -380,7 +420,7 @@ export interface HttpRepetitionPlan {
   readonly expectedStatuses: ReadonlySet<number>;
   /** The wallets of the repetition: the invariants run on them. */
   readonly walletIds: readonly string[];
-  /** One request of one client; never throws. */
+  /** One request of one client; never throws. Its record says whether it succeeded. */
   readonly request: (worker: number, iteration: number) => Promise<RequestRecord>;
   /** The scenario's own checks (its oracle), run once the system is quiet. */
   readonly verify: (metrics: WindowMetrics) => Promise<readonly CheckResult[]>;
@@ -410,28 +450,59 @@ export function liveApi(context: ScenarioContext): ApiClient | undefined {
   return index < 0 ? undefined : context.apis[index];
 }
 
-/** A reading taken by a timer at `delayMs`, or right away when awaited before it fired. */
-function readingAt<T>(delayMs: number, read: () => Promise<T>): { result: () => Promise<T> } {
+interface TimedReading<T> {
+  /** The reading: the timer's, or one taken now when the timer has not fired yet. */
+  result(): Promise<T>;
+  /** Resolves once the timer's reading is done, whatever its outcome; never triggers it early. */
+  settled(): Promise<void>;
+  /** Drops the timer if it has not fired yet; settled() then resolves at once. */
+  cancel(): void;
+}
+
+/** A reading taken by a timer at `delayMs`, or right away when its result is asked before. */
+function readingAt<T>(delayMs: number, read: () => Promise<T>): TimedReading<T> {
   let reading: Promise<T> | undefined;
-  const timer = setTimeout(() => {
-    reading = read();
-    // Handled when result() is awaited; until then a failure must not count as unhandled.
-    reading.catch(() => {});
-  }, delayMs);
+  let markStarted: () => void = () => {};
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  const start = (): Promise<T> => {
+    if (reading === undefined) {
+      reading = read();
+      // Handled when result() is awaited; until then a failure must not count as unhandled.
+      reading.catch(() => {});
+      markStarted();
+    }
+    return reading;
+  };
+  const timer = setTimeout(start, delayMs);
   return {
     result: () => {
       clearTimeout(timer);
-      reading ??= read();
-      return reading;
+      return start();
+    },
+    settled: async () => {
+      await started;
+      await reading?.then(
+        () => {},
+        () => {},
+      );
+    },
+    cancel: () => {
+      clearTimeout(timer);
+      markStarted();
     },
   };
 }
 
-/** Errors among the window's requests: those with a status the scenario does not expect. */
+/**
+ * Errors among the requests that started in the window: those with a status the scenario does not
+ * expect. Undefined without any request.
+ */
 export function errorRateOf(
   byStatus: Readonly<Record<string, number>>,
   expected: ReadonlySet<number>,
-): number {
+): number | undefined {
   let total = 0;
   let errors = 0;
   for (const [status, requests] of Object.entries(byStatus)) {
@@ -440,7 +511,31 @@ export function errorRateOf(
       errors += requests;
     }
   }
-  return total === 0 ? 0 : errors / total;
+  return total === 0 ? undefined : errors / total;
+}
+
+/** The share of the window's requests that must end in the success their operation expects. */
+export const MIN_SUCCESS_SHARE = 0.5;
+
+/**
+ * The checks of the load itself: requests started in the window, and at least half of them
+ * answered with the success their operation expects, so a server that answers but applies
+ * nothing (every request a 503, say) fails.
+ */
+export function windowChecks(loop: ClosedLoopResult): CheckResult[] {
+  const started = loop.samplesMs.length;
+  return [
+    {
+      name: 'requests in the window',
+      passed: started > 0,
+      detail: `${started} started in the window (latency and outcomes), ${loop.completedInWindow} finished in it (throughput), ${loop.inFlightAtEnd} in flight at its end, ${loop.requestsSent} sent`,
+    },
+    {
+      name: 'requests answered as expected',
+      passed: started > 0 && loop.succeeded / started >= MIN_SUCCESS_SHARE,
+      detail: `${started === 0 ? `${NOT_EXERCISED}: ` : ''}${loop.succeeded} of ${started} requests started in the window had the success their operation expects; at least ${MIN_SUCCESS_SHARE * 100}% required`,
+    },
+  ];
 }
 
 // ---- the end of any repetition -------------------------------------------------------------
@@ -491,9 +586,10 @@ export interface RepetitionEnd {
 /**
  * The end of a repetition, once its load is over: the instances still running, the outbox drain
  * and the wait for quiet, the deadlocks since `statsBefore`, the outbox lag of the events of the
- * interval, what /metrics tell, the invariants on the repetition's wallets and the scenario's
- * oracle. Returns the whole report: `measurement` plus all of that, with the queue counters of
- * /metrics set on `measurement.queue` when there is one.
+ * interval, what /metrics tell (the closing scrape is taken here, once quiet), the invariants on
+ * the repetition's wallets, at least one transaction applied and the scenario's oracle. Returns
+ * the whole report: `measurement` plus all of that, with the queue counters of /metrics set on
+ * `measurement.queue` when there is one.
  */
 export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionReport> {
   const { context, interval } = end;
@@ -502,9 +598,9 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
 
   let drainMs = Number.NaN;
   try {
-    const drainedAt = await waitForOutboxPublished(db, QUIET_TIMEOUT_MS);
+    const drainedAt = await waitForOutboxPublished(db, QUIET_LIMITS);
     drainMs = Math.max(0, epochMsOf(drainedAt) - interval.endEpochMs);
-    await waitForQuiet(db, queues, QUIET_TIMEOUT_MS);
+    await waitForQuiet(db, queues, QUIET_LIMITS);
     checks.push({ name: 'quiet after the load', passed: true });
   } catch (error) {
     checks.push({
@@ -521,12 +617,12 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
     end.metrics === undefined
       ? metricsNotRead('no /metrics were read for this repetition')
       : await end.metrics.result();
-  const api = liveApi(context);
   checks.push(
     ...(await invariantChecks(db, end.walletIds, {
       deadlocks,
-      ...(api === undefined ? {} : { api }),
+      reconcileWith: liveApi(context) ?? null,
     })),
+    await transactionsApplied(db, end.walletIds),
     ...(await end.verify(metrics)),
     ...metrics.checks,
   );
@@ -551,59 +647,71 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
 }
 
 /**
- * One repetition of an HTTP scenario: the closed loop with the database counters read at the
- * edges of the window, then finishRepetition over the window.
+ * One repetition of an HTTP scenario: the closed loop with the database counters and the CPU read
+ * at the edges of the window and the /metrics from its opening, then finishRepetition over the
+ * window.
  */
 export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<RepetitionReport> {
   const { context } = plan;
-  const { db, options } = context;
+  const { db, options, instances } = context;
   assertInstancesRunning(context);
   const warmupMs = options.warmupSeconds * 1000;
   const durationMs = options.durationSeconds * 1000;
+  const pids = instances.map((instance) => instance.pid);
 
   const before = await readDatabaseStats(db);
   const atStart = readingAt(warmupMs, () => readDatabaseStats(db));
   const atEnd = readingAt(warmupMs + durationMs, () => readDatabaseStats(db));
-  const metrics = readWindowMetrics(context, {
+  const cpuAtStart = readingAt(warmupMs, () => cpuSnapshot(pids));
+  const cpuAtEnd = readingAt(warmupMs + durationMs, () => cpuSnapshot(pids));
+  const metrics = readWindowMetrics(instances, {
     startDelayMs: warmupMs,
-    endDelayMs: warmupMs + durationMs,
+    gaugesEndDelayMs: warmupMs + durationMs,
   });
-  const loop = await runClosedLoop({
-    concurrency: plan.concurrency,
-    warmupMs,
-    durationMs,
-    request: plan.request,
-  });
-  const [windowStart, windowEnd] = await Promise.all([atStart.result(), atEnd.result()]);
+  try {
+    const loop = await runClosedLoop({
+      concurrency: plan.concurrency,
+      warmupMs,
+      durationMs,
+      request: plan.request,
+    });
+    const [windowStart, windowEnd, cpuFrom, cpuTo] = await Promise.all([
+      atStart.result(),
+      atEnd.result(),
+      cpuAtStart.result(),
+      cpuAtEnd.result(),
+    ]);
+    const windowSeconds = loop.windowMs / 1000;
 
-  return finishRepetition({
-    context,
-    statsBefore: before,
-    interval: {
-      startEpochMs: epochMsOf(loop.windowStartMs),
-      endEpochMs: epochMsOf(loop.windowEndMs),
-    },
-    measurement: {
-      repetition: plan.repetition,
-      windowMs: loop.windowMs,
-      throughputPerSecond: loop.samplesMs.length / (loop.windowMs / 1000),
-      latency: summarize(loop.samplesMs),
-      byStatus: loop.byStatus,
-      byCode: loop.byCode,
-      errorRate: errorRateOf(loop.byStatus, plan.expectedStatuses),
-      inFlightAtEnd: loop.inFlightAtEnd,
-      generatorCpuPercent: loop.generatorCpuPercent,
-      sqlCommitsPerSecond: commitsPerSecond(windowStart, windowEnd),
-    },
-    loadChecks: [
-      {
-        name: 'requests completed in the window',
-        passed: loop.samplesMs.length > 0,
-        detail: `${loop.samplesMs.length} in the window, ${loop.inFlightAtEnd} in flight at its end, ${loop.requestsSent} sent`,
+    return await finishRepetition({
+      context,
+      statsBefore: before,
+      interval: {
+        startEpochMs: epochMsOf(loop.windowStartMs),
+        endEpochMs: epochMsOf(loop.windowEndMs),
       },
-    ],
-    walletIds: plan.walletIds,
-    metrics,
-    verify: plan.verify,
-  });
+      measurement: {
+        repetition: plan.repetition,
+        windowMs: loop.windowMs,
+        throughputPerSecond: loop.completedInWindow / windowSeconds,
+        latency: summarize(loop.samplesMs),
+        byStatus: loop.byStatus,
+        byCode: loop.byCode,
+        errorRate: errorRateOf(loop.byStatus, plan.expectedStatuses) ?? Number.NaN,
+        inFlightAtEnd: loop.inFlightAtEnd,
+        completedInWindow: loop.completedInWindow,
+        httpRequestsPerSecond: loop.httpRequestsCompletedInWindow / windowSeconds,
+        throughputSeries: loop.completedPerSecond,
+        generatorCpuPercent: loop.generatorCpuPercent,
+        cpu: cpuReportOf(instances, cpuFrom, cpuTo),
+        sqlCommitsPerSecond: commitsPerSecond(windowStart, windowEnd),
+      },
+      loadChecks: windowChecks(loop),
+      walletIds: plan.walletIds,
+      metrics,
+      verify: plan.verify,
+    });
+  } finally {
+    await metrics.stop();
+  }
 }

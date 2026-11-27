@@ -211,4 +211,12 @@ describe('the oracle', () => {
       detail: '50 duplicates sent; duplicate_deliveries_total not read',
     });
   });
+
+  test('no duplicate sent fails as not exercised', () => {
+    expect(duplicatesCounted(0, 0)).toEqual({
+      name: 'duplicate deliveries counted',
+      passed: false,
+      detail: 'not exercised: 0 duplicates sent, 0 counted by duplicate_deliveries_total',
+    });
+  });
 });

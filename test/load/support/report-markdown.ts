@@ -1,4 +1,5 @@
 import type { ScenarioName } from './args.ts';
+import type { CpuReport, CpuShare } from './cpu.ts';
 import type { EnvironmentRecord } from './environment.ts';
 import { bucketQuantile, type HistogramDelta } from './metrics.ts';
 import type {
@@ -18,6 +19,9 @@ import { type LatencySummary, NO_SPREAD, type Spread, spread } from './stats.ts'
 
 const NOT_MEASURED = 'não medido';
 const NO_SAMPLE = 'sem amostra';
+const NOT_APPLICABLE = '—';
+const NOT_COMPARABLE = 'não comparável';
+const SINGLE_REPETITION = '1 repetição: sem dispersão';
 const PASS = '✓';
 const FAIL = '✗';
 
@@ -27,8 +31,13 @@ const GENERATOR_CPU_WARNING_PERCENT = 70;
 /** Most gauge readings written per repetition; more are thinned evenly, the last one kept. */
 const MAX_GAUGE_ROWS = 10;
 
+/** The gauge reading due at the end of the window lands a little after it; it still belongs to it. */
+const WINDOW_END_TOLERANCE_MS = 500;
+
 /** Lock wait thresholds of the conflict table, in seconds; each is a bucket bound of the histogram. */
 const LOCK_WAIT_THRESHOLDS_SECONDS = [0.005, 0.05, 0.5, 2.5] as const;
+
+const LOCK_WAIT_LABEL = 'espera por trava medida na instância (inclui fila do laço de eventos)';
 
 const SCENARIO_LABELS: Readonly<Record<ScenarioName, string>> = {
   distinct: 'carteiras distintas (distinct)',
@@ -43,9 +52,10 @@ const SCENARIO_LABELS: Readonly<Record<ScenarioName, string>> = {
 const isNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
-/** Decimal comma, no thousands separator. */
+/** Decimal comma, no thousands separator, and never "-0". */
 function decimal(value: number, digits: number): string {
-  return value.toFixed(digits).replace('.', ',');
+  const rounded = Number(value.toFixed(digits)) + 0;
+  return rounded.toFixed(digits).replace('.', ',');
 }
 
 function fixed(value: unknown, digits: number, missing = NOT_MEASURED): string {
@@ -60,10 +70,23 @@ function seconds(ms: unknown, digits = 1): string {
   return isNumber(ms) ? decimal(ms / 1000, digits) : NOT_MEASURED;
 }
 
-/** "median (min–max)" of a statistic across repetitions. */
-function spreadCell(value: Spread | undefined, digits: number, missing: string): string {
+/** A bucket bound in milliseconds as it is, without rounding: 2,5 stays 2,5. */
+function boundMs(boundSeconds: number): string {
+  return String(Number((boundSeconds * 1000).toFixed(6))).replace('.', ',');
+}
+
+/** "median (min–max)" of a statistic across repetitions; only the value with one repetition. */
+function spreadCell(
+  value: Spread | undefined,
+  digits: number,
+  missing: string,
+  single = false,
+): string {
   if (!value || !isNumber(value.median)) {
     return missing;
+  }
+  if (single) {
+    return decimal(value.median, digits);
   }
   return `${decimal(value.median, digits)} (${fixed(value.min, digits)}–${fixed(value.max, digits)})`;
 }
@@ -103,6 +126,14 @@ function countsText(counts: Readonly<Record<string, number>> | undefined, empty:
   return entries.length === 0
     ? empty
     : entries.map(([key, count]) => `${key} × ${count}`).join('; ');
+}
+
+/** The error rate of a repetition: no sample when no request started in its window. */
+function errorRateCell(rep: RepetitionReport): string {
+  if (isNumber(rep.errorRate)) {
+    return percent(rep.errorRate);
+  }
+  return rep.latency?.count === 0 ? NO_SAMPLE : NOT_MEASURED;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -147,9 +178,7 @@ function quantileCell(buckets: Buckets | undefined, q: number): string {
   if (bound === undefined) {
     return NO_SAMPLE;
   }
-  return Number.isFinite(bound)
-    ? `≤ ${decimal(bound * 1000, 0)}`
-    : `> ${decimal(buckets.lastFiniteBound * 1000, 0)}`;
+  return Number.isFinite(bound) ? `≤ ${boundMs(bound)}` : `> ${boundMs(buckets.lastFiniteBound)}`;
 }
 
 /** The share of observations above a bucket bound; exact for the bounds the histogram has. */
@@ -275,7 +304,7 @@ function environmentSection(environment: EnvironmentRecord): string[] {
       ['Item', 'Valor'],
       rows.map(([item, value]) => [item, value]),
     ),
-    'Gerador de carga, instâncias da aplicação, PostgreSQL e MiniStack rodam na mesma máquina e disputam a mesma CPU. As instâncias são processos no host, não containers. O MiniStack emula o SQS: o que ele sustenta não diz nada sobre a AWS.',
+    'Gerador de carga, instâncias da aplicação, PostgreSQL e MiniStack rodam na mesma máquina e disputam a mesma CPU. As instâncias são processos no host, não containers. O MiniStack emula o SQS: o que ele sustenta não diz nada sobre a AWS. A CPU do host e de cada instância em cada repetição está na seção do bloco.',
     '',
   ];
 }
@@ -297,14 +326,14 @@ function methodology(report: LoadReport): string[] {
     '**Parâmetros desta execução**',
     '',
     `- Cenários: ${options.scenarios.join(', ')}.`,
-    `- Grupos de instâncias: ${options.instanceGroups.join(', ')}.`,
+    `- Grupos de instâncias: ${options.instanceGroups.join(', ')}; cada grupo tem filas próprias, criadas ao subir e apagadas ao descer.`,
     ...(hasHttp
       ? [
           `- Clientes por bloco HTTP: ${clients}.`,
           `- Aquecimento: ${options.warmupSeconds} s, sem medição. Janela medida: ${options.durationSeconds} s.`,
         ]
       : []),
-    `- Repetições por bloco: ${options.repetitions}, cada uma com carteiras novas.`,
+    `- Repetições por bloco: ${options.repetitions}, cada uma com carteiras novas.${options.repetitions === 1 ? ' Com 1 repetição não há dispersão: as tabelas mostram só o valor.' : ''}`,
     ...(hasQueue ? [`- Mensagens por repetição da fila: ${options.messages}.`] : []),
     ...(options.scenarios.includes('mixed')
       ? [`- Semente do cenário misto: ${options.seed}.`]
@@ -317,25 +346,33 @@ function methodology(report: LoadReport): string[] {
   if (hasHttp) {
     lines.push(
       '- **Modelo de carga: laço fechado.** Cada cliente manda um pedido, espera a resposta e manda o próximo, sem pausa. Sob saturação, a latência medida soma o tempo de serviço e a fila dos outros clientes. Um laço fechado não mede o que um sistema aberto, com chegadas independentes das respostas, sofreria acima da capacidade (*coordinated omission*): as latências sob saturação são, por isso, otimistas em relação a esse cenário. O bloco de 1 cliente, quando o plano o inclui, mostra a latência sem fila.',
-      '- **Janela:** só os pedidos que começaram e terminaram dentro da janela medida entram nas amostras. Os que ainda estavam em voo no fim são contados à parte, sem serem descartados em silêncio, e resolvidos nas conferências de corretude.',
-      '- **Latência:** `performance.now()` do cliente, antes do `fetch` e depois de ler o corpo inteiro da resposta. Os percentis p50, p95 e p99 são exatos sobre todas as amostras de cada repetição, pelo método do posto mais próximo (a amostra de posto `ceil(q × n)`), sem histograma nem amostragem.',
+      '- **Vazão:** pedidos concluídos dentro da janela ÷ duração da janela, qualquer que seja o instante em que começaram (um pedido do aquecimento que termina na janela conta).',
+      '- **Latência, taxa de erro e desfechos:** todo pedido iniciado dentro da janela, com o desfecho dos que ainda estavam em voo quando ela fechou (o gerador espera por eles), de modo que uma falha lenta, como um 503 depois de 5 s de espera, entra na taxa de erro e na cauda.',
+      '- **`/metrics` das instâncias:** a primeira leitura é na abertura da janela e a segunda depois de o sistema ficar quieto, para contar o que os pedidos da janela causaram, inclusive o que foi publicado depois dela (e também o que pedidos do aquecimento causaram depois da abertura).',
+      '- **Percentis:** `performance.now()` do cliente, antes do `fetch` e depois de ler o corpo inteiro da resposta. Os percentis p50, p95 e p99 são exatos sobre todas as amostras de cada repetição, pelo método do posto mais próximo (a amostra de posto `ceil(q × n)`), sem histograma nem amostragem.',
       '- **Entre repetições:** as tabelas-resumo mostram a mediana das repetições e, entre parênteses, o mínimo e o máximo. Amostras de repetições diferentes nunca são misturadas.',
-      '- **Vazão:** pedidos concluídos dentro da janela ÷ duração da janela, por repetição. **Transações SQL por segundo:** diferença de `xact_commit` de `pg_stat_database` do banco da execução; o PostgreSQL publica os contadores de um processo ocupado cerca de uma vez por segundo, então o valor é aproximado.',
-      '- **Taxa de erro:** pedidos com status fora dos esperados do cenário ÷ pedidos da janela. Os 503 (falha transitória, que o provedor deve reenviar) aparecem separados.',
+      '- **Transações SQL por segundo:** diferença de `xact_commit` de `pg_stat_database` do banco da execução na janela; o PostgreSQL publica os contadores de um processo ocupado cerca de uma vez por segundo, então o valor é aproximado.',
+      '- **Taxa de erro:** pedidos iniciados na janela com status fora dos esperados do cenário ÷ pedidos iniciados na janela. Na carteira quente o 503 (falha transitória, que o provedor deve reenviar) conta na taxa de erro; em todos os blocos ele aparece também separado.',
+    );
+  }
+  if (options.scenarios.includes('mixed')) {
+    lines.push(
+      '- **Mixed:** a vazão é de operações por segundo (um reembolso disputado são dois pedidos HTTP e conta como uma operação); a tabela do bloco mostra também os pedidos HTTP por segundo. As respostas por status são uma por operação (num par disputado, a que não é 200).',
     );
   }
   lines.push(
-    '- **Conflitos de concorrência:** com trava pessimista, o conflito normal é espera, não erro. O relatório mostra três formas: conflito que virou falha (`transient_failures_total` por motivo, somado entre as instâncias, e os 503 do cliente); conflito que virou espera (`wallet_lock_wait_seconds`: contagem, média, fração acima de 5 ms, 50 ms, 500 ms e 2,5 s e quantis); e deadlocks no banco (`pg_stat_database.deadlocks`, aproximado por repetição e exato na conferência final). A espera por uma conexão do pool não aparece em nenhuma métrica: a latência do cliente a soma à espera pela trava.',
-    '- **Outbox lag:** exato, pelo banco: `published_at − occurred_at` de cada evento ocorrido na janela, lido depois de o sistema ficar quieto (os dois instantes são gravados pelas instâncias, no mesmo relógio). O esvaziamento é o tempo do fim da janela até não restar evento sem publicar. Os gauges `outbox_pending_messages` e `outbox_oldest_pending_age_seconds` são lidos do `/metrics` de uma instância a cada segundo durante a janela (são globais: não se somam entre instâncias).',
-    '- **Quantis de histograma são aproximados:** o histograma só guarda contagens por faixa (bucket); o quantil é o menor limite de faixa sob o qual cai a fração pedida, ou seja, um limite superior (`≤`). Vale para a espera de trava, o lag de publicação e o tempo de tratamento por mensagem.',
+    `- **Conflitos de concorrência:** com trava pessimista, o conflito normal é espera, não erro. O relatório mostra três formas: conflito que virou falha (\`transient_failures_total\` por motivo, somado entre as instâncias, e os 503 do cliente); conflito que virou espera (\`wallet_lock_wait_seconds\`, ${LOCK_WAIT_LABEL}: contagem, média, fração acima de 5 ms, 50 ms, 500 ms e 2,5 s e quantis); e deadlocks no banco (\`pg_stat_database.deadlocks\`, aproximado por repetição e exato na conferência final). A espera por uma conexão do pool não aparece em nenhuma métrica: a latência do cliente a soma à espera pela trava. Em \`distinct\` não há disputa por construção: o que aparece lá é o piso do instrumento, que serve de linha de base para a carteira quente.`,
+    '- **Outbox lag:** exato, pelo banco: `published_at − occurred_at` de cada evento ocorrido na janela, lido depois de o sistema ficar quieto (os dois instantes são gravados pelas instâncias, no mesmo relógio). O esvaziamento é contado do fim da janela (na fila, da última mensagem aplicada) até não restar evento sem publicar; no HTTP inclui o tempo até o último pedido em voo terminar. Os gauges `outbox_pending_messages` e `outbox_oldest_pending_age_seconds` são lidos do `/metrics` de uma instância a cada segundo (são globais: não se somam entre instâncias); o "máximo" é o das leituras, não o de todo instante. Quando os pendentes crescem do começo ao fim da janela, o bloco avisa que o publisher não acompanhou a escrita: nesse regime o lag depende da duração da janela.',
+    '- **Quantis de histograma são aproximados:** o histograma só guarda contagens por faixa (bucket); o quantil é o menor limite de faixa sob o qual cai a fração pedida, ou seja, um limite superior (`≤`). Vale para a espera de trava, o lag de publicação e o tempo de tratamento por mensagem. O lag de publicação pelo histograma só é mostrado quando conta os mesmos eventos do lag exato.',
+    '- **CPU:** do host (`os.cpus()`) e de cada instância (tempo de processador do processo: `Get-Process` no Windows, `/proc/<pid>/stat` no Linux) entre uma leitura no início e outra no fim da janela (na fila, antes do primeiro envio e depois da última mensagem aplicada), em % de um núcleo e % da máquina; a leitura no Windows abre um processo do PowerShell, que leva uma fração de segundo e entra na CPU do host.',
   );
   if (hasQueue) {
     lines.push(
-      '- **Fila:** a vazão é mensagens aplicadas ÷ (último processamento na inbox − primeiro envio). O tempo até aplicar é `processed_at` da inbox menos o instante de envio do lote da mensagem; como a fila é despejada de uma vez, é sobretudo tempo em fila e não latência de tratamento. O envio e a medição têm o teto do MiniStack, não o da aplicação.',
+      '- **Fila:** a vazão é mensagens aplicadas ÷ (último processamento na inbox − primeiro envio). O tempo até aplicar é `processed_at` da inbox menos o instante de envio do lote da mensagem; como a fila é despejada de uma vez, é sobretudo tempo em fila e não latência de tratamento. A "fração não aplicada" é a das mensagens sem transação `PROCESSED`. Retentativas de entrega (`queue_message_retries_total`) são informativas: registradas, não conferidas. O envio e a medição têm o teto do MiniStack, não o da aplicação.',
     );
   }
   lines.push(
-    '- **Corretude:** depois de cada repetição o gerador espera o sistema ficar quieto e confere o banco (seção 6). Qualquer conferência que falhe reprova a execução, mas a execução continua até o fim.',
+    '- **Corretude:** depois de cada repetição o gerador espera o sistema ficar quieto, enquanto houver progresso (eventos publicados, mensagens consumidas ou transações aplicadas), e só desiste depois de 30 s sem progresso nenhum ou de 15 minutos; então confere o banco (seção 6). Um bloco HTTP também exige que ao menos metade dos pedidos iniciados na janela tenha o sucesso esperado para a operação, e todo bloco exige ao menos uma transação aplicada por repetição. Uma conferência que não teve nenhum caso para olhar falha como "not exercised". Qualquer conferência que falhe reprova a execução, mas a execução continua até o fim.',
     '',
   );
   return lines;
@@ -365,42 +402,66 @@ function totalOf(block: BlockReport, amountOf: (rep: RepetitionReport) => number
   return String(block.repetitions.reduce((sum, rep) => sum + amountOf(rep), 0));
 }
 
+/** The deadlocks of every repetition added; not measured when any of them is missing. */
+function deadlocksTotal(block: BlockReport): string {
+  const { repetitions } = block;
+  if (repetitions.length === 0 || !repetitions.every((rep) => isNumber(rep.deadlocks))) {
+    return NOT_MEASURED;
+  }
+  return String(repetitions.reduce((sum, rep) => sum + rep.deadlocks, 0));
+}
+
+function repetitionsCell(block: BlockReport): string {
+  const count = block.repetitions.length;
+  if (block.failure !== undefined) {
+    return `${count} (bloco incompleto)`;
+  }
+  return count === 1 ? SINGLE_REPETITION : String(count);
+}
+
+const generatorBusy = (block: BlockReport): boolean =>
+  block.repetitions.some(
+    (rep) =>
+      isNumber(rep.generatorCpuPercent) && rep.generatorCpuPercent > GENERATOR_CPU_WARNING_PERCENT,
+  );
+
 function summarySection(report: LoadReport): string[] {
   const rows = report.blocks.map((block, index) => {
     const empty = block.repetitions.length === 0 ? NOT_MEASURED : NO_SAMPLE;
+    const single = block.repetitions.length === 1;
+    const isQueue = block.scenario === 'queue';
     const total503 = block.repetitions.reduce((sum, rep) => sum + (rep.byStatus['503'] ?? 0), 0);
     return [
       String(index + 1),
       block.scenario,
       String(block.instances),
-      block.concurrency === undefined ? '—' : String(block.concurrency),
-      block.failure === undefined
-        ? String(block.repetitions.length)
-        : `${block.repetitions.length} (bloco incompleto)`,
-      spreadCell(block.throughput, 0, empty),
-      spreadCell(block.p50, 2, empty),
-      spreadCell(block.p95, 2, empty),
-      spreadCell(block.p99, 2, empty),
-      spreadCell(scaled(block.errorRate, 100), 2, empty),
-      block.repetitions.length === 0 ? NOT_MEASURED : String(total503),
+      block.concurrency === undefined ? NOT_APPLICABLE : String(block.concurrency),
+      repetitionsCell(block),
+      spreadCell(block.throughput, 0, empty, single),
+      spreadCell(block.p50, 2, empty, single),
+      spreadCell(block.p95, 2, empty, single),
+      spreadCell(block.p99, 2, empty, single),
+      spreadCell(scaled(block.errorRate, 100), 2, empty, single),
+      isQueue ? NOT_APPLICABLE : block.repetitions.length === 0 ? NOT_MEASURED : String(total503),
       totalOf(block, (rep) => rep.transientFailures.LOCK_TIMEOUT ?? 0),
-      block.repetitions.length === 0
-        ? NOT_MEASURED
-        : String(
-            block.repetitions.reduce(
-              (sum, rep) => sum + (isNumber(rep.deadlocks) ? rep.deadlocks : 0),
-              0,
-            ),
-          ),
-      spreadCell(block.outboxLagP99, 0, empty),
-      spreadCell(spreadOfNumbers(block.repetitions.map((rep) => rep.outbox.drainMs)), 0, empty),
+      deadlocksTotal(block),
+      spreadCell(block.outboxLagP99, 0, empty, single),
+      spreadCell(
+        spreadOfNumbers(block.repetitions.map((rep) => rep.outbox.drainMs)),
+        0,
+        empty,
+        single,
+      ),
       block.failure !== undefined ? `${FAIL} falha` : checkMark(blockOk(block)),
     ];
   });
+  const busy = report.blocks
+    .map((block, index) => (generatorBusy(block) ? String(index + 1) : undefined))
+    .filter((block): block is string => block !== undefined);
   return [
     '## 4. Resumo',
     '',
-    'Mediana das repetições e, entre parênteses, o mínimo e o máximo.',
+    'Mediana das repetições e, entre parênteses, o mínimo e o máximo; um bloco com 1 repetição não tem dispersão e mostra só o valor.',
     '',
     ...table(
       [
@@ -409,11 +470,11 @@ function summarySection(report: LoadReport): string[] {
         'Instâncias',
         'Clientes',
         'Repetições',
-        'Vazão (req/s; msg/s na fila)',
+        'Vazão (req/s; operações/s no mixed; msg/s na fila)',
         'p50 (ms)',
         'p95 (ms)',
         'p99 (ms)',
-        'Taxa de erro (%)',
+        'Taxa de erro (%; na fila, fração não aplicada)',
         '503 (total)',
         'LOCK_TIMEOUT (total)',
         'Deadlocks (total, aprox.)',
@@ -423,8 +484,14 @@ function summarySection(report: LoadReport): string[] {
       ],
       rows,
     ),
-    'Na fila, a vazão é de mensagens por segundo e não há latência de pedido: o tempo até aplicar fica na seção do bloco. As latências de blocos saturados incluem a fila dos clientes (laço fechado, seção 3).',
+    'Na fila, a vazão é de mensagens por segundo e não há latência de pedido nem 503: o tempo até aplicar fica na seção do bloco. As latências de blocos saturados incluem a fila dos clientes (laço fechado, seção 3).',
     '',
+    ...(busy.length === 0
+      ? []
+      : [
+          `**Atenção:** o gerador passou de ${GENERATOR_CPU_WARNING_PERCENT}% de um núcleo em alguma repetição ${busy.length === 1 ? 'do bloco' : 'dos blocos'} ${busy.join(', ')}; ele pode ter limitado a vazão ${busy.length === 1 ? 'desse bloco' : 'desses blocos'}.`,
+          '',
+        ]),
   ];
 }
 
@@ -439,11 +506,17 @@ function scaled(value: Spread, factor: number): Spread {
 
 function repetitionsTable(block: BlockReport): string[] {
   const isQueue = block.scenario === 'queue';
-  const unit = isQueue ? 'msg/s' : 'req/s';
+  const isMixed = block.scenario === 'mixed';
+  const throughputHeader = isQueue
+    ? 'Vazão (msg/s)'
+    : isMixed
+      ? 'Vazão (operações/s; um par disputado conta como uma operação)'
+      : 'Vazão (req/s)';
   const rows = block.repetitions.map((rep) => [
     String(rep.repetition),
     seconds(rep.windowMs),
     fixed(rep.throughputPerSecond, 0),
+    ...(isMixed ? [fixed(rep.httpRequestsPerSecond, 0)] : []),
     ...(isQueue
       ? []
       : [
@@ -452,9 +525,10 @@ function repetitionsTable(block: BlockReport): string[] {
           latencyCell(rep.latency, 'p99'),
           latencyCell(rep.latency, 'max'),
           isNumber(rep.latency?.count) ? String(rep.latency.count) : NOT_MEASURED,
+          fixed(rep.completedInWindow, 0),
           fixed(rep.inFlightAtEnd, 0),
         ]),
-    percent(rep.errorRate),
+    errorRateCell(rep),
     fixed(rep.generatorCpuPercent, 1),
     fixed(rep.sqlCommitsPerSecond, 0),
   ]);
@@ -463,17 +537,26 @@ function repetitionsTable(block: BlockReport): string[] {
       [
         'Repetição',
         isQueue ? 'Duração (s)' : 'Janela (s)',
-        `Vazão (${unit})`,
+        throughputHeader,
+        ...(isMixed ? ['Pedidos HTTP/s'] : []),
         ...(isQueue
           ? []
-          : ['p50 (ms)', 'p95 (ms)', 'p99 (ms)', 'Máximo (ms)', 'Amostras', 'Em voo no fim']),
-        'Taxa de erro',
+          : [
+              'p50 (ms)',
+              'p95 (ms)',
+              'p99 (ms)',
+              'Máximo (ms)',
+              'Iniciados na janela (amostras)',
+              'Concluídos na janela',
+              'Em voo no fim',
+            ]),
+        isQueue ? 'Fração não aplicada' : 'Taxa de erro',
         'CPU do gerador (% de um núcleo)',
         'Transações SQL/s (aprox.)',
       ],
       rows,
     ),
-    ...(block.repetitions.some((rep) => rep.generatorCpuPercent > GENERATOR_CPU_WARNING_PERCENT)
+    ...(generatorBusy(block)
       ? [
           `Atenção: o gerador passou de ${GENERATOR_CPU_WARNING_PERCENT}% de um núcleo em alguma repetição; ele pode ter limitado a vazão deste bloco.`,
           '',
@@ -482,9 +565,60 @@ function repetitionsTable(block: BlockReport): string[] {
   ];
 }
 
+/** First and last second, lowest and highest of the completions per second of each window. */
+function throughputSeriesLines(block: BlockReport): string[] {
+  const lines = block.repetitions.map((rep) => {
+    const series = rep.throughputSeries?.filter(isNumber) ?? [];
+    if (series.length === 0) {
+      return `- Repetição ${rep.repetition}: série não medida.`;
+    }
+    const first = series[0] as number;
+    const last = series[series.length - 1] as number;
+    return `- Repetição ${rep.repetition} (${plural(series.length, 'segundo', 'segundos')}): primeiro segundo ${first}, último ${last}, mínimo ${Math.min(...series)}, máximo ${Math.max(...series)}.`;
+  });
+  return [
+    '#### Vazão por segundo da janela',
+    '',
+    'Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.',
+    '',
+    ...lines,
+    '',
+  ];
+}
+
+function cpuCell(share: CpuShare | undefined): string {
+  if (!share || !isNumber(share.percentOfCore) || !isNumber(share.percentOfMachine)) {
+    return NOT_MEASURED;
+  }
+  return `${decimal(share.percentOfCore, 1)} / ${decimal(share.percentOfMachine, 1)}`;
+}
+
+function cpuTable(block: BlockReport): string[] {
+  const reports = block.repetitions.map((rep) => rep.cpu);
+  const names = [
+    ...new Set(
+      reports.flatMap((cpu: CpuReport | undefined) => cpu?.instances.map((i) => i.name) ?? []),
+    ),
+  ];
+  return [
+    '#### CPU durante a medição',
+    '',
+    'Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.',
+    '',
+    ...table(
+      ['Repetição', 'Host', ...names],
+      block.repetitions.map((rep) => [
+        String(rep.repetition),
+        cpuCell(rep.cpu?.host),
+        ...names.map((name) => cpuCell(rep.cpu?.instances.find((i) => i.name === name))),
+      ]),
+    ),
+  ];
+}
+
 function errorsTable(block: BlockReport): string[] {
   return table(
-    ['Repetição', 'Respostas por status HTTP', 'Erros por código'],
+    ['Repetição', 'Respostas por status HTTP (pedidos iniciados na janela)', 'Erros por código'],
     block.repetitions.map((rep) => [
       String(rep.repetition),
       countsText(rep.byStatus, 'nenhuma resposta'),
@@ -497,7 +631,40 @@ function transientText(rep: RepetitionReport): string {
   return metricsRead(rep) ? countsText(rep.transientFailures, 'nenhuma') : NOT_MEASURED;
 }
 
-function conflictsTables(block: BlockReport): string[] {
+/** Mean and bucket p99 of the lock wait of each repetition of a block. */
+function lockWaitBaseline(block: BlockReport): string {
+  return block.repetitions
+    .map((rep) => {
+      const buckets = readBuckets(rep.lockWait);
+      return `repetição ${rep.repetition}: média ${meanMs(buckets)} ms, p99 ${quantileCell(buckets, 0.99)} ms`;
+    })
+    .join('; ');
+}
+
+/** The hot block's baseline: the distinct block with as many instances and clients, if any. */
+function hotBaselineLines(block: BlockReport, blocks: readonly BlockReport[]): string[] {
+  const index = blocks.findIndex(
+    (candidate) =>
+      candidate.scenario === 'distinct' &&
+      candidate.instances === block.instances &&
+      candidate.concurrency === block.concurrency &&
+      candidate.repetitions.length > 0,
+  );
+  const baseline = blocks[index];
+  if (baseline === undefined) {
+    return [
+      'Sem linha de base: nenhum bloco `distinct` com o mesmo número de instâncias e de clientes nesta execução.',
+      '',
+    ];
+  }
+  return [
+    `Linha de base, sem disputa por construção (bloco ${index + 1}, \`distinct\` com ${baseline.instances} ${baseline.instances === 1 ? 'instância' : 'instâncias'} e ${baseline.concurrency} clientes): ${lockWaitBaseline(baseline)}. O que passa disso é disputa pela trava.`,
+    '',
+  ];
+}
+
+function conflictsTables(block: BlockReport, blocks: readonly BlockReport[]): string[] {
+  const isQueue = block.scenario === 'queue';
   const failures = table(
     [
       'Repetição',
@@ -507,7 +674,7 @@ function conflictsTables(block: BlockReport): string[] {
     ],
     block.repetitions.map((rep) => [
       String(rep.repetition),
-      String(rep.byStatus['503'] ?? 0),
+      isQueue ? NOT_APPLICABLE : String(rep.byStatus['503'] ?? 0),
       transientText(rep),
       fixed(rep.deadlocks, 0),
     ]),
@@ -538,14 +705,15 @@ function conflictsTables(block: BlockReport): string[] {
   return [
     '#### Conflitos de concorrência',
     '',
-    'Conflito que virou falha:',
+    'Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):',
     '',
     ...failures,
-    'Conflito que virou espera (`wallet_lock_wait_seconds`; quantis pelas faixas do histograma, limites superiores):',
+    `Conflito que virou espera: ${LOCK_WAIT_LABEL} (\`wallet_lock_wait_seconds\`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):`,
     '',
     ...waits,
     ...(block.scenario === 'hot'
       ? [
+          ...hotBaselineLines(block, blocks),
           'Neste bloco todos os clientes disputam uma carteira. Parte da espera de um pedido é pela conexão do pool, que nenhuma métrica separa: a latência do cliente soma as duas esperas, e `wallet_lock_wait_seconds` enxerga só a da trava.',
           '',
         ]
@@ -582,7 +750,57 @@ function gaugeSeriesLines(block: BlockReport): string[] {
   });
 }
 
+/** The pending count went up over the window and ended at its highest: the publisher fell behind. */
+export interface PublisherBehind {
+  readonly from: number;
+  readonly to: number;
+}
+
+/**
+ * Whether the outbox gauges read during the measured interval grew from the first reading to the
+ * last one with the highest reading at the end: then the publisher did not keep up with the writes
+ * and the outbox lag depends on how long the window was.
+ */
+export function publisherBehind(
+  series: readonly OutboxGaugeSample[] | undefined,
+  windowMs: number,
+): PublisherBehind | undefined {
+  const inWindow = (series ?? []).filter(
+    (sample) =>
+      isNumber(sample.pending) &&
+      isNumber(sample.atMs) &&
+      (!isNumber(windowMs) || sample.atMs <= windowMs + WINDOW_END_TOLERANCE_MS),
+  );
+  const first = inWindow[0];
+  const last = inWindow[inWindow.length - 1];
+  if (first === undefined || last === undefined || inWindow.length < 2) {
+    return undefined;
+  }
+  const highest = Math.max(...inWindow.map((sample) => sample.pending));
+  return last.pending - first.pending > 0 && last.pending === highest
+    ? { from: first.pending, to: last.pending }
+    : undefined;
+}
+
+function publisherBehindLines(block: BlockReport): string[] {
+  const behind = block.repetitions.flatMap((rep) => {
+    const found = publisherBehind(rep.outbox.gaugeSeries, rep.windowMs);
+    return found === undefined ? [] : [{ repetition: rep.repetition, ...found }];
+  });
+  if (behind.length === 0) {
+    return [];
+  }
+  const counts = behind
+    .map((rep) => `pendentes de ${rep.from} para ${rep.to} na repetição ${rep.repetition}`)
+    .join('; ');
+  return [
+    `**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: ${counts}. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.`,
+    '',
+  ];
+}
+
 function outboxTables(block: BlockReport): string[] {
+  const isQueue = block.scenario === 'queue';
   const exact = table(
     [
       'Repetição',
@@ -606,34 +824,54 @@ function outboxTables(block: BlockReport): string[] {
   const gauges = table(
     [
       'Repetição',
-      'Pendentes, máximo na janela',
-      'Evento pendente mais antigo, máximo (s)',
+      'Pendentes, máximo das leituras a cada 1 s',
+      'Evento pendente mais antigo, máximo das leituras a cada 1 s (s)',
+    ],
+    block.repetitions.map((rep) => [
+      String(rep.repetition),
+      fixed(rep.outbox.pendingMax, 0),
+      fixed(rep.outbox.oldestAgeMaxSeconds, 1),
+    ]),
+  );
+  const histogram = table(
+    [
+      'Repetição',
+      'Eventos no histograma',
+      'Eventos do lag exato',
       'Lag de publicação p50 (ms, aprox.)',
       'p95 (ms, aprox.)',
       'p99 (ms, aprox.)',
     ],
     block.repetitions.map((rep) => {
       const buckets = readBuckets(rep.outbox.publishLag);
+      const exactCount = rep.outbox.lag?.count;
+      const same = buckets !== undefined && buckets.delta.count === exactCount;
+      const quantile = (q: number): string =>
+        buckets === undefined ? NOT_MEASURED : same ? quantileCell(buckets, q) : NOT_COMPARABLE;
       return [
         String(rep.repetition),
-        fixed(rep.outbox.pendingMax, 0),
-        fixed(rep.outbox.oldestAgeMaxSeconds, 1),
-        quantileCell(buckets, 0.5),
-        quantileCell(buckets, 0.95),
-        quantileCell(buckets, 0.99),
+        buckets ? String(buckets.delta.count) : NOT_MEASURED,
+        isNumber(exactCount) ? String(exactCount) : NOT_MEASURED,
+        quantile(0.5),
+        quantile(0.95),
+        quantile(0.99),
       ];
     }),
   );
   return [
     '#### Outbox',
     '',
-    'Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto):',
+    `Lag exato pelo banco (\`published_at − occurred_at\` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai ${isQueue ? 'da última mensagem aplicada' : 'do fim da janela (passando pelo último pedido em voo, que termina depois dela)'} até não restar evento sem publicar:`,
     '',
     ...exact,
-    'Gauges lidos durante a janela e histograma `outbox_publish_lag_seconds` (aproximado, pelas faixas):',
+    ...publisherBehindLines(block),
+    'Gauges lidos a cada 1 s (o máximo é o das leituras):',
     '',
     ...gauges,
-    'Série dos gauges (um ponto por segundo de janela):',
+    'Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:',
+    '',
+    ...histogram,
+    `Série dos gauges (uma leitura por segundo${isQueue ? ', do primeiro envio até a quietude' : ' de janela'}):`,
     '',
     ...gaugeSeriesLines(block),
     '',
@@ -652,9 +890,9 @@ function queueTables(block: BlockReport): string[] {
       'Duplicatas enviadas',
       'Entregas duplicadas vistas (`duplicate_deliveries_total`)',
       'Mensagens na DLQ',
-      'Retries',
+      'Retentativas (informativo)',
       'Envio (ms)',
-      'Esvaziamento (ms)',
+      'Do último envio à última aplicada (ms)',
     ],
     queued.map((rep) => {
       const queue = rep.queue as NonNullable<RepetitionReport['queue']>;
@@ -704,13 +942,13 @@ function queueTables(block: BlockReport): string[] {
     '#### Fila',
     '',
     ...counters,
-    'O tempo até aplicar (relógio do host: instante de `processed_at` da inbox menos o envio do lote) é sobretudo tempo em fila, porque a fila é despejada de uma vez. O tratamento por mensagem vem do histograma `queue_message_handling_seconds` e é aproximado pelas faixas.',
+    'As retentativas de entrega são informativas: registradas, não conferidas. O tempo até aplicar (relógio do host: instante de `processed_at` da inbox menos o envio do lote) é sobretudo tempo em fila, porque a fila é despejada de uma vez. O tratamento por mensagem vem do histograma `queue_message_handling_seconds` e é aproximado pelas faixas.',
     '',
     ...timing,
   ];
 }
 
-function blockSection(block: BlockReport, index: number): string[] {
+function blockSection(block: BlockReport, index: number, blocks: readonly BlockReport[]): string[] {
   const lines = [`### ${blockTitle(block, index)}`, ''];
   if (block.failure !== undefined) {
     lines.push(
@@ -728,9 +966,15 @@ function blockSection(block: BlockReport, index: number): string[] {
   const isQueue = block.scenario === 'queue';
   lines.push('#### Repetições', '', ...repetitionsTable(block));
   if (!isQueue) {
+    lines.push(...throughputSeriesLines(block));
     lines.push('#### Erros por status e código', '', ...errorsTable(block));
   }
-  lines.push(...conflictsTables(block), ...outboxTables(block), ...queueTables(block));
+  lines.push(
+    ...cpuTable(block),
+    ...conflictsTables(block, blocks),
+    ...outboxTables(block),
+    ...queueTables(block),
+  );
   return lines;
 }
 
@@ -748,12 +992,15 @@ function checkNames(block: BlockReport): string[] {
   return [...names];
 }
 
+const hasDetail = (check: CheckResult | undefined): check is CheckResult =>
+  check?.detail !== undefined && check.detail !== '';
+
 function checkMatrix(block: BlockReport): string[] {
   const rows = checkNames(block).map((name) => {
     const found = block.repetitions.map((rep) => rep.checks.find((check) => check.name === name));
-    const detail = found.find(
-      (check) => check?.detail !== undefined && check.detail !== '',
-    )?.detail;
+    // The repetition that failed tells what went wrong; without a failure, the first with a detail.
+    const failed = found.find((check) => check !== undefined && !check.passed);
+    const detail = (failed ?? found.find(hasDetail))?.detail;
     return [
       name,
       ...found.map((check) => (check === undefined ? '—' : checkMark(check.passed))),
@@ -764,7 +1011,7 @@ function checkMatrix(block: BlockReport): string[] {
     [
       'Conferência',
       ...block.repetitions.map((rep) => `Rep. ${rep.repetition}`),
-      'Detalhe (primeira repetição com detalhe)',
+      'Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)',
     ],
     rows,
   );
@@ -805,7 +1052,7 @@ function correctnessSection(report: LoadReport): string[] {
   const lines = [
     '## 6. Corretude',
     '',
-    `${PASS} a conferência passou; ${FAIL} falhou; — não rodou nessa repetição (o bloco não chegou lá). O detalhe traz só contagens e ids de carteira, nunca valores.`,
+    `${PASS} a conferência passou; ${FAIL} falhou; — não rodou nessa repetição (o bloco não chegou lá). O detalhe traz só contagens e ids de carteira, nunca valores; "not exercised" quer dizer que a conferência não teve nenhum caso para olhar, e isso é falha.`,
     '',
     failures.length === 0 ? 'Nenhuma falha.' : '**Falhas:**',
     '',
@@ -843,7 +1090,7 @@ export function renderMarkdown(report: LoadReport): string {
     ...summarySection(report),
     '## 5. Blocos',
     '',
-    ...report.blocks.flatMap(blockSection),
+    ...report.blocks.flatMap((block, index) => blockSection(block, index, report.blocks)),
     ...correctnessSection(report),
   ];
   return `${lines

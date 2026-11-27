@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { LoadOptions, ScenarioName } from './args.ts';
+import type { CpuReport } from './cpu.ts';
 import type { EnvironmentRecord } from './environment.ts';
 import type { HistogramDelta } from './metrics.ts';
 import { renderMarkdown } from './report-markdown.ts';
@@ -32,13 +33,25 @@ export interface OutboxGaugeSample {
 export interface RepetitionReport {
   readonly repetition: number;
   readonly windowMs: number;
+  /** HTTP: requests that finished inside the window ÷ its duration. Queue: messages applied per second. */
   readonly throughputPerSecond: number;
+  /** HTTP: latency of every request that started inside the window, those that ended after it included. */
   readonly latency: LatencySummary;
+  /** HTTP: statuses and codes of the requests that started inside the window. */
   readonly byStatus: Readonly<Record<string, number>>;
   readonly byCode: Readonly<Record<string, number>>;
+  /** Share of unexpected statuses among those requests; NaN without any (null in report.json). */
   readonly errorRate: number;
   readonly inFlightAtEnd: number;
+  /** HTTP: requests that finished inside the window, the numerator of the throughput. */
+  readonly completedInWindow?: number;
+  /** HTTP: HTTP requests per second of those; above the throughput when an operation sends two. */
+  readonly httpRequestsPerSecond?: number;
+  /** HTTP: requests that finished in each second of the window, in order. */
+  readonly throughputSeries?: readonly number[];
   readonly generatorCpuPercent: number;
+  /** The host and each instance between the edges of the measured interval; absent when not read. */
+  readonly cpu?: CpuReport;
   readonly sqlCommitsPerSecond: number;
   readonly deadlocks: number;
   /** transient_failures_total by reason, summed across instances. */

@@ -1,5 +1,6 @@
 import { Money } from '../../../src/shared/money.ts';
 import {
+  answeredProcessed,
   CURRENCY,
   clientAnswerOf,
   externalTransactionIdOf,
@@ -15,6 +16,7 @@ import type { CheckResult } from '../support/report.ts';
 import {
   answersMatchDatabase,
   balancesMatchClient,
+  betsAsExpected,
   type ClientAnswer,
   KNOWN_OUTCOME_STATUSES,
   noTransactionNotSent,
@@ -35,8 +37,12 @@ const INITIAL_BALANCE = '99999999.00';
 const BET_AMOUNT = '0.01';
 const ROUND_ID = 'round-hot';
 const GAME_ID = 'game-load';
-/** 503 is a transient failure (a lock or pool wait that ran out): allowed, counted as a conflict. */
-const EXPECTED_STATUSES: ReadonlySet<number> = new Set([200, 503]);
+/**
+ * Only 200 is expected. A 503 is a transient failure (a lock or pool wait that ran out): it counts
+ * in the error rate and among the conflicts that became failures, never as a success, and the
+ * oracle resolves its outcome by looking it up.
+ */
+const EXPECTED_STATUSES: ReadonlySet<number> = new Set([200]);
 
 /**
  * The balance the hot wallet must end with: its initial balance minus 0.01 for every BET whose
@@ -103,7 +109,7 @@ export const hotWallet: Scenario = {
       };
       const answer = await postTransaction(api.baseUrl, submission);
       answers.push(clientAnswerOf(submission, externalTransactionId, answer));
-      return requestRecordOf(answer);
+      return { ...requestRecordOf(answer), succeeded: answeredProcessed(answer) };
     };
 
     const walletIds = [wallet.id];
@@ -119,6 +125,7 @@ export const hotWallet: Scenario = {
       const stored = await storedTransactionsOf(context.db, walletIds);
       return [
         unknownOutcomesResolved(answers, resolved),
+        betsAsExpected(answers, resolved),
         answersMatchDatabase(answers, stored, resolved),
         noTransactionNotSent(new Set(answers.map((answer) => answer.key)), stored),
         balancesMatchClient(

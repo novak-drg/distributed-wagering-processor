@@ -1,5 +1,4 @@
 import { Money } from '../../../src/shared/money.ts';
-import type { TestDatabase } from '../../integration/support/database.ts';
 import type { RequestRecord } from '../support/closed-loop.ts';
 import {
   CURRENCY,
@@ -21,12 +20,13 @@ import {
   balancesMatchClient,
   type ClientAnswer,
   KNOWN_OUTCOME_STATUSES,
+  NOT_EXERCISED,
+  noReferenceReversedTwice,
   noTransactionNotSent,
   type ResolvedOutcome,
   resolveOutcomes,
   type StoredTransaction,
   settledStatus,
-  someIds,
   storedBalances,
   storedTransactionsOf,
   unknownOutcomesResolved,
@@ -349,6 +349,56 @@ export function operationRecordOf(answers: readonly TransactionAnswer[]): Reques
   return chosen === undefined ? { status: 0, code: 'NoRequest' } : requestRecordOf(chosen);
 }
 
+const answeredAs = (
+  answer: TransactionAnswer | undefined,
+  status: number,
+  transactionStatus: string,
+  failureCode?: string,
+): boolean =>
+  answer !== undefined &&
+  answer.status === status &&
+  answer.body?.status === transactionStatus &&
+  (failureCode === undefined || answer.body?.failureCode === failureCode);
+
+/**
+ * Whether the answers of an operation are the success it expects: a new BET 200 PROCESSED or 422
+ * for insufficient funds, a new WIN or REFUND 200 PROCESSED, a contested refund one 200 PROCESSED
+ * and one 422 already reversed, a replay the original's answer, a conflict 409. A 503 or no answer
+ * never is.
+ */
+export function operationSucceeded({ operation, answers }: MixedRecord): boolean {
+  const [first, second] = answers;
+  switch (operation.type) {
+    case 'new':
+      return (
+        answeredAs(first, 200, 'PROCESSED') ||
+        (operation.transaction.kind === 'BET' &&
+          answeredAs(first, 422, 'REJECTED', 'INSUFFICIENT_FUNDS'))
+      );
+    case 'contested': {
+      const reversed = (answer: TransactionAnswer | undefined) =>
+        answeredAs(answer, 422, 'REJECTED', 'REFERENCE_ALREADY_REVERSED');
+      return (
+        (answeredAs(first, 200, 'PROCESSED') && reversed(second)) ||
+        (reversed(first) && answeredAs(second, 200, 'PROCESSED'))
+      );
+    }
+    case 'replay':
+      return first !== undefined && sameAsOriginal(first, operation.original.answer);
+    case 'conflict':
+      return first?.status === 409 && first.body?.code === 'IDEMPOTENCY_KEY_CONFLICT';
+  }
+}
+
+/** The closed loop's record of an operation: its answer, whether it succeeded, its requests. */
+export function loopRecordOf(record: MixedRecord): RequestRecord {
+  return {
+    ...operationRecordOf(record.answers),
+    succeeded: operationSucceeded(record),
+    requests: record.answers.length,
+  };
+}
+
 // ---- the oracle --------------------------------------------------------------------------------
 
 /** A new transaction the client sent, with its answer as the database checks compare it. */
@@ -366,8 +416,15 @@ export function sentTransactionsOf(records: readonly MixedRecord[]): SentTransac
   for (const { operation, answers } of records) {
     for (const [index, transaction] of newTransactionsOf(operation).entries()) {
       const raw = answers[index] ?? { status: 0, errorName: 'NoAnswer' };
-      // clientAnswerOf reads only the key of the submission.
-      const submission = { key: transaction.key, body: {} };
+      // clientAnswerOf reads the key and what the body asks for: kind, wallet and amount.
+      const submission = {
+        key: transaction.key,
+        body: {
+          kind: transaction.kind,
+          walletId: transaction.walletId,
+          money: { amount: transaction.amount, currency: CURRENCY },
+        },
+      };
       sent.push({
         transaction,
         answer: clientAnswerOf(submission, transaction.externalTransactionId, raw),
@@ -474,8 +531,8 @@ export function answersAsExpected(
   }
   return {
     name: 'answers as their operation expects',
-    passed: unexpected === 0 && markedReplay === 0,
-    detail: `${checked} new transactions settled, ${unexpected} unlike their kind expects; ${markedReplay} first answers marked as replays`,
+    passed: checked > 0 && unexpected === 0 && markedReplay === 0,
+    detail: `${checked === 0 ? `${NOT_EXERCISED}: ` : ''}${checked} new transactions settled, ${unexpected} unlike their kind expects; ${markedReplay} first answers marked as replays`,
   };
 }
 
@@ -490,6 +547,18 @@ function balanceOf(body: JsonBody | undefined): string | undefined {
   }
   const { amount, currency } = balance as Record<string, unknown>;
   return `${text(amount)} ${text(currency)}`;
+}
+
+/** Whether a replay answered exactly what its original did, marked as a replay. */
+function sameAsOriginal(replay: TransactionAnswer, original: TransactionAnswer): boolean {
+  return (
+    replay.status === original.status &&
+    text(replay.body?.transactionId) === text(original.body?.transactionId) &&
+    text(replay.body?.status) === text(original.body?.status) &&
+    text(replay.body?.failureCode) === text(original.body?.failureCode) &&
+    balanceOf(replay.body) === balanceOf(original.body) &&
+    replay.body?.idempotentReplay === true
+  );
 }
 
 /**
@@ -511,22 +580,14 @@ export function replaysReturnTheOriginal(records: readonly MixedRecord[]): Check
       continue;
     }
     compared += 1;
-    const original = operation.original.answer;
-    const same =
-      replay.status === original.status &&
-      text(replay.body?.transactionId) === text(original.body?.transactionId) &&
-      text(replay.body?.status) === text(original.body?.status) &&
-      text(replay.body?.failureCode) === text(original.body?.failureCode) &&
-      balanceOf(replay.body) === balanceOf(original.body) &&
-      replay.body?.idempotentReplay === true;
-    if (!same) {
+    if (!sameAsOriginal(replay, operation.original.answer)) {
       differ += 1;
     }
   }
   return {
     name: 'replays return the original',
-    passed: differ === 0,
-    detail: `${compared} replays compared, ${differ} differ, ${unanswered} without an answer`,
+    passed: compared > 0 && differ === 0,
+    detail: `${compared === 0 ? `${NOT_EXERCISED}: ` : ''}${compared} replays compared, ${differ} differ, ${unanswered} without an answer`,
   };
 }
 
@@ -566,8 +627,8 @@ export function keyConflictsAppliedNothing(
   }
   return {
     name: 'key conflicts applied nothing',
-    passed: wrongAnswer === 0 && changed === 0,
-    detail: `${conflicts} conflicts, ${wrongAnswer} not answered 409 IDEMPOTENCY_KEY_CONFLICT, ${unanswered} without an answer; ${changed} keys no longer holding the original transaction`,
+    passed: conflicts > 0 && wrongAnswer === 0 && changed === 0,
+    detail: `${conflicts === 0 ? `${NOT_EXERCISED}: ` : ''}${conflicts} conflicts, ${wrongAnswer} not answered 409 IDEMPOTENCY_KEY_CONFLICT, ${unanswered} without an answer; ${changed} keys no longer holding the original transaction`,
   };
 }
 
@@ -606,36 +667,8 @@ export function contestedRefundsOneEach(
   }
   return {
     name: 'contested refunds: one applied, one already reversed',
-    passed: wrong === 0 && unresolved === 0,
-    detail: `${pairs} refunds sent twice at once: ${oneEach} with one applied and one rejected as already reversed, ${wrong} otherwise, ${incomplete} with a request never stored, ${unresolved} unresolved`,
-  };
-}
-
-/** No BET of these wallets has more than one PROCESSED reversal (REFUND or ROLLBACK). */
-export async function noReferenceReversedTwice(
-  db: TestDatabase,
-  walletIds: readonly string[],
-): Promise<CheckResult> {
-  const inWallets =
-    walletIds.length === 0 ? 'FALSE' : `wallet_id IN (${walletIds.map(() => '?').join(', ')})`;
-  const twice = await db.sql<{ id: string }>(
-    `SELECT reference_transaction_id AS id
-       FROM wager_transactions
-      WHERE status = 'PROCESSED' AND kind IN ('REFUND', 'ROLLBACK') AND ${inWallets}
-      GROUP BY reference_transaction_id
-     HAVING count(*) > 1
-      ORDER BY reference_transaction_id`,
-    walletIds,
-  );
-  const [row] = await db.sql<{ count: number }>(
-    `SELECT count(*)::integer AS count FROM wager_transactions
-      WHERE status = 'PROCESSED' AND kind IN ('REFUND', 'ROLLBACK') AND ${inWallets}`,
-    walletIds,
-  );
-  return {
-    name: 'no reference reversed twice',
-    passed: twice.length === 0,
-    detail: `${row?.count ?? 0} processed reversals, ${twice.length} references reversed more than once${someIds(twice.map((r) => r.id))}`,
+    passed: pairs > 0 && wrong === 0 && unresolved === 0,
+    detail: `${pairs === 0 ? `${NOT_EXERCISED}: ` : ''}${pairs} refunds sent twice at once: ${oneEach} with one applied and one rejected as already reversed, ${wrong} otherwise, ${incomplete} with a request never stored, ${unresolved} unresolved`,
   };
 }
 
@@ -672,7 +705,7 @@ export async function verifyMixed(
     replaysReturnTheOriginal(records),
     keyConflictsAppliedNothing(records, stored),
     contestedRefundsOneEach(records, resolved),
-    await noReferenceReversedTwice(context.db, walletIds),
+    await noReferenceReversedTwice(context.db, walletIds, { exercised: true }),
   ];
 }
 
@@ -732,7 +765,7 @@ export const mixed: Scenario = {
       );
       client.record(record);
       records.push(record);
-      return operationRecordOf(record.answers);
+      return loopRecordOf(record);
     };
 
     return runHttpRepetition({

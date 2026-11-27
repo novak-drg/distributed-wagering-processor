@@ -23,8 +23,8 @@ import {
   startedInstanceNames,
   startLoadInstances,
 } from './support/instances.ts';
-import { waitForQuiet } from './support/quiet.ts';
-import { QUIET_TIMEOUT_MS, readDatabaseStats } from './support/repetition.ts';
+import { QUIET_LIMITS, waitForQuiet } from './support/quiet.ts';
+import { readDatabaseStats } from './support/repetition.ts';
 import {
   type BlockReport,
   blockPassed,
@@ -38,10 +38,14 @@ import {
 } from './support/report.ts';
 import { finalChecks } from './support/verify.ts';
 
-// Entry of `bun run test:load`: options, a database and queues of the run's own, each instance
-// group with its blocks, the checks of the whole database, the report and the exit code (0 when
-// every check passed, 1 otherwise, 2 for invalid arguments). Everything the run created is
+// Entry of `bun run test:load`: options, a database of the run's own, each instance group with
+// queues of its own and its blocks, the checks of the whole database, the report and the exit code
+// (0 when every check passed, 1 otherwise, 2 for invalid arguments). Everything the run created is
 // removed at the end, also when it fails or is interrupted.
+//
+// Each group gets new queues: a long poll an instance of the previous group left open when it was
+// killed keeps being served by the broker, which hands it messages that then stay invisible for
+// the whole visibility timeout. Queues nobody polled before cannot have such a reader.
 
 /** The redrive limit of the Compose setup, for the run's queues and its instances alike. */
 const MAX_RECEIVE_COUNT = 10;
@@ -49,11 +53,19 @@ const EXIT_INTERRUPTED = 130;
 
 interface RunResources {
   db?: TestDatabase;
+  /** The queues of the instance group running now. */
   queues?: TestQueues;
 }
 
 const resources: RunResources = {};
 let cleaning: Promise<void> | undefined;
+
+/** Deletes the queues of the group that just ended; cleanup() deletes them if this never runs. */
+async function deleteGroupQueues(): Promise<void> {
+  const { queues } = resources;
+  resources.queues = undefined;
+  await queues?.delete();
+}
 
 /** Kills the instances, then deletes the queues and drops the database; runs once. */
 function cleanup(): Promise<void> {
@@ -105,7 +117,7 @@ function describeFailure(error: unknown): string {
 
 const milliseconds = (value: number): string => (Number.isFinite(value) ? value.toFixed(2) : '-');
 
-/** One console line per block. */
+/** One console line per block: messages per second and the share not applied for the queue. */
 function blockLine(block: BlockReport): string {
   const clients = block.concurrency === undefined ? '' : `, ${block.concurrency} clients`;
   const head = `${block.scenario}, ${block.instances} instances${clients}`;
@@ -116,13 +128,17 @@ function blockLine(block: BlockReport): string {
   const throughput = Number.isFinite(block.throughput.median)
     ? block.throughput.median.toFixed(0)
     : '-';
-  const errors = Number.isFinite(block.errorRate.median)
+  const share = Number.isFinite(block.errorRate.median)
     ? `${(block.errorRate.median * 100).toFixed(2)}%`
     : '-';
+  const checks = `checks ${blockPassed(block) ? 'passed' : 'FAILED'}${failure}`;
+  if (block.scenario === 'queue') {
+    return `${head}: ${throughput} msg/s, not applied ${share}, ${checks}`;
+  }
+  const unit = block.scenario === 'mixed' ? 'operations/s' : 'req/s';
   return (
-    `${head}: ${throughput} req/s, p50 ${milliseconds(block.p50.median)} ms, ` +
-    `p99 ${milliseconds(block.p99.median)} ms, errors ${errors}, ` +
-    `checks ${blockPassed(block) ? 'passed' : 'FAILED'}${failure}`
+    `${head}: ${throughput} ${unit}, p50 ${milliseconds(block.p50.median)} ms, ` +
+    `p99 ${milliseconds(block.p99.median)} ms, errors ${share}, ${checks}`
   );
 }
 
@@ -154,24 +170,13 @@ async function run(options: LoadOptions): Promise<number> {
 
   const db = await createTestDatabase();
   resources.db = db;
-  const queues = await createTestQueues({ maxReceiveCount: MAX_RECEIVE_COUNT });
-  resources.queues = queues;
-  console.log(
-    `run ${runId}: database ${db.name}, queues ${queues.names.queue} and the two beside it`,
-  );
+  console.log(`run ${runId}: database ${db.name}`);
 
   const baseEnv = integrationEnv();
   const environment = await collectEnvironment(db, {
     logLevel: options.logLevel,
     sqsEndpoint: baseEnv.SQS_ENDPOINT ?? '',
     sqsMaxReceiveCount: MAX_RECEIVE_COUNT,
-  });
-  const instanceEnv = integrationEnv({
-    NODE_ENV: 'production',
-    DATABASE_NAME: db.name,
-    ...queues.env,
-    SQS_MAX_RECEIVE_COUNT: String(MAX_RECEIVE_COUNT),
-    LOG_LEVEL: options.logLevel,
   });
 
   const plan = planBlocks(options, (scenario, instances) =>
@@ -182,16 +187,33 @@ async function run(options: LoadOptions): Promise<number> {
   const groupChecks: CheckResult[] = [];
   for (const group of options.instanceGroups) {
     const groupBlocks = plan.filter((block) => block.instances === group);
+    let queues: TestQueues;
     let instances: LoadInstance[];
     try {
-      instances = await startLoadInstances(group, instanceEnv, logDir);
+      queues = await createTestQueues({ maxReceiveCount: MAX_RECEIVE_COUNT });
+      resources.queues = queues;
+      console.log(
+        `group of ${group} instances: queues ${queues.names.queue} and the two beside it`,
+      );
+      instances = await startLoadInstances(
+        group,
+        integrationEnv({
+          NODE_ENV: 'production',
+          DATABASE_NAME: db.name,
+          ...queues.env,
+          SQS_MAX_RECEIVE_COUNT: String(MAX_RECEIVE_COUNT),
+          LOG_LEVEL: options.logLevel,
+        }),
+        logDir,
+      );
     } catch (error) {
-      const failure = `the instances did not start: ${describeFailure(error)}`;
+      const failure = `the queues or the instances of the group did not start: ${describeFailure(error)}`;
       for (const block of groupBlocks) {
         const report = blockReport({ ...block, repetitions: [], failure });
         blocks.push(report);
         console.log(blockLine(report));
       }
+      await deleteGroupQueues();
       continue;
     }
     const context: ScenarioContext = {
@@ -209,7 +231,7 @@ async function run(options: LoadOptions): Promise<number> {
       console.log(blockLine(report));
     }
     try {
-      await waitForQuiet(db, queues, QUIET_TIMEOUT_MS);
+      await waitForQuiet(db, queues, QUIET_LIMITS);
       groupChecks.push({ name: `quiet after the group of ${group} instances`, passed: true });
     } catch (error) {
       groupChecks.push({
@@ -223,13 +245,17 @@ async function run(options: LoadOptions): Promise<number> {
       db,
       instances.map((instance) => instance.name),
     );
+    await deleteGroupQueues();
   }
 
   // Every instance has exited, so the counters of their sessions are all published.
   const statsAtEnd = await readDatabaseStats(db);
   const checks = [
     ...groupChecks,
-    ...(await finalChecks(db, statsAtEnd.deadlocks - statsAtStart.deadlocks)),
+    ...(await finalChecks(db, {
+      deadlocks: statsAtEnd.deadlocks - statsAtStart.deadlocks,
+      reversalsExpected: plan.some((block) => block.scenario === 'mixed'),
+    })),
   ];
   const report: LoadReport = {
     runId,

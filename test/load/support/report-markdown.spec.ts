@@ -10,7 +10,7 @@ import {
   type RepetitionReport,
   runPassed,
 } from './report.ts';
-import { renderMarkdown } from './report-markdown.ts';
+import { publisherBehind, renderMarkdown } from './report-markdown.ts';
 
 const environment: EnvironmentRecord = {
   os: { platform: 'linux', release: '6.8.0', arch: 'x64' },
@@ -284,9 +284,11 @@ describe('renderMarkdown', () => {
     const markdown = renderMarkdown(passingReport);
 
     expect(markdown).toContain('| 1 | distinct | 1 | 32 | 2 | 802 (791–812) |');
-    expect(markdown).toContain('| 2 | hot | 3 | 64 | 1 | 128 (128–128) |');
-    expect(markdown).toContain('| 3 | queue | 3 | — | 1 | 910 (910–910) |');
-    expect(markdown).toContain('| 0,30 (0,30–0,30) |');
+    // One repetition has no spread: the value alone, never "128 (128–128)".
+    expect(markdown).toContain('| 2 | hot | 3 | 64 | 1 repetição: sem dispersão | 128 |');
+    expect(markdown).toContain('| 3 | queue | 3 | — | 1 repetição: sem dispersão | 910 |');
+    expect(markdown).toContain('| 0,30 |');
+    expect(markdown).not.toContain('(128–128)');
   });
 
   it('counts 503 and LOCK_TIMEOUT of a block in the summary', () => {
@@ -513,5 +515,271 @@ describe('renderMarkdown', () => {
     const markdown = renderMarkdown(passingReport);
 
     expect(markdown).not.toMatch(/R\$|BRL|playerId|idempotency|Authorization/i);
+  });
+});
+
+describe('renderMarkdown: what each number counts', () => {
+  const one = (block: BlockReport): string => renderMarkdown(report([block], finalChecks));
+  const blockText = (markdown: string): string =>
+    markdown.slice(markdown.indexOf('## 5. Blocos'), markdown.indexOf('## 6. Corretude'));
+
+  it('states the three rules of the window in the method', () => {
+    const markdown = renderMarkdown(passingReport);
+
+    expect(markdown).toContain(
+      'pedidos concluídos dentro da janela ÷ duração da janela, qualquer que seja o instante em que começaram',
+    );
+    expect(markdown).toContain(
+      'todo pedido iniciado dentro da janela, com o desfecho dos que ainda estavam em voo quando ela fechou',
+    );
+    expect(markdown).toContain('a segunda depois de o sistema ficar quieto');
+  });
+
+  it('never turns a missing number into zero: deadlocks, 503 of the queue, an error rate without requests', () => {
+    const missing = report(
+      [
+        blockReport({
+          scenario: 'distinct',
+          instances: 1,
+          concurrency: 8,
+          repetitions: [
+            repetition({
+              deadlocks: Number.NaN,
+              latency: { count: 0 },
+              byStatus: {},
+              errorRate: Number.NaN,
+            }),
+          ],
+        }),
+        queueBlock,
+      ],
+      finalChecks,
+    );
+    const readBack = JSON.parse(JSON.stringify(missing)) as LoadReport;
+    const markdown = renderMarkdown(readBack);
+
+    const distinct = markdown.split('\n').find((line) => line.startsWith('| 1 | distinct |'));
+    expect(distinct?.split(' | ')[12]).toBe('não medido');
+    expect(distinct).toContain('sem amostra');
+    const queue = markdown.split('\n').find((line) => line.startsWith('| 2 | queue |'));
+    expect(queue?.split(' | ')[10]).toBe('—');
+    expect(blockText(markdown)).toContain('| 1 | 8,0 | 812 | sem amostra |');
+  });
+
+  it('names the queue rate the share not applied and its retries informative', () => {
+    const markdown = renderMarkdown(passingReport);
+
+    expect(markdown).toContain('Taxa de erro (%; na fila, fração não aplicada)');
+    expect(blockText(markdown)).toContain('Fração não aplicada');
+    expect(markdown).toContain('Retentativas (informativo)');
+    expect(markdown).toContain('As retentativas de entrega são informativas');
+  });
+
+  it('writes a bucket bound as it is: 2,5 ms, not 3', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 8,
+        repetitions: [
+          repetition({ lockWait: histogram([0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0.02) }),
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('| ≤ 2,5 | ≤ 2,5 | ≤ 2,5 |');
+    expect(markdown).not.toContain('≤ 3 ');
+  });
+
+  it('never writes -0 for a reading taken just before the window opened', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 8,
+        repetitions: [
+          repetition({
+            outbox: {
+              ...repetition().outbox,
+              gaugeSeries: [
+                { atMs: -1, pending: 5, oldestAgeSeconds: -0.0001 },
+                { atMs: 999, pending: 3, oldestAgeSeconds: 0.2 },
+              ],
+            },
+          }),
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('0 s → 5 pendentes, mais antigo 0,0 s');
+    expect(markdown).not.toMatch(/-0(?![\d,])/);
+  });
+
+  it('gives the mixed block operations per second and HTTP requests per second', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'mixed',
+        instances: 1,
+        concurrency: 32,
+        repetitions: [repetition({ throughputPerSecond: 600, httpRequestsPerSecond: 615 })],
+      }),
+    );
+
+    expect(markdown).toContain('Vazão (operações/s; um par disputado conta como uma operação)');
+    expect(markdown).toContain('| Pedidos HTTP/s |');
+    expect(blockText(markdown)).toContain('| 1 | 8,0 | 600 | 615 |');
+    expect(markdown).toContain('um reembolso disputado são dois pedidos HTTP');
+  });
+
+  it('labels the gauge maxima as the highest of the readings every second', () => {
+    expect(renderMarkdown(passingReport)).toContain('Pendentes, máximo das leituras a cada 1 s');
+  });
+
+  it('warns when the pending outbox grew over the window and ended at its highest', () => {
+    const growing = [
+      { atMs: 0, pending: 100, oldestAgeSeconds: 0.1 },
+      { atMs: 1000, pending: 200, oldestAgeSeconds: 1.1 },
+      { atMs: 2000, pending: 300, oldestAgeSeconds: 2.1 },
+    ];
+    expect(publisherBehind(growing, 8000)).toEqual({ from: 100, to: 300 });
+    // Up then down again: the publisher caught up.
+    expect(publisherBehind(repetition().outbox.gaugeSeries, 8000)).toBeUndefined();
+    // The reading due at the end of the window, a little late, still counts: here it fell again.
+    expect(
+      publisherBehind([...growing, { atMs: 3012, pending: 250, oldestAgeSeconds: 2.5 }], 3000),
+    ).toBeUndefined();
+    // Readings after the window do not count.
+    expect(
+      publisherBehind([...growing, { atMs: 9000, pending: 400, oldestAgeSeconds: 3 }], 2500),
+    ).toEqual({ from: 100, to: 300 });
+
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 3,
+        concurrency: 64,
+        repetitions: [repetition({ outbox: { ...repetition().outbox, gaugeSeries: growing } })],
+      }),
+    );
+    expect(markdown).toContain(
+      'o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 100 para 300 na repetição 1',
+    );
+    expect(markdown).toContain('o lag da outbox depende da duração da janela');
+    expect(renderMarkdown(passingReport)).not.toContain('a vazão de escrita neste bloco');
+  });
+
+  it('shows the publish lag quantiles only when the histogram counts the events of the exact lag', () => {
+    const exact = latency(2300, 250);
+    const same = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 8,
+        repetitions: [repetition({ outbox: { ...repetition().outbox, lag: exact } })],
+      }),
+    );
+    expect(same).toContain('| 1 | 2300 | 2300 | ≤ 100 | ≤ 250 | ≤ 500 |');
+
+    const other = renderMarkdown(passingReport);
+    expect(other).toContain(
+      '| 1 | 2300 | 12998 | não comparável | não comparável | não comparável |',
+    );
+  });
+
+  it('puts the distinct block with as many instances and clients beside the hot one', () => {
+    const baseline = blockReport({
+      scenario: 'distinct',
+      instances: 3,
+      concurrency: 64,
+      repetitions: [repetition()],
+    });
+    const markdown = renderMarkdown(report([baseline, hotBlock], finalChecks));
+
+    expect(markdown).toContain(
+      'Linha de base, sem disputa por construção (bloco 1, `distinct` com 3 instâncias e 64 clientes): repetição 1: média 0,23 ms, p99 ≤ 10 ms.',
+    );
+    expect(renderMarkdown(passingReport)).toContain('Sem linha de base: nenhum bloco `distinct`');
+    expect(markdown).toContain(
+      'espera por trava medida na instância (inclui fila do laço de eventos)',
+    );
+  });
+
+  it('repeats the warning of a busy generator in the summary', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 8,
+        repetitions: [repetition({ generatorCpuPercent: 82 })],
+      }),
+    );
+    const summary = markdown.slice(markdown.indexOf('## 4. Resumo'), markdown.indexOf('## 5.'));
+
+    expect(summary).toContain(
+      '**Atenção:** o gerador passou de 70% de um núcleo em alguma repetição do bloco 1',
+    );
+  });
+
+  it('details a check by the repetition that failed it', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 8,
+        repetitions: [
+          repetition({ checks: [{ name: 'some check', passed: true, detail: 'first, fine' }] }),
+          repetition({
+            repetition: 2,
+            checks: [{ name: 'some check', passed: false, detail: 'second, broken' }],
+          }),
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('| some check | ✓ | ✗ | second, broken |');
+  });
+
+  it('summarizes the completions of each second of the window', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 32,
+        repetitions: [repetition({ throughputSeries: [800, 830, 780, 790] })],
+      }),
+    );
+
+    expect(markdown).toContain(
+      '- Repetição 1 (4 segundos): primeiro segundo 800, último 790, mínimo 780, máximo 830.',
+    );
+    expect(renderMarkdown(passingReport)).toContain('- Repetição 1: série não medida.');
+  });
+
+  it('shows the CPU of the host and of each instance, and not measured when it was not read', () => {
+    const markdown = one(
+      blockReport({
+        scenario: 'distinct',
+        instances: 1,
+        concurrency: 32,
+        repetitions: [
+          repetition({
+            cpu: {
+              host: { percentOfCore: 400, percentOfMachine: 12.5 },
+              instances: [
+                { name: 'load-instance-1', percentOfCore: 150, percentOfMachine: 4.6875 },
+                {
+                  name: 'load-instance-2',
+                  percentOfCore: Number.NaN,
+                  percentOfMachine: Number.NaN,
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('| Repetição | Host | load-instance-1 | load-instance-2 |');
+    expect(markdown).toContain('| 1 | 400,0 / 12,5 | 150,0 / 4,7 | não medido |');
   });
 });

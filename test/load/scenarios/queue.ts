@@ -2,39 +2,36 @@ import { SendMessageBatchCommand } from '@aws-sdk/client-sqs';
 import { Money } from '../../../src/shared/money.ts';
 import { WAGER_TRANSACTIONS_CONSUMER } from '../../../src/wagering/messaging/wager-transaction-message.handler.ts';
 import type { TestDatabase } from '../../integration/support/database.ts';
-import { pollUntil } from '../../integration/support/poll.ts';
 import type { QueueCounts, TestQueues } from '../../integration/support/queues.ts';
 import { wagerMessageBody } from '../../integration/support/wager-messages.ts';
-import { type MetricsScrape, sampleOutboxGauges, scrapeAll } from '../support/metrics.ts';
+import { cpuReportOf, cpuSnapshot } from '../support/cpu.ts';
+import { pollWhileProgressing, QUIET_LIMITS, QuietTimeoutError } from '../support/quiet.ts';
 import {
   assertInstancesRunning,
   CURRENCY,
   commitsPerSecond,
   externalTransactionIdOf,
   finishRepetition,
-  GAUGE_INTERVAL_MS,
   idempotencyKeyOf,
   type LoadWallet,
-  metricsNotRead,
   openWallets,
-  QUIET_TIMEOUT_MS,
   readDatabaseStats,
+  readWindowMetrics,
   type WindowMetrics,
-  type WindowMetricsReading,
-  windowMetricsOf,
 } from '../support/repetition.ts';
 import type { CheckResult } from '../support/report.ts';
 import { summarize } from '../support/stats.ts';
 import {
   balancesMatchClient,
   mapLimit,
+  NOT_EXERCISED,
   noTransactionNotSent,
   type StoredTransaction,
   someIds,
   storedBalances,
   storedTransactionsOf,
 } from '../support/verify.ts';
-import type { Scenario, ScenarioContext } from './scenario.ts';
+import type { Scenario } from './scenario.ts';
 
 // Input through the wager queue: every message of a repetition is sent at once, one in ten twice,
 // and the repetition is measured from the first send to the last message applied. There is no
@@ -208,33 +205,35 @@ async function processedCount(db: TestDatabase, prefix: string): Promise<number>
 
 /**
  * Polls until `expected` messages of the prefix are processed in the inbox, or the wager queue is
- * empty (nothing more will be applied). Resolves false only when neither happened in time.
+ * empty (nothing more will be applied), for as long as messages keep being processed or leaving
+ * the queue. Resolves with why it stopped waiting when neither happened.
  */
 async function waitForApplied(
   db: TestDatabase,
   queues: TestQueues,
   prefix: string,
   expected: number,
-): Promise<boolean> {
-  const deadline = Date.now() + QUIET_TIMEOUT_MS;
+): Promise<{ readonly inTime: true } | { readonly inTime: false; readonly reason: string }> {
   try {
-    await pollUntil(
+    await pollWhileProgressing(
       'every message of the repetition applied, or the wager queue empty',
       async () => {
-        if ((await processedCount(db, prefix)) >= expected) {
-          return true;
-        }
-        const { visible, notVisible } = await queues.counts('queue');
-        return visible === 0 && notVisible === 0 ? true : undefined;
+        const [settled, { visible, notVisible }] = await Promise.all([
+          processedCount(db, prefix),
+          queues.counts('queue'),
+        ]);
+        return { settled, queued: visible + notVisible };
       },
-      { timeoutMs: QUIET_TIMEOUT_MS, intervalMs: APPLIED_INTERVAL_MS },
+      (progress) => progress.settled >= expected || progress.queued === 0,
+      QUIET_LIMITS,
+      APPLIED_INTERVAL_MS,
     );
-    return true;
+    return { inTime: true };
   } catch (error) {
-    if (Date.now() < deadline) {
-      throw error;
+    if (error instanceof QuietTimeoutError) {
+      return { inTime: false, reason: error.message };
     }
-    return false;
+    throw error;
   }
 }
 
@@ -338,57 +337,18 @@ export function nothingDeadLettered(
   };
 }
 
-/** duplicate_deliveries_total, summed across instances, grew by the duplicates sent. */
+/**
+ * duplicate_deliveries_total, summed across instances, grew by the duplicates sent. Without any
+ * duplicate sent there is nothing to count, and the check fails as not exercised.
+ */
 export function duplicatesCounted(sent: number, counted: number): CheckResult {
+  const counts = Number.isNaN(counted)
+    ? `${sent} duplicates sent; duplicate_deliveries_total not read`
+    : `${sent} duplicates sent, ${counted} counted by duplicate_deliveries_total`;
   return {
     name: 'duplicate deliveries counted',
-    passed: counted === sent,
-    detail: Number.isNaN(counted)
-      ? `${sent} duplicates sent; duplicate_deliveries_total not read`
-      : `${sent} duplicates sent, ${counted} counted by duplicate_deliveries_total`,
-  };
-}
-
-const scrapeFailed = (error: unknown): WindowMetrics =>
-  metricsNotRead(`a scrape failed: ${error instanceof Error ? error.message : String(error)}`);
-
-/**
- * The /metrics of a repetition: every instance scraped before the first send, then again when
- * finishRepetition takes the result once the system is quiet, so late duplicate deliveries count;
- * the outbox gauges are read in between. The opening scrape is awaited: a scrape renders its
- * counters only after reading its gauge sources, and a duplicate the instances counted before
- * then would be missing from the difference.
- */
-async function openMetrics(
-  context: ScenarioContext,
-): Promise<WindowMetricsReading & { stop(): Promise<void> }> {
-  const { instances } = context;
-  const first = instances[0];
-  if (first === undefined) {
-    throw new Error('no instance to read metrics from');
-  }
-  let before: MetricsScrape;
-  try {
-    before = await scrapeAll(instances);
-  } catch (error) {
-    const failed = scrapeFailed(error);
-    return { result: async () => failed, stop: async () => {} };
-  }
-  const gauges = sampleOutboxGauges(first, { startDelayMs: 0, intervalMs: GAUGE_INTERVAL_MS });
-  return {
-    async result() {
-      try {
-        const after = await scrapeAll(instances);
-        return windowMetricsOf(before, after, await gauges.stop());
-      } catch (error) {
-        await gauges.stop();
-        return scrapeFailed(error);
-      }
-    },
-    /** Ends the gauge readings when the repetition stops before taking the result. */
-    async stop() {
-      await gauges.stop();
-    },
+    passed: sent > 0 && counted === sent,
+    detail: sent === 0 ? `${NOT_EXERCISED}: ${counts}` : counts,
   };
 }
 
@@ -425,17 +385,24 @@ export const queue: Scenario = {
 
     const deadLetteredBefore = await queues.counts('dlq');
     const statsBefore = await readDatabaseStats(db);
-    const metrics = await openMetrics(context);
+    const pids = context.instances.map((instance) => instance.pid);
+    // Every instance scraped before the first send: a scrape renders its counters only after
+    // reading its gauge sources, and a duplicate the instances counted before then would be
+    // missing from the difference. The closing scrape is taken once the system is quiet.
+    const metrics = readWindowMetrics(context.instances, { startDelayMs: 0 });
     try {
+      await metrics.opened();
+      const hostBefore = await cpuSnapshot(pids);
       const cpuBefore = process.cpuUsage();
       const firstSendEpochMs = Date.now();
       const sentAt = await sendBatches(queues, batches);
       const sendEndEpochMs = Date.now();
 
-      const inTime = await waitForApplied(db, queues, prefix, messages.length);
+      const applied = await waitForApplied(db, queues, prefix, messages.length);
       const statsAfter = await readDatabaseStats(db);
       const cpuAfter = process.cpuUsage();
       const waitEndEpochMs = Date.now();
+      const hostAfter = await cpuSnapshot(pids);
 
       const sentAtByMessage = new Map<string, number>();
       batches.forEach((batch, index) => {
@@ -491,6 +458,7 @@ export const queue: Scenario = {
             messages.length === 0 ? 0 : (messages.length - processed.length) / messages.length,
           inFlightAtEnd: 0,
           generatorCpuPercent: cpuPercent(cpuBefore, cpuAfter, waitEndEpochMs - firstSendEpochMs),
+          cpu: cpuReportOf(context.instances, hostBefore, hostAfter),
           sqlCommitsPerSecond: commitsPerSecond(statsBefore, statsAfter),
           // The counters of /metrics (duplicate deliveries, dead letters, retries, handling time)
           // are set by finishRepetition from the reading.
@@ -507,7 +475,7 @@ export const queue: Scenario = {
           {
             name: 'messages sent and applied',
             passed: processedTimes.length === messages.length && messages.length > 0,
-            detail: `${messages.length} messages and ${duplicatesSent} duplicates sent in ${batches.length} batches, ${processedTimes.length} applied${inTime ? '' : `; not all applied after ${QUIET_TIMEOUT_MS} ms`}`,
+            detail: `${messages.length} messages and ${duplicatesSent} duplicates sent in ${batches.length} batches, ${processedTimes.length} applied${applied.inTime ? '' : `; not all applied: ${applied.reason}`}`,
           },
         ],
         walletIds,

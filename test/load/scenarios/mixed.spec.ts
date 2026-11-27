@@ -7,6 +7,7 @@ import {
   contestedRefundsOneEach,
   expectedBalances,
   keyConflictsAppliedNothing,
+  loopRecordOf,
   MixedClient,
   type MixedKind,
   type MixedOperation,
@@ -14,9 +15,11 @@ import {
   type MixedTransaction,
   newTransactionsOf,
   operationRecordOf,
+  operationSucceeded,
   replaysReturnTheOriginal,
   seededRandom,
   sendOperation,
+  sentTransactionsOf,
 } from './mixed.ts';
 
 const WALLET_IDS = ['w0', 'w1', 'w2', 'w3'];
@@ -518,10 +521,36 @@ describe('mixed oracle', () => {
   });
 
   test('a replay without an answer is counted apart, not as a difference', () => {
-    const { records } = fixture({ [REPLAY]: [unavailable] });
+    const { records } = fixture();
+    const unanswered = records[REPLAY] as MixedRecord;
+    records.push({ operation: unanswered.operation, answers: [unavailable] });
     expect(replaysReturnTheOriginal(records)).toMatchObject({
       passed: true,
-      detail: '0 replays compared, 0 differ, 1 without an answer',
+      detail: '1 replays compared, 0 differ, 1 without an answer',
+    });
+  });
+
+  test('a check with nothing to look at fails as not exercised', () => {
+    const { records, resolved, stored } = fixture({ [REPLAY]: [unavailable] });
+    expect(replaysReturnTheOriginal(records)).toEqual({
+      name: 'replays return the original',
+      passed: false,
+      detail: 'not exercised: 0 replays compared, 0 differ, 1 without an answer',
+    });
+    const onlyNew = records.filter(
+      (record) => record.operation.type === 'new' && record.operation.transaction.kind === 'BET',
+    );
+    expect(keyConflictsAppliedNothing(onlyNew, stored)).toMatchObject({
+      passed: false,
+      detail: expect.stringMatching(/^not exercised: 0 conflicts/),
+    });
+    expect(contestedRefundsOneEach(onlyNew, resolved)).toMatchObject({
+      passed: false,
+      detail: expect.stringMatching(/^not exercised: 0 refunds sent twice at once/),
+    });
+    expect(answersAsExpected([], resolved)).toMatchObject({
+      passed: false,
+      detail: expect.stringMatching(/^not exercised: 0 new transactions settled/),
     });
   });
 
@@ -612,5 +641,63 @@ describe('mixed oracle', () => {
     });
     expect(answersAsExpected(records, resolved).passed).toBe(true);
     expect(expectedBalances(WALLETS, records, resolved).get('w1')).toBe('207.00');
+  });
+});
+
+describe('operationSucceeded', () => {
+  const { records } = fixture();
+
+  test('every operation of a correct server is the success it expects', () => {
+    const outcomes = records.map((record) => operationSucceeded(record));
+    // The last two are a 503 and no answer: never a success, whatever they did.
+    expect(outcomes).toEqual([true, true, true, true, true, true, true, true, false, false]);
+  });
+
+  test('a contested refund needs one applied and one already reversed, in either order', () => {
+    const pair = records[PAIR] as MixedRecord;
+    const swapped = { operation: pair.operation, answers: [alreadyReversed, applied] };
+    expect(operationSucceeded(swapped)).toBe(true);
+    expect(operationSucceeded({ operation: pair.operation, answers: [applied, applied] })).toBe(
+      false,
+    );
+  });
+
+  test('a replay that differs from its original and a conflict answered 200 are failures', () => {
+    const replay = records[REPLAY] as MixedRecord;
+    expect(
+      operationSucceeded({
+        operation: replay.operation,
+        answers: [result('a', 'PROCESSED', '179.00', { replay: true })],
+      }),
+    ).toBe(false);
+    const conflict = records[CONFLICT] as MixedRecord;
+    expect(
+      operationSucceeded({
+        operation: conflict.operation,
+        answers: [result('win', 'PROCESSED', '208.00')],
+      }),
+    ).toBe(false);
+  });
+
+  test('the loop record of a contested refund says it sent two requests', () => {
+    expect(loopRecordOf(records[PAIR] as MixedRecord)).toEqual({
+      status: 422,
+      code: 'REFERENCE_ALREADY_REVERSED',
+      succeeded: true,
+      requests: 2,
+    });
+    expect(loopRecordOf(records[BET_A] as MixedRecord)).toEqual({
+      status: 200,
+      succeeded: true,
+      requests: 1,
+    });
+  });
+});
+
+describe('the answers the oracle compares carry what was sent', () => {
+  test('kind, wallet and amount of each new transaction', () => {
+    const { records } = fixture();
+    const [first] = sentTransactionsOf(records);
+    expect(first?.answer.sent).toEqual({ kind: 'BET', walletId: 'w0', amount: '20.00' });
   });
 });

@@ -82,4 +82,9 @@ describe('spread', () => {
     expect(spreadOfPresent([undefined, 3, 1])).toEqual({ median: 2, min: 1, max: 3 });
     expect(spreadOfPresent([undefined])).toBe(NO_SPREAD);
   });
+
+  test('of the present values leaves out a number that was not measured (NaN)', () => {
+    expect(spreadOfPresent([Number.NaN, 0.5])).toEqual({ median: 0.5, min: 0.5, max: 0.5 });
+    expect(spreadOfPresent([Number.NaN])).toBe(NO_SPREAD);
+  });
 });

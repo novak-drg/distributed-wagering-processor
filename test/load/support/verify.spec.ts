@@ -3,10 +3,13 @@ import { ApiClient } from '../../integration/api/support.ts';
 import {
   answersMatchDatabase,
   balancesMatchClient,
+  betsAsExpected,
   type ClientAnswer,
   mapLimit,
   noTransactionNotSent,
   type ResolvedOutcome,
+  reconciliationAgrees,
+  reconciliationNotAsked,
   resolveOutcomes,
   type StoredTransaction,
   settledStatus,
@@ -104,7 +107,34 @@ describe('the oracle checks', () => {
       transactionStatus: undefined,
     });
     expect(answersMatchDatabase([lost], [stored('p:a', 'tx')], lookups).passed).toBe(false);
-    expect(answersMatchDatabase([lost], [], lookups).passed).toBe(true);
+    const other = answer('p:b');
+    expect(answersMatchDatabase([lost, other], [stored('p:b', 'tx-p:b')], lookups).passed).toBe(
+      true,
+    );
+  });
+
+  test('a stored kind, wallet or amount other than the one sent fails', () => {
+    const sent = { kind: 'BET', walletId: 'wallet-1', amount: '1.00' };
+    const rows = [
+      stored('p:a', 'tx-p:a'),
+      stored('p:b', 'tx-p:b', { kind: 'WIN', amount: '99.00' }),
+      stored('p:c', 'tx-p:c', { walletId: 'wallet-2' }),
+      stored('p:d', 'tx-p:d', { amount: '2.00' }),
+    ];
+    const answers = ['p:a', 'p:b', 'p:c', 'p:d'].map((key) => answer(key, { sent }));
+    expect(answersMatchDatabase(answers, rows, noLookups)).toMatchObject({
+      passed: false,
+      detail: '4 answers compared, 3 differ',
+    });
+  });
+
+  test('no answer to compare fails as not exercised', () => {
+    const conflict = answer('p:a', { status: 409, transactionId: undefined });
+    expect(answersMatchDatabase([conflict], [], noLookups)).toEqual({
+      name: 'answers match the database',
+      passed: false,
+      detail: 'not exercised: 0 answers compared, 0 differ',
+    });
   });
 
   test('unknown outcomes count as resolved only when looked up', () => {
@@ -153,6 +183,111 @@ describe('the oracle checks', () => {
       detail: '2 wallets, 1 differ, e.g. w1',
     });
     expect(balancesMatchClient(new Map(), new Map()).passed).toBe(false);
+  });
+});
+
+describe('betsAsExpected', () => {
+  const lookups = new Map<string, ResolvedOutcome>([
+    ['applied', { found: true, transactionId: 'tx', status: 'PROCESSED' }],
+    ['never', { found: false }],
+    ['declined', { found: true, transactionId: 'tx', status: 'REJECTED' }],
+  ]);
+  const unavailable = { status: 503, transactionId: undefined, transactionStatus: undefined };
+
+  test('200 PROCESSED, and a 503 looked up as applied or never stored, are expected', () => {
+    const answers = [
+      answer('p:ok'),
+      answer('p:applied', unavailable),
+      answer('p:never', { ...unavailable, status: 0 }),
+    ];
+    expect(betsAsExpected(answers, lookups)).toEqual({
+      name: 'answers as their operation expects',
+      passed: true,
+      detail: '3 BETs settled, 0 not PROCESSED (or looked up as never stored)',
+    });
+  });
+
+  test('a 422 to a fresh BET fails, answered or looked up', () => {
+    const rejected = answer('p:x', {
+      status: 422,
+      transactionStatus: 'REJECTED',
+      failureCode: 'INSUFFICIENT_FUNDS',
+    });
+    expect(betsAsExpected([answer('p:ok'), rejected], lookups).passed).toBe(false);
+    expect(betsAsExpected([answer('p:declined', unavailable)], lookups).passed).toBe(false);
+    expect(betsAsExpected([answer('p:conflict', { status: 409 })], lookups).passed).toBe(false);
+  });
+
+  test('nothing settled fails as not exercised', () => {
+    const unresolved = answer('p:unknown', unavailable);
+    expect(betsAsExpected([unresolved], lookups)).toMatchObject({
+      passed: false,
+      detail: 'not exercised: 0 BETs settled, 0 not PROCESSED (or looked up as never stored)',
+    });
+  });
+});
+
+describe('reconciliationAgrees', () => {
+  // A stand-in for POST /wallets/:id/reconciliation: what each wallet answers.
+  const answers: Record<string, unknown> = {
+    w1: {
+      consistent: true,
+      storedBalance: { amount: '10.00', currency: 'BRL' },
+      checkedEntries: 3,
+    },
+    w2: {
+      consistent: true,
+      storedBalance: { amount: '11.00', currency: 'BRL' },
+      checkedEntries: 3,
+    },
+    w3: {
+      consistent: true,
+      storedBalance: { amount: '10.00', currency: 'BRL' },
+      checkedEntries: 2,
+    },
+    w4: {
+      consistent: false,
+      storedBalance: { amount: '10.00', currency: 'BRL' },
+      checkedEntries: 3,
+    },
+  };
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request) {
+      const walletId = new URL(request.url).pathname.split('/')[2] ?? '';
+      return Response.json(answers[walletId] ?? {}, { status: walletId in answers ? 200 : 404 });
+    },
+  });
+  afterAll(() => server.stop(true));
+  const api = new ApiClient(`http://127.0.0.1:${server.port}`);
+  const books = new Map(
+    ['w1', 'w2', 'w3', 'w4'].map((id) => [id, { balance: '10.00', entries: 3 }] as const),
+  );
+
+  test('passes when every wallet is consistent with the balance and entries of the database', async () => {
+    expect(await reconciliationAgrees(api, ['w1'], books)).toEqual({
+      name: 'reconciliation consistent',
+      passed: true,
+      detail:
+        '1 wallets, 0 not consistent, 0 with another stored balance or entry count than the database',
+    });
+  });
+
+  test('a consistent answer with another stored balance or entry count still fails', async () => {
+    expect(await reconciliationAgrees(api, ['w1', 'w2', 'w3', 'w4'], books)).toMatchObject({
+      passed: false,
+      detail:
+        '4 wallets, 1 not consistent, 2 with another stored balance or entry count than the database, e.g. w4, w2, w3',
+    });
+  });
+
+  test('without an instance to ask, the check fails and says why', () => {
+    expect(reconciliationNotAsked(['w1', 'w2'])).toEqual({
+      name: 'reconciliation consistent',
+      passed: false,
+      detail: '2 wallets not reconciled: no instance was running to ask',
+    });
   });
 });
 
