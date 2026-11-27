@@ -1,9 +1,26 @@
 import { describe, expect, it } from 'bun:test';
-import { ConfigError } from '../config/env.schema.ts';
+import { DriverException } from '@mikro-orm/core';
+import { ConfigError, loadConfig } from '../config/env.schema.ts';
+import {
+  buildMikroOrmOptions,
+  KEEPALIVE_INITIAL_DELAY_MS,
+  POOL_MAX_CONNECTIONS,
+} from '../database/mikro-orm.config.ts';
+import { TimeoutClosingClient } from '../database/timeout-closing-client.ts';
 import { Money } from '../shared/money.ts';
 import { checkLedgerBooks } from '../wallet/application/check-ledger-books.ts';
 import type { CurrencyBooks, LedgerBooks } from '../wallet/domain/ledger-books.ts';
-import { EXIT_CODES, failureFields, ledgerCheckOutput } from './check-ledger.ts';
+import {
+  checkLedger,
+  EXIT_CODES,
+  failureFields,
+  LEDGER_CHECK_CONNECT_TIMEOUT_MS,
+  LEDGER_CHECK_QUERY_TIMEOUT_MS,
+  LEDGER_CHECK_STATEMENT_TIMEOUT_MS,
+  type LedgerCheckWriters,
+  ledgerCheckOrmOptions,
+  ledgerCheckOutput,
+} from './check-ledger.ts';
 
 function money(amount: string, currency: string): Money {
   return Money.from({ amount, currency });
@@ -15,6 +32,7 @@ function currencyBooks(
   funding: string,
   stakes: string,
   stored: string,
+  divergentWallets = 0,
 ): CurrencyBooks {
   const zero = money('0.00', currency);
   return {
@@ -26,6 +44,7 @@ function currencyBooks(
       PAYOUTS: { credits: zero, debits: zero },
     },
     storedBalances: money(stored, currency),
+    divergentWallets,
   };
 }
 
@@ -53,6 +72,7 @@ describe('ledgerCheckOutput', () => {
             PAYOUTS: ZERO_SIDE,
           },
           storedBalances: '75.00',
+          divergentWallets: 0,
           total: '0.00',
           storedBalancesMatch: true,
           balanced: true,
@@ -82,6 +102,25 @@ describe('ledgerCheckOutput', () => {
       { currency: 'BRL', total: '0.00', balanced: true },
       { currency: 'USD', total: '-5.00', balanced: false },
     ]);
+  });
+
+  it('prints the count of divergent wallets, which opens the books although every sum closes', () => {
+    // Two wallets whose stored balances differ from their entries by +10.00 and -10.00.
+    const books: LedgerBooks = {
+      currencies: [currencyBooks('BRL', ['100.00', '25.00'], '100.00', '25.00', '75.00', 2)],
+      unbalancedEntries: 0,
+    };
+
+    const output = ledgerCheckOutput(books, checkLedgerBooks(books));
+
+    expect(output.balanced).toBe(false);
+    expect(output.currencies[0]).toMatchObject({
+      storedBalances: '75.00',
+      divergentWallets: 2,
+      total: '0.00',
+      storedBalancesMatch: false,
+      balanced: false,
+    });
   });
 
   it('prints an empty database as balanced books without currencies', () => {
@@ -126,6 +165,132 @@ describe('failureFields', () => {
       reason: 'Invalid configuration:\n  - DATABASE_PORT: must be an integer',
     });
   });
+});
+
+const config = loadConfig({
+  NODE_ENV: 'test',
+  PORT: '3000',
+  LOG_LEVEL: 'silent',
+  SERVICE_NAME: 'wagering-processor',
+  DATABASE_HOST: 'localhost',
+  DATABASE_PORT: '5432',
+  DATABASE_NAME: 'wagering',
+  DATABASE_USER: 'wagering',
+  DATABASE_PASSWORD: 'wagering',
+  AWS_REGION: 'us-east-1',
+  AWS_ACCESS_KEY_ID: 'test',
+  AWS_SECRET_ACCESS_KEY: 'test',
+  SQS_ENDPOINT: 'http://localhost:4566',
+  SQS_WAGER_QUEUE_NAME: 'wager-transactions.fifo',
+  SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
+  SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
+  SQS_MAX_RECEIVE_COUNT: '10',
+});
+
+describe('ledgerCheckOrmOptions', () => {
+  it('gives the connection deadlines of its own: to open, per statement on the server, per answer', () => {
+    expect(ledgerCheckOrmOptions(config).driverOptions).toEqual({
+      Client: TimeoutClosingClient,
+      connectionTimeoutMillis: LEDGER_CHECK_CONNECT_TIMEOUT_MS,
+      query_timeout: LEDGER_CHECK_QUERY_TIMEOUT_MS,
+      statement_timeout: LEDGER_CHECK_STATEMENT_TIMEOUT_MS,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: KEEPALIVE_INITIAL_DELAY_MS,
+    });
+    expect([LEDGER_CHECK_CONNECT_TIMEOUT_MS, LEDGER_CHECK_STATEMENT_TIMEOUT_MS]).toEqual([
+      5_000, 30_000,
+    ]);
+  });
+
+  it('waits for an answer longer than the statement may run, so the server cancels it first', () => {
+    expect(LEDGER_CHECK_QUERY_TIMEOUT_MS).toBeGreaterThan(LEDGER_CHECK_STATEMENT_TIMEOUT_MS);
+  });
+
+  it('keeps everything else of the application options', () => {
+    const { driverOptions: _own, ...rest } = ledgerCheckOrmOptions(config);
+    const { driverOptions: _app, ...app } = buildMikroOrmOptions(config);
+
+    expect(rest).toEqual(app);
+    expect(rest.pool).toEqual({ max: POOL_MAX_CONNECTIONS });
+  });
+});
+
+/** Writers that keep every line, for the assertions. */
+function capture(): LedgerCheckWriters & { outLines: string[]; errLines: string[] } {
+  const outLines: string[] = [];
+  const errLines: string[] = [];
+  return {
+    outLines,
+    errLines,
+    out: (line) => outLines.push(line),
+    err: (line) => errLines.push(line),
+  };
+}
+
+/** The error `pg` raises for a server ErrorResponse, as MikroORM wraps it. */
+function serverError(code: string, message: string): DriverException {
+  return new DriverException(
+    Object.assign(new Error(message), { name: 'error', severity: 'ERROR', code }),
+  );
+}
+
+describe('checkLedger', () => {
+  const closed: LedgerBooks = {
+    currencies: [currencyBooks('BRL', ['100.00', '25.00'], '100.00', '25.00', '75.00')],
+    unbalancedEntries: 0,
+  };
+
+  it('prints the books on the output and exits with 0 when they close', async () => {
+    const writers = capture();
+
+    expect(await checkLedger(async () => closed, writers)).toBe(EXIT_CODES.balanced);
+    expect(writers.outLines.map((line) => JSON.parse(line).balanced)).toEqual([true]);
+    expect(writers.errLines).toEqual([]);
+  });
+
+  it('exits with 1 when a wallet diverges', async () => {
+    const writers = capture();
+    const open: LedgerBooks = {
+      currencies: [currencyBooks('BRL', ['100.00', '25.00'], '100.00', '25.00', '75.00', 1)],
+      unbalancedEntries: 0,
+    };
+
+    expect(await checkLedger(async () => open, writers)).toBe(EXIT_CODES.unbalanced);
+    expect(writers.outLines).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      'the statement timeout',
+      serverError('57014', 'canceling statement due to statement timeout secret-value'),
+      { errorName: 'DriverException', code: '57014' },
+    ],
+    [
+      'the connection timeout',
+      new DriverException(
+        new Error('Connection terminated due to connection timeout secret-value'),
+      ),
+      { errorName: 'DriverException' },
+    ],
+    [
+      'the answer timeout',
+      new DriverException(new Error('Query read timeout secret-value')),
+      { errorName: 'DriverException' },
+    ],
+  ])(
+    'exits with 2 when %s runs out, with one error line and no message',
+    async (_label, error, fields) => {
+      const writers = capture();
+
+      expect(await checkLedger(() => Promise.reject(error), writers)).toBe(EXIT_CODES.failed);
+      expect(writers.outLines).toEqual([]);
+      expect(writers.errLines.map((line) => JSON.parse(line))).toEqual([
+        { level: 'error', msg: 'ledger check failed', ...fields },
+      ]);
+      expect(writers.errLines.join('')).not.toContain('secret-value');
+      expect(writers.errLines.join('')).not.toContain('timeout');
+    },
+  );
 });
 
 describe('EXIT_CODES', () => {

@@ -15,6 +15,8 @@ function row(fields: Partial<LedgerBooksRow> & Pick<LedgerBooksRow, 'part'>): Le
 }
 
 const unbalanced = (entries: number) => row({ part: 'UNBALANCED', entries });
+const divergent = (currency: string, entries: number) =>
+  row({ part: 'DIVERGENT', currency, entries });
 
 function amounts(side: SideTotals | undefined) {
   return side && { credits: side.credits.toJSON(), debits: side.debits.toJSON() };
@@ -48,6 +50,7 @@ describe('ledgerBooksFromRows', () => {
       }),
       row({ part: 'BALANCES', currency: 'BRL', total: '115.00' }),
       unbalanced(2),
+      divergent('BRL', 3),
     ]);
 
     expect(books.unbalancedEntries).toBe(2);
@@ -69,6 +72,23 @@ describe('ledgerBooksFromRows', () => {
       debits: money('40.00'),
     });
     expect(brl?.storedBalances.toJSON()).toEqual(money('115.00'));
+    expect(brl?.divergentWallets).toBe(3);
+  });
+
+  it('counts divergent wallets by currency, zero where the query left no row', () => {
+    const books = ledgerBooksFromRows([
+      row({ part: 'BALANCES', currency: 'BRL', total: '10.00' }),
+      row({ part: 'BALANCES', currency: 'USD', total: '20.00' }),
+      divergent('USD', 2),
+      unbalanced(0),
+    ]);
+
+    expect(
+      books.currencies.map(({ currency, divergentWallets }) => ({ currency, divergentWallets })),
+    ).toEqual([
+      { currency: 'BRL', divergentWallets: 0 },
+      { currency: 'USD', divergentWallets: 2 },
+    ]);
   });
 
   it('gives zero totals to every part a currency has no row for, and orders the currencies', () => {
@@ -130,6 +150,20 @@ describe('ledgerBooksFromRows', () => {
     ],
     ['an unknown part', [row({ part: 'OTHER', currency: 'BRL', total: '1.00' }), unbalanced(0)]],
     ['a row without its currency', [row({ part: 'BALANCES', total: '1.00' }), unbalanced(0)]],
+    ['a negative divergent count', [divergent('BRL', -1), unbalanced(0)]],
+    ['a divergent count that is not an integer', [divergent('BRL', 0.5), unbalanced(0)]],
+    [
+      'two divergent counts for one currency',
+      [divergent('BRL', 1), divergent('BRL', 1), unbalanced(0)],
+    ],
+    [
+      'a divergent count without its currency',
+      [row({ part: 'DIVERGENT', entries: 1 }), unbalanced(0)],
+    ],
+    [
+      'a divergent row without its count',
+      [row({ part: 'DIVERGENT', currency: 'BRL' }), unbalanced(0)],
+    ],
     [
       'a house row without its account',
       [row({ part: 'HOUSE', currency: 'BRL', direction: 'DEBIT', total: '1.00' }), unbalanced(0)],

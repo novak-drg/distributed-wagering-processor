@@ -208,6 +208,7 @@ describe('a movement committed without its counterpart', () => {
             PAYOUTS: { credits: '0.00', debits: '0.00' },
           },
           storedBalances: '130.00',
+          divergentWallets: 0,
           total: '30.00',
           storedBalancesMatch: true,
           balanced: false,

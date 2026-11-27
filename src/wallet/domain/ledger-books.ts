@@ -14,6 +14,8 @@ export interface CurrencyBooks {
   readonly accounts: Readonly<Record<SystemAccount, SideTotals>>;
   /** Sum of the stored balances of the currency's wallets. */
   readonly storedBalances: Money;
+  /** Wallets of the currency whose stored balance differs from the sum of their own entries. */
+  readonly divergentWallets: number;
 }
 
 export interface LedgerBooks {
@@ -23,7 +25,7 @@ export interface LedgerBooks {
   readonly unbalancedEntries: number;
 }
 
-/** Reads the totals of both sides in one statement, so they come from one consistent snapshot. */
+/** Reads the totals and counts in one statement, so they come from one consistent snapshot. */
 export interface LedgerBooksReader {
   read(): Promise<LedgerBooks>;
 }

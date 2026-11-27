@@ -6,7 +6,10 @@ export interface CurrencyCheck {
   readonly currency: string;
   /** Wallet credits − debits + every account's credits − debits: zero in balanced books. */
   readonly total: Money;
-  /** Stored balances equal wallet credits − debits. */
+  /**
+   * No divergent wallet, so differences of opposite sign in two wallets cannot cancel out, and the
+   * stored balances add up to wallet credits − debits.
+   */
   readonly storedBalancesMatch: boolean;
   /** A zero total and stored balances that match. */
   readonly balanced: boolean;
@@ -29,7 +32,7 @@ function checkCurrency(books: CurrencyBooks): CurrencyCheck {
     (sum, account) => sum.add(net(books.accounts[account])),
     wallets,
   );
-  const storedBalancesMatch = books.storedBalances.equals(wallets);
+  const storedBalancesMatch = books.divergentWallets === 0 && books.storedBalances.equals(wallets);
   return {
     currency: books.currency,
     total,

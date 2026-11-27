@@ -12,6 +12,7 @@ interface BooksInput {
   readonly stakes?: Pair;
   readonly payouts?: Pair;
   readonly stored?: string;
+  readonly divergent?: number;
 }
 
 function side(currency: string, [credits, debits]: Pair): SideTotals {
@@ -32,6 +33,7 @@ function currencyBooks(currency: string, input: BooksInput): CurrencyBooks {
       [SystemAccount.Payouts]: side(currency, input.payouts ?? zero),
     },
     storedBalances: Money.from({ amount: input.stored ?? '0.00', currency }),
+    divergentWallets: input.divergent ?? 0,
   };
 }
 
@@ -136,6 +138,36 @@ describe('checkLedgerBooks', () => {
     expect(brl?.total.isZero()).toBe(true);
     expect(brl?.storedBalancesMatch).toBe(false);
     expect(brl?.balanced).toBe(false);
+    expect(check.balanced).toBe(false);
+  });
+
+  it('opens on divergent wallets whose differences cancel out in the sums by currency', () => {
+    // One wallet stores 10.00 more than its entries, another 10.00 less.
+    const check = checkLedgerBooks(books([currencyBooks('BRL', { ...CLOSED, divergent: 2 })]));
+
+    const [brl] = check.currencies;
+    expect(brl?.total.isZero()).toBe(true);
+    expect(brl?.storedBalancesMatch).toBe(false);
+    expect(brl?.balanced).toBe(false);
+    expect(check.unbalancedEntries).toBe(0);
+    expect(check.balanced).toBe(false);
+  });
+
+  it('opens on one divergent wallet in one currency and keeps the other currency closed', () => {
+    const check = checkLedgerBooks(
+      books([currencyBooks('BRL', CLOSED), currencyBooks('USD', { ...CLOSED, divergent: 1 })]),
+    );
+
+    expect(
+      check.currencies.map(({ currency, storedBalancesMatch, balanced }) => ({
+        currency,
+        storedBalancesMatch,
+        balanced,
+      })),
+    ).toEqual([
+      { currency: 'BRL', storedBalancesMatch: true, balanced: true },
+      { currency: 'USD', storedBalancesMatch: false, balanced: false },
+    ]);
     expect(check.balanced).toBe(false);
   });
 

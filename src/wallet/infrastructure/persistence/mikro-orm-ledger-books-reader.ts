@@ -17,12 +17,15 @@ export interface LedgerBooksRow {
   account: string | null;
   direction: string | null;
   total: string | null;
+  /** The count of an UNBALANCED or DIVERGENT row. */
   entries: number | null;
 }
 
 // One statement, so every part reads the same snapshot even under READ COMMITTED. Sums leave as
 // text with 2 places, so they never pass through a JS number. The unbalanced filter is the one of
 // the per-wallet reconciliation: a missing counterpart, or one that does not cancel the entry.
+// DIVERGENT counts, by currency, the wallets whose balance differs from their own entries, which
+// the sums by currency miss when two differences cancel out; it leaves a row only above zero.
 const BOOKS_SQL = `SELECT 'WALLET'::text AS part, currency, NULL::text AS account, direction,
        SUM(amount)::numeric(38,2)::text AS total, NULL::integer AS entries
   FROM wallet_ledger_entries
@@ -43,7 +46,15 @@ SELECT 'UNBALANCED', NULL, NULL, NULL, NULL, count(*)::integer
     OR s.transaction_id <> e.transaction_id
     OR s.amount <> e.amount
     OR s.currency <> e.currency
-    OR s.direction = e.direction`;
+    OR s.direction = e.direction
+UNION ALL
+SELECT 'DIVERGENT', w.currency, NULL, NULL, NULL, count(*)::integer
+  FROM wallets w
+  LEFT JOIN (SELECT wallet_id, SUM(CASE direction WHEN 'CREDIT' THEN amount ELSE -amount END) AS net
+               FROM wallet_ledger_entries
+              GROUP BY wallet_id) l ON l.wallet_id = w.id
+ WHERE w.balance <> COALESCE(l.net, 0)
+ GROUP BY w.currency`;
 
 interface MutableSide {
   credits: Money;
@@ -54,6 +65,7 @@ interface MutableCurrency {
   wallets: MutableSide;
   accounts: Record<SystemAccount, MutableSide>;
   storedBalances: Money;
+  divergentWallets: number | undefined;
 }
 
 function zeroSide(currency: string): MutableSide {
@@ -69,6 +81,7 @@ function emptyCurrency(currency: string): MutableCurrency {
       [SystemAccount.Payouts]: zeroSide(currency),
     },
     storedBalances: Money.zero(currency),
+    divergentWallets: undefined,
   };
 }
 
@@ -77,6 +90,10 @@ function required<T>(value: T | null, column: string, part: string): T {
     throw new Error(`the ledger books query returned a ${part} row without ${column}`);
   }
   return value;
+}
+
+function isCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
 }
 
 function addTo(side: MutableSide, direction: string, amount: Money): void {
@@ -120,13 +137,22 @@ export function ledgerBooksFromRows(rows: readonly LedgerBooksRow[]): LedgerBook
   for (const row of rows) {
     if (row.part === 'UNBALANCED') {
       const entries = required(row.entries, 'entries', row.part);
-      if (unbalancedEntries !== undefined || !Number.isSafeInteger(entries) || entries < 0) {
+      if (unbalancedEntries !== undefined || !isCount(entries)) {
         throw new Error('the ledger books query returned an invalid unbalanced count');
       }
       unbalancedEntries = entries;
       continue;
     }
     const currency = required(row.currency, 'currency', row.part);
+    if (row.part === 'DIVERGENT') {
+      const wallets = required(row.entries, 'entries', row.part);
+      const books = booksOf(currency);
+      if (books.divergentWallets !== undefined || !isCount(wallets)) {
+        throw new Error('the ledger books query returned an invalid divergent wallet count');
+      }
+      books.divergentWallets = wallets;
+      continue;
+    }
     const total = moneyFromColumns(required(row.total, 'total', row.part), currency);
     const books = booksOf(currency);
     if (row.part === 'WALLET') {
@@ -156,6 +182,7 @@ export function ledgerBooksFromRows(rows: readonly LedgerBooksRow[]): LedgerBook
           [SystemAccount.Payouts]: frozenSide(books.accounts[SystemAccount.Payouts]),
         }),
         storedBalances: books.storedBalances,
+        divergentWallets: books.divergentWallets ?? 0,
       }),
     );
   return Object.freeze({ currencies: Object.freeze(ordered), unbalancedEntries });

@@ -210,6 +210,7 @@ export interface CheckedCurrency {
   wallets: SideText;
   accounts: Record<SystemAccount, SideText>;
   storedBalances: string;
+  divergentWallets: number;
   total: string;
   storedBalancesMatch: boolean;
   balanced: boolean;
@@ -245,6 +246,7 @@ export async function checkedBooksOf(db: TestDatabase): Promise<CheckedBooks> {
           [SystemAccount.Payouts]: sideText(currency.accounts[SystemAccount.Payouts]),
         },
         storedBalances: textOf(currency.storedBalances),
+        divergentWallets: currency.divergentWallets,
         total: checked === undefined ? 'missing' : textOf(checked.total),
         storedBalancesMatch: checked?.storedBalancesMatch ?? false,
         balanced: checked?.balanced ?? false,

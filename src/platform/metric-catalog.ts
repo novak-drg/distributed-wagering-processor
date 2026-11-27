@@ -44,7 +44,7 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     labels: ['consistent'],
   },
   wallet_reconciliation_divergences_total: {
-    help: `Reconciliations that found the stored balance different from the ledger. ${PER_INSTANCE}`,
+    help: `Reconciliations that found the stored balance different from the ledger, or a ledger entry without the counterpart that cancels it. ${PER_INSTANCE}`,
     labels: [],
   },
   duplicate_deliveries_total: {
