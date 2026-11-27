@@ -7,6 +7,7 @@ import {
   QUERY_TIMEOUT_MS,
 } from './mikro-orm.config.ts';
 import { DEFAULT_TRANSACTION_RUNNER_OPTIONS } from './mikro-orm-transaction-runner.ts';
+import { TimeoutClosingClient } from './timeout-closing-client.ts';
 
 const config = loadConfig({
   NODE_ENV: 'test',
@@ -29,8 +30,9 @@ const config = loadConfig({
 });
 
 describe('buildMikroOrmOptions', () => {
-  it('gives every pooled connection a client-side query deadline and TCP keepalive', () => {
+  it('gives every pooled connection a client-side query deadline that closes it, and TCP keepalive', () => {
     expect(buildMikroOrmOptions(config).driverOptions).toEqual({
+      Client: TimeoutClosingClient,
       connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS,
       query_timeout: QUERY_TIMEOUT_MS,
       keepAlive: true,

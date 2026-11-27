@@ -21,8 +21,11 @@ import { newWallet, transactionsOf } from '../wagering-application/support.ts';
 setDefaultTimeout(60_000);
 
 const QUERY_TIMEOUT_MS = 1_000;
-/** The statement, then its ROLLBACK, each up to the deadline; and room for a slow machine. */
-const RUN_BOUND_MS = 2 * QUERY_TIMEOUT_MS + 1_500;
+/**
+ * The statement up to the deadline (the client then closes the connection, so its ROLLBACK fails
+ * at once), and room for a slow machine.
+ */
+const RUN_BOUND_MS = QUERY_TIMEOUT_MS + 1_500;
 /** Below the query deadline, so the server would report a slow statement first. */
 const RUNNER_OPTIONS = {
   lockTimeoutMs: 200,

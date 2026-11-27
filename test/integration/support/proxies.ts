@@ -87,11 +87,14 @@ export class SqsProxy {
 
 /**
  * A TCP proxy to PostgreSQL that can freeze: every connection, open or new, stays open while
- * nothing flows either way, as when the server or the network goes silent. Point DATABASE_PORT at
- * `port` after start().
+ * nothing flows either way, as when the server or the network goes silent. It can also black-hole
+ * only the connections open now, as a failover that leaves them half-open while new ones reach the
+ * new server. Point DATABASE_PORT at `port` after start().
  */
 export class PgProxy {
   private readonly sockets = new Set<net.Socket>();
+  /** Sockets whose data is dropped for good. */
+  private readonly blackholed = new Set<net.Socket>();
   private frozen = false;
   private readonly server: net.Server;
   private listeningPort = 0;
@@ -117,6 +120,16 @@ export class PgProxy {
     }
   }
 
+  /**
+   * What either side of a connection open now sends is dropped from now on, and the connection
+   * stays open until one side closes it. New connections work.
+   */
+  blackholeOpen(): void {
+    for (const socket of this.sockets) {
+      this.blackholed.add(socket);
+    }
+  }
+
   /** Traffic flows again, including what was held while frozen. */
   thaw(): void {
     this.frozen = false;
@@ -131,6 +144,7 @@ export class PgProxy {
       socket.destroy();
     }
     this.sockets.clear();
+    this.blackholed.clear();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 
@@ -141,8 +155,10 @@ export class PgProxy {
       const end = (): void => {
         client.destroy();
         upstream.destroy();
-        this.sockets.delete(client);
-        this.sockets.delete(upstream);
+        for (const side of [client, upstream]) {
+          this.sockets.delete(side);
+          this.blackholed.delete(side);
+        }
       };
       socket.on('error', end);
       socket.on('close', end);
@@ -155,9 +171,15 @@ export class PgProxy {
     }
   }
 
-  /** Forwards `from` to `to`; data read while frozen goes back to `from` until thaw(). */
+  /**
+   * Forwards `from` to `to`; data read while frozen goes back to `from` until thaw(), data of a
+   * black-holed socket is dropped.
+   */
   private pipe(from: net.Socket, to: net.Socket): void {
     from.on('data', (data) => {
+      if (this.blackholed.has(from)) {
+        return;
+      }
       if (this.frozen) {
         from.pause();
         from.unshift(data);

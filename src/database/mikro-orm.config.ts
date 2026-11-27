@@ -7,6 +7,7 @@ import { OutboxMessageRecord } from '../messaging/infrastructure/persistence/out
 import { WagerTransactionRecord } from '../wagering/infrastructure/persistence/wager-transaction.record.ts';
 import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';
 import { WalletLedgerEntryRecord } from '../wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
+import { TimeoutClosingClient } from './timeout-closing-client.ts';
 
 // Absolute so the runner finds the folder regardless of the process working directory.
 const MIGRATIONS_PATH = fileURLToPath(new URL('../../migrations', import.meta.url));
@@ -27,8 +28,8 @@ export const POOL_ACQUIRE_TIMEOUT_MS = 5_000;
  * How long `pg` waits for the answer to one query before it fails it with "Query read timeout",
  * so a server or network that goes silent without closing the connection cannot hang a caller.
  * Above the statement timeout of a transaction (15 s), so a slow statement still fails on the
- * server as STATEMENT_TIMEOUT first. A transaction caught by it fails after twice this time: the
- * query, then its ROLLBACK.
+ * server as STATEMENT_TIMEOUT first. TimeoutClosingClient then closes that connection: the
+ * ROLLBACK of a transaction caught by it fails at once, and the pool opens a new connection.
  */
 export const QUERY_TIMEOUT_MS = 20_000;
 
@@ -52,8 +53,10 @@ export function buildMikroOrmOptions(config: AppConfig, overrides: MikroOrmOptio
     ensureDatabase: false,
     pool: { max: POOL_MAX_CONNECTIONS },
     // Merged into the options of the `pg` Pool (pg 8.23: lib/connection-parameters.js and
-    // lib/client.js read these names); MikroORM's own pool settings have no wait timeout.
+    // lib/client.js read these names; pg-pool 3.14 builds its connections with `Client`);
+    // MikroORM's own pool settings have no wait timeout.
     driverOptions: {
+      Client: TimeoutClosingClient,
       connectionTimeoutMillis: POOL_ACQUIRE_TIMEOUT_MS,
       query_timeout: overrides.queryTimeoutMs ?? QUERY_TIMEOUT_MS,
       keepAlive: true,

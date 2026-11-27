@@ -119,7 +119,8 @@ const LAYERS: Layer[] = [
     ],
     // The ORM config registers every record, so it is the one place that may name them.
     allowedFiles: ORM_RECORD_FILES,
-    allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:'],
+    // pg is the driver under MikroORM: its pool takes the client class the database code gives it.
+    allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:', 'pg'],
     anchor: join(SRC, 'database', 'mikro-orm.config.ts'),
   },
   {
@@ -529,9 +530,10 @@ describe('findViolations for persistence and database', () => {
     expect(findViolations(database, databaseFile, source)).toHaveLength(1);
   });
 
-  it('lets database import the ORM, node built-ins, config, logging and the registered records', () => {
+  it('lets database import the ORM, pg, node built-ins, config, logging and the registered records', () => {
     const source = [
       `import { MikroORM } from '@mikro-orm/postgresql';`,
+      `import { Client } from 'pg';`,
       `import { Module } from '@nestjs/common';`,
       `import { fileURLToPath } from 'node:url';`,
       `import { env } from '../config/env.schema.ts';`,
