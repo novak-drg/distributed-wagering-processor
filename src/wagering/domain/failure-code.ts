@@ -57,6 +57,14 @@ export enum FailureCode {
    */
   ReferenceAlreadyReversed = 'REFERENCE_ALREADY_REVERSED',
   /**
+   * The stake back on top of a settlement that still stands would pay the round twice: a REFUND
+   * of a BET that a processed WIN or LOSS settled, or a ROLLBACK of a BET that a processed WIN
+   * paid, when no processed ROLLBACK undid that settlement.
+   * Provider: give up; to correct a WIN, send its ROLLBACK first, then a new ROLLBACK or REFUND of
+   * the BET; after a LOSS, a ROLLBACK of the BET is the correction.
+   */
+  ReferenceAlreadySettled = 'REFERENCE_ALREADY_SETTLED',
+  /**
    * The currency differs from the wallet currency or from the referenced transaction.
    * Provider: fix the currency and submit a new transaction.
    */

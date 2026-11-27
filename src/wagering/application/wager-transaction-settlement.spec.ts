@@ -5,6 +5,8 @@ import { SystemAccount } from '../../wallet/domain/system-account.ts';
 import { SystemLedgerEntry } from '../../wallet/domain/system-ledger-entry.ts';
 import { Wallet } from '../../wallet/domain/wallet.ts';
 import { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
+import { FailureCode } from '../domain/failure-code.ts';
+import { NO_SETTLEMENTS, type UnreversedSettlements } from '../domain/reference-policy.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
@@ -75,8 +77,18 @@ function reference(kind: WagerTransactionKind): WagerTransaction {
   });
 }
 
-/** Answers the two reads settle makes; every other method fails the test. */
-function transactions(found: WagerTransaction | undefined): WagerTransactionRepository {
+interface ReferenceReads {
+  /** What findUnreversedSettlements answers. */
+  readonly settlements?: UnreversedSettlements;
+  /** The ids findUnreversedSettlements was asked about, in order. */
+  readonly settlementLookups?: string[];
+}
+
+/** Answers the reads settle makes; every other method fails the test. */
+function transactions(
+  found: WagerTransaction | undefined,
+  reads: ReferenceReads = {},
+): WagerTransactionRepository {
   const unexpected = () => Promise.reject(new Error('settle wrote or read something else'));
   return {
     insert: unexpected,
@@ -86,12 +98,16 @@ function transactions(found: WagerTransaction | undefined): WagerTransactionRepo
     findDuePendingReferences: unexpected,
     findByProviderAndExternalId: async () => found,
     hasProcessedReversal: async () => false,
+    findUnreversedSettlements: async (betTransactionId) => {
+      reads.settlementLookups?.push(betTransactionId);
+      return reads.settlements ?? NO_SETTLEMENTS;
+    },
   };
 }
 
-function settlement(found?: WagerTransaction): WagerTransactionSettlement {
+function settlement(found?: WagerTransaction, reads?: ReferenceReads): WagerTransactionSettlement {
   let sequence = 0;
-  return new WagerTransactionSettlement(transactions(found), {
+  return new WagerTransactionSettlement(transactions(found, reads), {
     next: () => {
       sequence += 1;
       return `id-${sequence}`;
@@ -214,6 +230,115 @@ describe('WagerTransactionSettlement.settle: the house side of every movement', 
 
     expect(result).toEqual({ type: 'WAIT' });
     expect(settledMovement(result)).toBeUndefined();
+  });
+});
+
+const WON: UnreversedSettlements = { win: true, loss: false };
+const LOST: UnreversedSettlements = { win: false, loss: true };
+
+describe('WagerTransactionSettlement.settle: a reversal of a settled BET', () => {
+  it.each([
+    ['a REFUND after a WIN', WagerTransactionKind.Refund, WON],
+    ['a REFUND after a LOSS', WagerTransactionKind.Refund, LOST],
+    ['a ROLLBACK of the BET after a WIN', WagerTransactionKind.Rollback, WON],
+  ] as const)(
+    '%s is rejected as REFERENCE_ALREADY_SETTLED, with neither entry nor counterpart',
+    async (_label, kind, settlements) => {
+      const tx = transaction(kind, true);
+      const settlementLookups: string[] = [];
+
+      const result = await settlement(reference(WagerTransactionKind.Bet), {
+        settlements,
+        settlementLookups,
+      }).settle(tx, wallet(), NOW);
+
+      expect(result).toEqual({ type: 'DECIDED' });
+      expect(tx.status).toBe(WagerTransactionStatus.Rejected);
+      expect(tx.failureCode).toBe(FailureCode.ReferenceAlreadySettled);
+      expect(tx.observedBalance?.toJSON()).toEqual({ amount: '100.00', currency: 'BRL' });
+      expect(settlementLookups).toEqual(['reference-1']);
+    },
+  );
+
+  it.each([
+    ['a REFUND of a BET not settled', WagerTransactionKind.Refund, NO_SETTLEMENTS],
+    ['a ROLLBACK of a BET not settled', WagerTransactionKind.Rollback, NO_SETTLEMENTS],
+    ['a ROLLBACK of the BET after a LOSS', WagerTransactionKind.Rollback, LOST],
+  ] as const)(
+    '%s credits the stake back, after one lookup of the BET',
+    async (_label, kind, settlements) => {
+      const tx = transaction(kind, true);
+      const settlementLookups: string[] = [];
+
+      const result = await settlement(reference(WagerTransactionKind.Bet), {
+        settlements,
+        settlementLookups,
+      }).settle(tx, wallet(), NOW);
+
+      expect(tx.status).toBe(WagerTransactionStatus.Processed);
+      expect(settledMovement(result)?.entry.direction).toBe(LedgerDirection.Credit);
+      expect(settlementLookups).toEqual(['reference-1']);
+    },
+  );
+
+  it.each([
+    [
+      'a WIN of a BET',
+      WagerTransactionKind.Win,
+      WagerTransactionKind.Bet,
+      WagerTransactionStatus.Processed,
+    ],
+    [
+      'a LOSS of a BET',
+      WagerTransactionKind.Loss,
+      WagerTransactionKind.Bet,
+      WagerTransactionStatus.Processed,
+    ],
+    [
+      'a ROLLBACK of a WIN',
+      WagerTransactionKind.Rollback,
+      WagerTransactionKind.Win,
+      WagerTransactionStatus.Processed,
+    ],
+    [
+      'a ROLLBACK of a REFUND',
+      WagerTransactionKind.Rollback,
+      WagerTransactionKind.Refund,
+      WagerTransactionStatus.Processed,
+    ],
+    [
+      'a REFUND of a WIN',
+      WagerTransactionKind.Refund,
+      WagerTransactionKind.Win,
+      WagerTransactionStatus.Rejected,
+    ],
+  ] as const)('%s never looks the settlements up', async (_label, kind, referenceKind, status) => {
+    const tx = transaction(kind, true);
+    const settlementLookups: string[] = [];
+
+    await settlement(reference(referenceKind), {
+      settlements: { win: true, loss: true },
+      settlementLookups,
+    }).settle(tx, wallet(), NOW);
+
+    expect(tx.status).toBe(status);
+    expect(settlementLookups).toEqual([]);
+  });
+
+  it.each([
+    ['a WIN without a reference', WagerTransactionKind.Win, false],
+    ['a REFUND whose BET is not stored yet', WagerTransactionKind.Refund, true],
+    ['a ROLLBACK whose BET is not stored yet', WagerTransactionKind.Rollback, true],
+  ] as const)('%s never looks the settlements up', async (_label, kind, withReference) => {
+    const settlementLookups: string[] = [];
+
+    await settlement(undefined, { settlements: WON, settlementLookups }).settle(
+      transaction(kind, withReference),
+      wallet(),
+      NOW,
+    );
+
+    expect(settlementLookups).toEqual([]);
   });
 });
 

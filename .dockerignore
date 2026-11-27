@@ -1,7 +1,5 @@
 node_modules
 .git
-decisoes
-.impeccable
 test
 **/*.spec.ts
 .env

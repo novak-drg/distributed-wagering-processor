@@ -9,6 +9,7 @@ import {
   type DuplicateTransactionConflict,
   DuplicateTransactionError,
 } from '../../../shared/errors.ts';
+import { NO_SETTLEMENTS, type UnreversedSettlements } from '../../domain/reference-policy.ts';
 import type { WagerTransaction } from '../../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../domain/wager-transaction-repository.ts';
@@ -34,6 +35,17 @@ const UPDATABLE_STATUSES = [
 // Same predicate as the partial unique index wager_transactions_single_reversal_key, which keeps a
 // transaction from being reversed twice.
 const REVERSAL_KINDS = [WagerTransactionKind.Refund, WagerTransactionKind.Rollback];
+
+// The outer lookup matches wager_transactions_settlement_reference_idx and the inner one
+// wager_transactions_single_reversal_key. An aggregate without GROUP BY always returns one row.
+const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) AS win,
+       COALESCE(bool_or(s.kind = ?), false) AS loss
+  FROM wager_transactions s
+ WHERE s.reference_transaction_id = ?
+   AND s.kind IN (?, ?) AND s.status = ?
+   AND NOT EXISTS (
+     SELECT 1 FROM wager_transactions r
+      WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
 
 /**
  * WagerTransactionRepository with explicit statements, sent in the order they are called because
@@ -136,6 +148,27 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
       status: WagerTransactionStatus.Processed,
     });
     return count > 0;
+  }
+
+  async findUnreversedSettlements(betTransactionId: string): Promise<UnreversedSettlements> {
+    if (!isUuid(betTransactionId)) {
+      return NO_SETTLEMENTS;
+    }
+    const em = this.runner.entityManager();
+    const [row] = await em.execute<{ win: boolean; loss: boolean }[]>(UNREVERSED_SETTLEMENTS_SQL, [
+      WagerTransactionKind.Win,
+      WagerTransactionKind.Loss,
+      betTransactionId,
+      WagerTransactionKind.Win,
+      WagerTransactionKind.Loss,
+      WagerTransactionStatus.Processed,
+      WagerTransactionKind.Rollback,
+      WagerTransactionStatus.Processed,
+    ]);
+    if (row === undefined) {
+      throw new Error('the settlements query returned no row');
+    }
+    return { win: row.win, loss: row.loss };
   }
 
   async findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]> {

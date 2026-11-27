@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import { Money } from '../../shared/money.ts';
 import { FailureCode } from './failure-code.ts';
-import { evaluateReference, type ReferenceDecision } from './reference-policy.ts';
+import {
+  evaluateReference,
+  NO_SETTLEMENTS,
+  type ReferenceDecision,
+  type ReferenceFacts,
+} from './reference-policy.ts';
 import {
   type CreateWagerTransactionProps,
   WagerTransaction,
@@ -14,6 +19,12 @@ const T0 = new Date('2026-11-26T12:00:00.000Z');
 
 const ACCEPT: ReferenceDecision = { outcome: 'ACCEPT' };
 const WAIT: ReferenceDecision = { outcome: 'WAIT' };
+
+const NONE: ReferenceFacts = { alreadyReversed: false, settlements: NO_SETTLEMENTS };
+const REVERSED: ReferenceFacts = { alreadyReversed: true, settlements: NO_SETTLEMENTS };
+const WON: ReferenceFacts = { alreadyReversed: false, settlements: { win: true, loss: false } };
+const LOST: ReferenceFacts = { alreadyReversed: false, settlements: { win: false, loss: true } };
+const BOTH: ReferenceFacts = { alreadyReversed: false, settlements: { win: true, loss: true } };
 
 function rejected(failureCode: FailureCode): ReferenceDecision {
   return { outcome: 'REJECT', failureCode };
@@ -85,14 +96,14 @@ describe('evaluateReference, step by step', () => {
       evaluateReference(
         request(WagerTransactionKind.Bet, { referenceExternalTransactionId: undefined }),
         undefined,
-        false,
+        NONE,
       ),
     ).toEqual(ACCEPT);
     expect(
       evaluateReference(
         request(WagerTransactionKind.Win, { referenceExternalTransactionId: undefined }),
         undefined,
-        false,
+        NONE,
       ),
     ).toEqual(ACCEPT);
   });
@@ -100,7 +111,7 @@ describe('evaluateReference, step by step', () => {
   it.each(REFERENCING_KINDS)(
     '2. a %s waits while its reference has not arrived (rule 8)',
     (kind) => {
-      expect(evaluateReference(request(kind), undefined, false)).toEqual(WAIT);
+      expect(evaluateReference(request(kind), undefined, NONE)).toEqual(WAIT);
     },
   );
 
@@ -115,7 +126,7 @@ describe('evaluateReference, step by step', () => {
       evaluateReference(
         request(WagerTransactionKind.Refund),
         stored(WagerTransactionKind.Bet, overrides),
-        false,
+        NONE,
       ),
     ).toEqual(rejected(FailureCode.ReferenceMismatch));
   });
@@ -125,7 +136,7 @@ describe('evaluateReference, step by step', () => {
       evaluateReference(
         request(WagerTransactionKind.Refund),
         stored(WagerTransactionKind.Bet, { gameId: 'other-game' }),
-        false,
+        NONE,
       ),
     ).toEqual(ACCEPT);
   });
@@ -135,7 +146,7 @@ describe('evaluateReference, step by step', () => {
       money: Money.from({ amount: '25.00', currency: 'USD' }),
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
       rejected(FailureCode.CurrencyMismatch),
     );
   });
@@ -145,7 +156,7 @@ describe('evaluateReference, step by step', () => {
       evaluateReference(
         request(WagerTransactionKind.Refund),
         stored(WagerTransactionKind.Win),
-        false,
+        NONE,
       ),
     ).toEqual(rejected(FailureCode.ReferenceKindNotAllowed));
   });
@@ -153,7 +164,7 @@ describe('evaluateReference, step by step', () => {
   it.each(REVERSALS)('6. rejects a %s with another amount as REFERENCE_AMOUNT_MISMATCH', (kind) => {
     const tx = request(kind, { money: brl('24.99') });
 
-    expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), false)).toEqual(
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), NONE)).toEqual(
       rejected(FailureCode.ReferenceAmountMismatch),
     );
   });
@@ -161,7 +172,7 @@ describe('evaluateReference, step by step', () => {
   it.each(REVERSALS)('6. compares amounts by value, not by instance, for a %s', (kind) => {
     const tx = request(kind, { money: brl('25.50').subtract(brl('0.50')) });
 
-    expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), false)).toEqual(ACCEPT);
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), NONE)).toEqual(ACCEPT);
   });
 
   it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
@@ -169,7 +180,7 @@ describe('evaluateReference, step by step', () => {
     (kind) => {
       const tx = request(kind, { money: brl('500.00') });
 
-      expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), false)).toEqual(ACCEPT);
+      expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), NONE)).toEqual(ACCEPT);
     },
   );
 
@@ -184,7 +195,7 @@ describe('evaluateReference, step by step', () => {
       WagerTransactionStatus.PendingReference,
     ]) {
       const reference = stored(WagerTransactionKind.Bet, { status, processedAt: undefined });
-      expect(evaluateReference(request(kind), reference, false)).toEqual(WAIT);
+      expect(evaluateReference(request(kind), reference, NONE)).toEqual(WAIT);
     }
   });
 
@@ -193,7 +204,7 @@ describe('evaluateReference, step by step', () => {
     (status) => {
       const reference = stored(WagerTransactionKind.Bet, { status });
 
-      expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+      expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
         rejected(FailureCode.ReferenceNotProcessed),
       );
     },
@@ -202,7 +213,7 @@ describe('evaluateReference, step by step', () => {
   it.each(REVERSALS)(
     '8. rejects a %s of an already reversed reference as REFERENCE_ALREADY_REVERSED',
     (kind) => {
-      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), true)).toEqual(
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), REVERSED)).toEqual(
         rejected(FailureCode.ReferenceAlreadyReversed),
       );
     },
@@ -211,7 +222,7 @@ describe('evaluateReference, step by step', () => {
   it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
     '8. rejects a %s that settles an already reversed BET as REFERENCE_ALREADY_REVERSED',
     (kind) => {
-      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), true)).toEqual(
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), REVERSED)).toEqual(
         rejected(FailureCode.ReferenceAlreadyReversed),
       );
     },
@@ -220,11 +231,89 @@ describe('evaluateReference, step by step', () => {
   it.each(REFERENCING_KINDS)(
     '9. accepts a %s against a valid, processed, unreversed BET',
     (kind) => {
-      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), false)).toEqual(
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), NONE)).toEqual(
         ACCEPT,
       );
     },
   );
+});
+
+describe('evaluateReference of a settled BET', () => {
+  it.each([
+    ['WIN', WON],
+    ['LOSS', LOST],
+  ] as const)('rejects a REFUND after a %s as REFERENCE_ALREADY_SETTLED', (_label, facts) => {
+    expect(
+      evaluateReference(
+        request(WagerTransactionKind.Refund),
+        stored(WagerTransactionKind.Bet),
+        facts,
+      ),
+    ).toEqual(rejected(FailureCode.ReferenceAlreadySettled));
+  });
+
+  it('rejects a ROLLBACK of the BET after a WIN as REFERENCE_ALREADY_SETTLED', () => {
+    expect(
+      evaluateReference(
+        request(WagerTransactionKind.Rollback),
+        stored(WagerTransactionKind.Bet),
+        WON,
+      ),
+    ).toEqual(rejected(FailureCode.ReferenceAlreadySettled));
+  });
+
+  it('accepts a ROLLBACK of the BET after a LOSS: a LOSS moved nothing', () => {
+    expect(
+      evaluateReference(
+        request(WagerTransactionKind.Rollback),
+        stored(WagerTransactionKind.Bet),
+        LOST,
+      ),
+    ).toEqual(ACCEPT);
+  });
+
+  it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
+    'still accepts a %s of a BET a WIN and a LOSS settled',
+    (kind) => {
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), BOTH)).toEqual(
+        ACCEPT,
+      );
+    },
+  );
+
+  it('ignores the facts for a ROLLBACK of a WIN', () => {
+    const tx = request(WagerTransactionKind.Rollback);
+
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Win), BOTH)).toEqual(ACCEPT);
+  });
+
+  it.each(REVERSALS)(
+    'a %s of a BET both reversed and settled is a REFERENCE_ALREADY_REVERSED',
+    (kind) => {
+      expect(
+        evaluateReference(request(kind), stored(WagerTransactionKind.Bet), {
+          alreadyReversed: true,
+          settlements: { win: true, loss: true },
+        }),
+      ).toEqual(rejected(FailureCode.ReferenceAlreadyReversed));
+    },
+  );
+
+  it.each(REVERSALS)('a %s with another amount is a REFERENCE_AMOUNT_MISMATCH', (kind) => {
+    const tx = request(kind, { money: brl('24.99') });
+
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), WON)).toEqual(
+      rejected(FailureCode.ReferenceAmountMismatch),
+    );
+  });
+
+  it.each(REVERSALS)('a %s waits while the BET is not terminal, whatever the facts say', (kind) => {
+    const reference = stored(WagerTransactionKind.Bet, {
+      status: WagerTransactionStatus.PendingReference,
+    });
+
+    expect(evaluateReference(request(kind), reference, WON)).toEqual(WAIT);
+  });
 });
 
 describe('evaluateReference allowed reference kinds', () => {
@@ -247,7 +336,7 @@ describe('evaluateReference allowed reference kinds', () => {
   );
 
   it.each(cases)('%s %s reference %s', (kind, _verb, referenceKind, isAllowed) => {
-    const decision = evaluateReference(request(kind), stored(referenceKind), false);
+    const decision = evaluateReference(request(kind), stored(referenceKind), NONE);
 
     expect(decision).toEqual(isAllowed ? ACCEPT : rejected(FailureCode.ReferenceKindNotAllowed));
   });
@@ -260,7 +349,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       status: WagerTransactionStatus.Rejected,
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceMismatch),
     );
   });
@@ -271,7 +360,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       status: WagerTransactionStatus.Pending,
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceMismatch),
     );
   });
@@ -282,7 +371,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       money: Money.from({ amount: '25.00', currency: 'USD' }),
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceMismatch),
     );
   });
@@ -292,7 +381,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       money: Money.from({ amount: '25.00', currency: 'USD' }),
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, NONE)).toEqual(
       rejected(FailureCode.CurrencyMismatch),
     );
   });
@@ -300,7 +389,7 @@ describe('evaluateReference check order: immutable facts first, reference status
   it('a kind that is not allowed with another amount is a REFERENCE_KIND_NOT_ALLOWED', () => {
     const tx = request(WagerTransactionKind.Refund, { money: brl('1.00') });
 
-    expect(evaluateReference(tx, stored(WagerTransactionKind.Win), false)).toEqual(
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Win), NONE)).toEqual(
       rejected(FailureCode.ReferenceKindNotAllowed),
     );
   });
@@ -310,7 +399,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       status: WagerTransactionStatus.PendingReference,
     });
 
-    expect(evaluateReference(request(WagerTransactionKind.Rollback), reference, false)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Rollback), reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceKindNotAllowed),
     );
   });
@@ -319,7 +408,7 @@ describe('evaluateReference check order: immutable facts first, reference status
     const tx = request(WagerTransactionKind.Refund, { money: brl('30.00') });
     const reference = stored(WagerTransactionKind.Bet, { status: WagerTransactionStatus.Pending });
 
-    expect(evaluateReference(tx, reference, false)).toEqual(
+    expect(evaluateReference(tx, reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceAmountMismatch),
     );
   });
@@ -328,7 +417,7 @@ describe('evaluateReference check order: immutable facts first, reference status
     const tx = request(WagerTransactionKind.Rollback, { money: brl('30.00') });
     const reference = stored(WagerTransactionKind.Bet, { status: WagerTransactionStatus.Rejected });
 
-    expect(evaluateReference(tx, reference, false)).toEqual(
+    expect(evaluateReference(tx, reference, NONE)).toEqual(
       rejected(FailureCode.ReferenceAmountMismatch),
     );
   });
@@ -340,7 +429,7 @@ describe('evaluateReference check order: immutable facts first, reference status
         status: WagerTransactionStatus.PendingReference,
       });
 
-      expect(evaluateReference(request(kind), reference, true)).toEqual(WAIT);
+      expect(evaluateReference(request(kind), reference, REVERSED)).toEqual(WAIT);
     },
   );
 
@@ -349,7 +438,7 @@ describe('evaluateReference check order: immutable facts first, reference status
     (kind) => {
       const reference = stored(WagerTransactionKind.Bet, { roundId: 'round-other' });
 
-      expect(evaluateReference(request(kind), reference, true)).toEqual(
+      expect(evaluateReference(request(kind), reference, REVERSED)).toEqual(
         rejected(FailureCode.ReferenceMismatch),
       );
     },
@@ -358,16 +447,16 @@ describe('evaluateReference check order: immutable facts first, reference status
   it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
     'a %s over a reference of a kind not allowed that is already reversed is a REFERENCE_KIND_NOT_ALLOWED',
     (kind) => {
-      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Refund), true)).toEqual(
-        rejected(FailureCode.ReferenceKindNotAllowed),
-      );
+      expect(
+        evaluateReference(request(kind), stored(WagerTransactionKind.Refund), REVERSED),
+      ).toEqual(rejected(FailureCode.ReferenceKindNotAllowed));
     },
   );
 
   it('a reference that is not processed and already reversed is a REFERENCE_NOT_PROCESSED', () => {
     const reference = stored(WagerTransactionKind.Bet, { status: WagerTransactionStatus.Failed });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, true)).toEqual(
+    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, REVERSED)).toEqual(
       rejected(FailureCode.ReferenceNotProcessed),
     );
   });
@@ -378,7 +467,7 @@ describe('evaluateReference check order: immutable facts first, reference status
       referenceExternalTransactionId: 'transaction-1',
     });
 
-    expect(evaluateReference(self, self, false)).toEqual(
+    expect(evaluateReference(self, self, NONE)).toEqual(
       rejected(FailureCode.ReferenceKindNotAllowed),
     );
   });

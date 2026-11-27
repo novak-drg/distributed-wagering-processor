@@ -7,6 +7,7 @@ import { Migration20261126190200_create_wallet_ledger_entries } from '../../../m
 import { Migration20261126190300_create_messaging_tables } from '../../../migrations/Migration20261126190300_create_messaging_tables.ts';
 import { Migration20261127084945_create_system_ledger_entries } from '../../../migrations/Migration20261127084945_create_system_ledger_entries.ts';
 import { Migration20261127101345_pin_trigger_function_search_path } from '../../../migrations/Migration20261127101345_pin_trigger_function_search_path.ts';
+import { Migration20261127141848_index_settlement_references } from '../../../migrations/Migration20261127141848_index_settlement_references.ts';
 import { InboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
@@ -23,6 +24,7 @@ const MIGRATIONS = [
   Migration20261126190300_create_messaging_tables,
   Migration20261127084945_create_system_ledger_entries,
   Migration20261127101345_pin_trigger_function_search_path,
+  Migration20261127141848_index_settlement_references,
 ] as const;
 
 const MIGRATION_NAMES = MIGRATIONS.map((migration) => migration.name);
@@ -264,6 +266,16 @@ const MIGRATION_OBJECTS: Catalog[] = [
   },
   // Only settings of functions that already exist.
   { tables: [], columns: [], functions: [], triggers: [], indexes: [], constraints: [] },
+  {
+    tables: [],
+    columns: [],
+    functions: [],
+    triggers: [],
+    indexes: [
+      "CREATE INDEX wager_transactions_settlement_reference_idx ON public.wager_transactions USING btree (reference_transaction_id) WHERE (((kind)::text = ANY ((ARRAY['WIN'::character varying, 'LOSS'::character varying])::text[])) AND ((status)::text = 'PROCESSED'::text))",
+    ],
+    constraints: [],
+  },
 ];
 
 /** The catalog expected once the first `count` migrations are applied. */
@@ -357,7 +369,7 @@ describe('migrations', () => {
     expect(await db.orm.migrator.getPending()).toHaveLength(MIGRATIONS.length);
   });
 
-  it('up applies the six migrations in order and creates every table, function, trigger, index and constraint', async () => {
+  it('up applies the seven migrations in order and creates every table, function, trigger, index and constraint', async () => {
     const applied = await db.orm.migrator.up();
 
     expect(applied.map((migration) => migration.name)).toEqual(MIGRATION_NAMES);

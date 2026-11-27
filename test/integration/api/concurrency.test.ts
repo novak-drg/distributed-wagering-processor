@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import type { MikroORM } from '@mikro-orm/postgresql';
-import { createObserver } from '../wagering-application/support.ts';
+import { createObserver, expectWalletIntact } from '../wagering-application/support.ts';
 import {
   type ApiContext,
   type ApiResponse,
@@ -316,6 +316,115 @@ describe('section 13, item 3, over HTTP: distinct wallets in parallel', () => {
           balance: money('100.00'),
           version: 11,
         });
+      }
+    },
+    TIMEOUT_MS,
+  );
+});
+
+// ---- one round, two outcomes ---------------------------------------------------------------
+
+/** Rounds of each race below, each on a new wallet with a BET of 25.00 over 100.00. */
+const SAME_BET_ROUNDS = 5;
+
+async function creditCount(walletId: string): Promise<number> {
+  const [row] = await ctx.db.sql<{ count: number }>(
+    `SELECT count(*)::integer AS count FROM wallet_ledger_entries
+      WHERE wallet_id = ? AND direction = 'CREDIT'`,
+    [walletId],
+  );
+  return row?.count ?? -1;
+}
+
+/** A wallet of 100.00 with a processed BET of 25.00, and a submission builder over that BET. */
+async function placedBet(): Promise<{
+  wallet: WalletView;
+  over: (kind: string, amount: string) => Submission;
+}> {
+  const wallet = await openWalletViaApi(ctx, '100.00');
+  const placed = bet(ctx, wallet, '25.00');
+  expect((await submit(ctx, placed)).status).toBe(200);
+  return {
+    wallet,
+    over: (kind, amount) =>
+      bet(ctx, wallet, amount, {
+        kind,
+        referenceExternalTransactionId: placed.body.externalTransactionId,
+      }),
+  };
+}
+
+function outcome(response: ApiResponse): string {
+  return `${response.status} ${String(response.body.status)} ${String(response.body.failureCode)}`;
+}
+
+describe.each(['REFUND', 'ROLLBACK'])(
+  'a WIN and a %s of the same BET at the same time',
+  (reversal) => {
+    it(
+      `either settle or reverse the round, never both, on each of ${SAME_BET_ROUNDS} new wallets`,
+      async () => {
+        secretAmounts(ctx, '75.00', '115.00');
+        for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
+          const { wallet, over } = await placedBet();
+
+          const [win, reversed] = await raceOnLocks(
+            [wallet],
+            [over('WIN', '40.00'), over(reversal, '25.00')],
+            { waiting: 2, blockedByHolder: 1 },
+          );
+
+          const pair = [outcome(win as ApiResponse), outcome(reversed as ApiResponse)];
+          const winFirst = ['200 PROCESSED undefined', '422 REJECTED REFERENCE_ALREADY_SETTLED'];
+          const reversalFirst = [
+            '422 REJECTED REFERENCE_ALREADY_REVERSED',
+            '200 PROCESSED undefined',
+          ];
+          expect([winFirst, reversalFirst]).toContainEqual(pair);
+          const balance = pair[0] === winFirst[0] ? money('115.00') : money('100.00');
+          expect([win?.body.balance, reversed?.body.balance]).toEqual([balance, balance]);
+
+          // The opening and exactly one of the two credits.
+          expect(await creditCount(wallet.id)).toBe(2);
+          expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+            balance,
+            version: 3,
+          });
+          await expectWalletIntact(ctx.db, wallet.id);
+        }
+      },
+      TIMEOUT_MS,
+    );
+  },
+);
+
+describe('a REFUND and a ROLLBACK of the same BET at the same time', () => {
+  it(
+    `reverse the BET once, on each of ${SAME_BET_ROUNDS} new wallets`,
+    async () => {
+      for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
+        const { wallet, over } = await placedBet();
+
+        const responses = await raceOnLocks(
+          [wallet],
+          [over('REFUND', '25.00'), over('ROLLBACK', '25.00')],
+          { waiting: 2, blockedByHolder: 1 },
+        );
+
+        expect(responses.map(outcome).sort()).toEqual([
+          '200 PROCESSED undefined',
+          '422 REJECTED REFERENCE_ALREADY_REVERSED',
+        ]);
+        expect(responses.map((response) => response.body.balance)).toEqual([
+          money('100.00'),
+          money('100.00'),
+        ]);
+        expect(await creditCount(wallet.id)).toBe(2);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: money('100.00'),
+          version: 3,
+        });
+        await expectWalletIntact(ctx.db, wallet.id);
       }
     },
     TIMEOUT_MS,

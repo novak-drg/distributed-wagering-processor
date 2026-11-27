@@ -36,6 +36,7 @@ markSensitiveAmount(
   '5.00',
   '15.00',
   '75.00',
+  '110.00',
   '130.00',
   '135.00',
   '150.00',
@@ -671,6 +672,90 @@ describe('reference policy rejections keep the balance and record the code', () 
         await expectRejected(wallet, settlement, 'REFERENCE_ALREADY_REVERSED');
       },
     );
+  });
+
+  describe('REFERENCE_ALREADY_SETTLED', () => {
+    function reversalOf(
+      wallet: WalletRef,
+      kind: WagerTransactionKind,
+      reference: WagerTransaction,
+    ): SubmitWagerTransactionCommand {
+      return command(wallet, {
+        kind,
+        referenceExternalTransactionId: reference.externalTransactionId,
+      });
+    }
+
+    /** A BET of 25.00 over 100.00 and a 25.00 settlement of `kind` of it, both processed. */
+    async function settledBet(
+      wallet: WalletRef,
+      kind: WagerTransactionKind,
+    ): Promise<{ bet: WagerTransaction; settlement: WagerTransaction }> {
+      const bet = await apply(command(wallet));
+      const settlement = await apply(reversalOf(wallet, kind, bet));
+      expect(settlement.status).toBe(WagerTransactionStatus.Processed);
+      return { bet, settlement };
+    }
+
+    it.each([
+      [WagerTransactionKind.Refund, WagerTransactionKind.Win],
+      [WagerTransactionKind.Refund, WagerTransactionKind.Loss],
+      [WagerTransactionKind.Rollback, WagerTransactionKind.Win],
+    ])('a %s of a bet a %s already settled', async (kind, settledBy) => {
+      const wallet = await newWallet(db, '100.00');
+      const { bet } = await settledBet(wallet, settledBy);
+      const before = await walletState(db, wallet.id);
+
+      const reversal = await apply(reversalOf(wallet, kind, bet));
+
+      await expectRejected(wallet, reversal, 'REFERENCE_ALREADY_SETTLED');
+      expect(await walletState(db, wallet.id)).toEqual(before);
+    });
+
+    it.each([WagerTransactionKind.Refund, WagerTransactionKind.Rollback])(
+      'a %s of a bet whose WIN was rolled back is processed',
+      async (kind) => {
+        const wallet = await newWallet(db, '100.00');
+        const { bet, settlement: win } = await settledBet(wallet, WagerTransactionKind.Win);
+        const undone = await apply(reversalOf(wallet, WagerTransactionKind.Rollback, win));
+        expect(undone.status).toBe(WagerTransactionStatus.Processed);
+
+        const reversal = await apply(reversalOf(wallet, kind, bet));
+
+        expect(reversal.status).toBe(WagerTransactionStatus.Processed);
+        expect(reversal.referenceTransactionId).toBe(bet.id);
+        expect(await walletState(db, wallet.id)).toEqual({ balance: '100.00', version: 5 });
+        await expectWalletIntact(db, wallet.id);
+      },
+    );
+
+    it('a ROLLBACK of a bet a LOSS settled is processed: the LOSS moved nothing', async () => {
+      const wallet = await newWallet(db, '100.00');
+      const { bet } = await settledBet(wallet, WagerTransactionKind.Loss);
+
+      const rollback = await apply(reversalOf(wallet, WagerTransactionKind.Rollback, bet));
+
+      expect(rollback.status).toBe(WagerTransactionStatus.Processed);
+      expect(await walletState(db, wallet.id)).toEqual({ balance: '100.00', version: 3 });
+      await expectWalletIntact(db, wallet.id);
+    });
+
+    it('a second WIN of a settled bet is still processed', async () => {
+      const wallet = await newWallet(db, '100.00');
+      const { bet } = await settledBet(wallet, WagerTransactionKind.Win);
+
+      const second = await apply(
+        command(wallet, {
+          kind: WagerTransactionKind.Win,
+          money: brl('10.00'),
+          referenceExternalTransactionId: bet.externalTransactionId,
+        }),
+      );
+
+      expect(second.status).toBe(WagerTransactionStatus.Processed);
+      expect(await walletState(db, wallet.id)).toEqual({ balance: '110.00', version: 4 });
+      await expectWalletIntact(db, wallet.id);
+    });
   });
 });
 

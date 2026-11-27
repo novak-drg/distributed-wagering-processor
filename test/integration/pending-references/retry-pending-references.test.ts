@@ -37,7 +37,7 @@ import {
 } from './support.ts';
 
 // Balances and amounts these tests expect: no log line may hold them.
-markSensitiveAmount('75.00');
+markSensitiveAmount('75.00', '115.00');
 
 // The worker over the real repositories, with a fixed clock moved by hand to each nextAttemptAt:
 // nothing waits for the backoff to pass. Every test leaves no transaction waiting, because a pass
@@ -339,6 +339,63 @@ describe('a transaction waiting for its reference', () => {
         [refund.id, 'CREDIT'],
         [rollback.id, 'DEBIT'],
       ]);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it.each([
+    [WagerTransactionKind.Refund, 'ext-bet-4'],
+    [WagerTransactionKind.Rollback, 'ext-bet-6'],
+  ] as const)(
+    'rejects a %s whose BET a WIN settled meanwhile as REFERENCE_ALREADY_SETTLED',
+    async (kind, betId) => {
+      const { clock, arrivals, worker, metrics } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const waiting = await arrive(arrivals, reversal(wallet, kind, betId));
+      expect(waiting.status).toBe(WagerTransactionStatus.PendingReference);
+      clock.set(at(T0, 200));
+      const placed = await arrive(arrivals, bet(wallet, betId));
+      const win = await arrive(
+        arrivals,
+        command(wallet, {
+          kind: WagerTransactionKind.Win,
+          referenceExternalTransactionId: betId,
+          money: brl('40.00'),
+        }),
+      );
+      expect(win.status).toBe(WagerTransactionStatus.Processed);
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, rejected: 1 }));
+
+      expect(await storedTransaction(db, waiting.id)).toMatchObject({
+        status: 'REJECTED',
+        failureCode: FailureCode.ReferenceAlreadySettled,
+        referenceTransactionId: null,
+        observedBalance: '115.00',
+        attempts: 0,
+        nextAttemptAt: null,
+        processedAt: at(T0, 1_000).toISOString(),
+      });
+      const events = await eventsOf(db, waiting.id);
+      expect(events.map((event) => event.eventType)).toEqual([
+        'WagerTransactionPendingReference',
+        'WagerTransactionRejected',
+      ]);
+      expect(events[1]?.payload.data).toMatchObject({
+        transactionId: waiting.id,
+        failureCode: 'REFERENCE_ALREADY_SETTLED',
+        rejectedAt: at(T0, 1_000).toISOString(),
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [placed.id, 'DEBIT'],
+        [win.id, 'CREDIT'],
+      ]);
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'REJECTED' })).toBe(1);
       await expectReconciled(db, wallet.id);
     },
     TIMEOUT_MS,

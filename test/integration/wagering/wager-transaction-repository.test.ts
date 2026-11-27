@@ -826,6 +826,126 @@ describe('hasProcessedReversal', () => {
   });
 });
 
+describe('findUnreversedSettlements', () => {
+  const NONE = { win: false, loss: false };
+
+  /** A WIN or LOSS of `bet`, still PENDING, 10.00 like the BET. */
+  function settlementOf(
+    bet: WagerTransaction,
+    kind: WagerTransactionKind.Win | WagerTransactionKind.Loss,
+  ): WagerTransaction {
+    return newTransaction({ id: bet.walletId, playerId: bet.playerId }, kind, {
+      referenceExternalTransactionId: bet.externalTransactionId,
+    });
+  }
+
+  it('finds nothing while the BET has no settlement', async () => {
+    const bet = await storedBet(await newOwner());
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual(NONE);
+  });
+
+  it.each([
+    [WagerTransactionKind.Win, '100.00', { win: true, loss: false }],
+    [WagerTransactionKind.Loss, '90.00', { win: false, loss: true }],
+  ] as const)('finds a PROCESSED %s of the BET by its kind', async (kind, observed, expected) => {
+    const bet = await storedBet(await newOwner());
+    await store(processed(settlementOf(bet, kind), bet, observed));
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual(expected);
+  });
+
+  it('finds a WIN and a LOSS of the same BET together', async () => {
+    const bet = await storedBet(await newOwner());
+    await store(
+      processed(settlementOf(bet, WagerTransactionKind.Win), bet, '100.00'),
+      processed(settlementOf(bet, WagerTransactionKind.Loss), bet, '100.00'),
+    );
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual({ win: true, loss: true });
+  });
+
+  it('finds nothing while its settlements are only REJECTED or PENDING_REFERENCE', async () => {
+    const bet = await storedBet(await newOwner());
+    const rejected = settlementOf(bet, WagerTransactionKind.Win);
+    rejected.reject(FailureCode.ReferenceAlreadyReversed, brl('90.00'), DECIDED_AT);
+    const waiting = pendingReference(settlementOf(bet, WagerTransactionKind.Loss));
+    await store(rejected, waiting);
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual(NONE);
+  });
+
+  it('finds nothing once a PROCESSED ROLLBACK undid the only WIN', async () => {
+    const bet = await storedBet(await newOwner());
+    const win = processed(settlementOf(bet, WagerTransactionKind.Win), bet, '100.00');
+    await store(win);
+    await store(processed(reversalOf(win, WagerTransactionKind.Rollback), win, '90.00'));
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual(NONE);
+  });
+
+  it('still finds the WIN while its ROLLBACK is not PROCESSED', async () => {
+    const bet = await storedBet(await newOwner());
+    const win = processed(settlementOf(bet, WagerTransactionKind.Win), bet, '100.00');
+    await store(win);
+    const rollback = reversalOf(win, WagerTransactionKind.Rollback);
+    rollback.reject(FailureCode.ReversalInsufficientFunds, brl('100.00'), DECIDED_AT);
+    await store(rollback);
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual({
+      win: true,
+      loss: false,
+    });
+  });
+
+  it('still finds a WIN while one of two WINs was not rolled back', async () => {
+    const bet = await storedBet(await newOwner());
+    const first = processed(settlementOf(bet, WagerTransactionKind.Win), bet, '100.00');
+    const second = processed(settlementOf(bet, WagerTransactionKind.Win), bet, '110.00');
+    await store(first, second);
+    await store(processed(reversalOf(first, WagerTransactionKind.Rollback), first, '100.00'));
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual({
+      win: true,
+      loss: false,
+    });
+  });
+
+  it('finds nothing when only a reversal of the BET points at it', async () => {
+    const bet = await storedBet(await newOwner());
+    await store(processed(reversalOf(bet, WagerTransactionKind.Rollback), bet, '100.00'));
+
+    expect(await repository.findUnreversedSettlements(bet.id)).toEqual(NONE);
+  });
+
+  it('finds nothing for an id that was never stored', async () => {
+    expect(await repository.findUnreversedSettlements(newId())).toEqual(NONE);
+  });
+
+  // A malformed id reaching the uuid column would fail with 22P02; nothing found proves no query ran.
+  it.each(['not-a-uuid', '', '1234', '0192f298345e7e38af88e43f851a819d'])(
+    'finds nothing for the malformed id %p',
+    async (id) => {
+      expect(await repository.findUnreversedSettlements(id)).toEqual(NONE);
+    },
+  );
+
+  it('sees a settlement written earlier in the same transaction', async () => {
+    const bet = await storedBet(await newOwner());
+    const win = processed(settlementOf(bet, WagerTransactionKind.Win), bet, '100.00');
+
+    const seen = await db.runner.run(async () => {
+      const before = await repository.findUnreversedSettlements(bet.id);
+      await repository.insert(win);
+      const after = await repository.findUnreversedSettlements(bet.id);
+      await moveFor(win);
+      return [before, after];
+    });
+
+    expect(seen).toEqual([NONE, { win: true, loss: false }]);
+  });
+});
+
 describe('reads inside the transaction that wrote', () => {
   it('returns a transaction inserted earlier in the same run', async () => {
     const bet = newTransaction(await newOwner(), WagerTransactionKind.Bet);

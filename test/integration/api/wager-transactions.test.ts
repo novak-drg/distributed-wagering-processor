@@ -256,6 +256,174 @@ describe('POST /wagering/transactions: results', () => {
     expect(response.body.failureCode).toBe('REFERENCE_ALREADY_REVERSED');
   });
 
+  describe('a reversal of a BET a WIN or LOSS already settled', () => {
+    /** A BET of 25.00 over 100.00 and `settlement` of it, both answered 200. */
+    async function settledBet(
+      wallet: WalletView,
+      settlement: JsonBody,
+    ): Promise<{ placed: Submission; settled: JsonBody }> {
+      const placed = bet(ctx, wallet, '25.00');
+      expect((await submit(ctx, placed)).status).toBe(200);
+      const answer = await submit(
+        ctx,
+        bet(ctx, wallet, String((settlement.money as JsonBody).amount), {
+          ...settlement,
+          referenceExternalTransactionId: placed.body.externalTransactionId,
+        }),
+      );
+      expect([answer.status, answer.body.status]).toEqual([200, 'PROCESSED']);
+      return { placed, settled: answer.body };
+    }
+
+    function reversalOf(wallet: WalletView, kind: string, placed: Submission): Submission {
+      return bet(ctx, wallet, '25.00', {
+        kind,
+        referenceExternalTransactionId: placed.body.externalTransactionId,
+      });
+    }
+
+    async function ledgerOf(walletId: string): Promise<[string, string][]> {
+      const rows = await ctx.db.sql<{ direction: string; amount: string }>(
+        `SELECT direction, amount::text AS amount FROM wallet_ledger_entries
+          WHERE wallet_id = ? ORDER BY wallet_version`,
+        [walletId],
+      );
+      return rows.map((row) => [row.direction, row.amount]);
+    }
+
+    it.each([
+      ['REFUND', 'WIN', '40.00', '115.00'],
+      ['REFUND', 'LOSS', '25.00', '75.00'],
+      ['ROLLBACK', 'WIN', '40.00', '115.00'],
+    ])(
+      'rejects a %s after a %s with 422 REFERENCE_ALREADY_SETTLED, moving nothing',
+      async (kind, settledBy, amount, balance) => {
+        const wallet = await openWalletViaApi(ctx, '100.00');
+        const { placed } = await settledBet(wallet, { kind: settledBy, money: money(amount) });
+        secretAmounts(ctx, '75.00', balance);
+        const reversal = reversalOf(wallet, kind, placed);
+        const before = await rowCounts(ctx);
+
+        const response = await submit(ctx, reversal);
+
+        expect(response.status).toBe(422);
+        expect(response.body).toEqual({
+          transactionId: expect.any(String),
+          status: 'REJECTED',
+          failureCode: 'REFERENCE_ALREADY_SETTLED',
+          balance: money(balance),
+          idempotentReplay: false,
+        });
+        // One rejected transaction and its event; no balance, ledger or house movement.
+        expect(await rowCounts(ctx)).toEqual({
+          ...before,
+          wager_transactions: (before.wager_transactions ?? 0) + 1,
+          outbox_messages: (before.outbox_messages ?? 0) + 1,
+        });
+        const transactionId = String(response.body.transactionId);
+        const view = await ctx.api.get(`/wagering/transactions/${transactionId}`);
+        expect(view.body).toMatchObject({
+          kind,
+          status: 'REJECTED',
+          failureCode: 'REFERENCE_ALREADY_SETTLED',
+          referenceExternalTransactionId: placed.body.externalTransactionId,
+        });
+        expect(view.body).not.toContainKey('referenceTransactionId');
+        const events = await ctx.db.sql<{ event_type: string; failure_code: string }>(
+          `SELECT event_type, payload -> 'data' ->> 'failureCode' AS failure_code
+           FROM outbox_messages WHERE payload -> 'data' ->> 'transactionId' = ?`,
+          [transactionId],
+        );
+        expect(events).toEqual([
+          { event_type: 'WagerTransactionRejected', failure_code: 'REFERENCE_ALREADY_SETTLED' },
+        ]);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: money(balance),
+          version: settledBy === 'WIN' ? 3 : 2,
+        });
+        await expectReplay(reversal, response);
+      },
+    );
+
+    it.each(['REFUND', 'ROLLBACK'])(
+      'processes a %s once the WIN was rolled back, and the round nets to zero',
+      async (kind) => {
+        const wallet = await openWalletViaApi(ctx, '100.00');
+        const { placed, settled } = await settledBet(wallet, {
+          kind: 'WIN',
+          money: money('40.00'),
+        });
+        const win = await ctx.api.get(`/wagering/transactions/${String(settled.transactionId)}`);
+        const undone = await submit(
+          ctx,
+          bet(ctx, wallet, '40.00', {
+            kind: 'ROLLBACK',
+            referenceExternalTransactionId: win.body.externalTransactionId,
+          }),
+        );
+        expect([undone.status, undone.body.balance]).toEqual([200, money('75.00')]);
+
+        const response = await submit(ctx, reversalOf(wallet, kind, placed));
+
+        expect([response.status, response.body.status, response.body.balance]).toEqual([
+          200,
+          'PROCESSED',
+          money('100.00'),
+        ]);
+        expect(await ledgerOf(wallet.id)).toEqual([
+          ['CREDIT', '100.00'],
+          ['DEBIT', '25.00'],
+          ['CREDIT', '40.00'],
+          ['DEBIT', '40.00'],
+          ['CREDIT', '25.00'],
+        ]);
+        const reconciliation = await ctx.api.post(`/wallets/${wallet.id}/reconciliation`);
+        expect(reconciliation.body).toMatchObject({
+          consistent: true,
+          storedBalance: money('100.00'),
+        });
+      },
+    );
+
+    it('processes a ROLLBACK of the BET after a LOSS: the LOSS moved nothing', async () => {
+      const wallet = await openWalletViaApi(ctx, '100.00');
+      const { placed } = await settledBet(wallet, { kind: 'LOSS', money: money('25.00') });
+
+      const response = await submit(ctx, reversalOf(wallet, 'ROLLBACK', placed));
+
+      expect([response.status, response.body.status, response.body.balance]).toEqual([
+        200,
+        'PROCESSED',
+        money('100.00'),
+      ]);
+      expect(await ledgerOf(wallet.id)).toEqual([
+        ['CREDIT', '100.00'],
+        ['DEBIT', '25.00'],
+        ['CREDIT', '25.00'],
+      ]);
+    });
+
+    it('still processes a second WIN of the same BET', async () => {
+      const wallet = await openWalletViaApi(ctx, '100.00');
+      const { placed } = await settledBet(wallet, { kind: 'WIN', money: money('40.00') });
+      secretAmounts(ctx, '115.00', '125.00');
+
+      const second = await submit(
+        ctx,
+        bet(ctx, wallet, '10.00', {
+          kind: 'WIN',
+          referenceExternalTransactionId: placed.body.externalTransactionId,
+        }),
+      );
+
+      expect([second.status, second.body.status, second.body.balance]).toEqual([
+        200,
+        'PROCESSED',
+        money('125.00'),
+      ]);
+    });
+  });
+
   it('rejects a WIN past the largest balance with 422 BALANCE_LIMIT_EXCEEDED, moving nothing', async () => {
     const max = '99999999999999999.99';
     const wallet = await openWalletViaApi(ctx, max);

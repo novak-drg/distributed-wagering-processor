@@ -10,8 +10,9 @@ import { WagerTransactionPendingReference } from '../domain/events/wager-transac
 import { WagerTransactionProcessed } from '../domain/events/wager-transaction-processed.ts';
 import { WagerTransactionRejected } from '../domain/events/wager-transaction-rejected.ts';
 import { FailureCode } from '../domain/failure-code.ts';
-import { evaluateReference } from '../domain/reference-policy.ts';
+import { evaluateReference, NO_SETTLEMENTS } from '../domain/reference-policy.ts';
 import type { WagerTransaction } from '../domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
 import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
 
@@ -93,7 +94,13 @@ export class WagerTransactionSettlement {
         reference === undefined
           ? false
           : await this.transactions.hasProcessedReversal(reference.id);
-      const decision = evaluateReference(tx, reference, alreadyReversed);
+      // Only a REFUND or ROLLBACK of a BET is judged by them. Read under the wallet lock the caller
+      // holds, so a WIN or LOSS of the same BET is either committed already or decided after this.
+      const settlements =
+        reference?.kind === WagerTransactionKind.Bet && tx.requiresReference()
+          ? await this.transactions.findUnreversedSettlements(reference.id)
+          : NO_SETTLEMENTS;
+      const decision = evaluateReference(tx, reference, { alreadyReversed, settlements });
       if (decision.outcome === 'REJECT') {
         tx.reject(decision.failureCode, wallet.balance, now);
         return DECIDED;
