@@ -1,6 +1,6 @@
-import { safeErrorFields } from '../observability/logging/error-fields.ts';
 import type { ApplicationLogger } from '../shared/application-logger.ts';
 import { exponentialBackoffMs } from '../shared/backoff.ts';
+import { safeErrorFields } from '../shared/error-fields.ts';
 
 export type PassResult = 'BUSY' | 'IDLE';
 

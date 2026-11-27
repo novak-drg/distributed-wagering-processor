@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'bun:test';
+import { safeErrorFields } from './error-fields.ts';
 import {
   ConcurrentModificationError,
   InsufficientFundsError,
   PersistenceError,
   TransientFailureError,
-} from '../../shared/errors.ts';
-import { safeErrorFields } from './error-fields.ts';
+} from './errors.ts';
 
 const SECRET = 'secret-value-5150';
 

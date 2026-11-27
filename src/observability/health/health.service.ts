@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { safeErrorFields } from '../logging/error-fields.ts';
+import { safeErrorFields } from '../../shared/error-fields.ts';
 import { type AppLogger, LOGGER } from '../logging/logger.ts';
 
 /** Resolves when the dependency is reachable and rejects otherwise. */

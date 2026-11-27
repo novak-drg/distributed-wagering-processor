@@ -7,7 +7,6 @@ import {
 } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import { z } from 'zod';
-import { safeErrorFields } from '../observability/logging/error-fields.ts';
 import {
   CORRELATION_ID_HEADER,
   resolveCorrelationId,
@@ -17,6 +16,7 @@ import {
   getCorrelationId,
   runWithCorrelationId,
 } from '../observability/logging/request-context.ts';
+import { safeErrorFields } from '../shared/error-fields.ts';
 import {
   InvalidCommandError,
   TransientFailureError,

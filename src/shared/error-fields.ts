@@ -1,4 +1,4 @@
-import { PersistenceError, TransientFailureError } from '../../shared/errors.ts';
+import { PersistenceError, TransientFailureError } from './errors.ts';
 
 // A code worth logging is a short token: ours, a SQLSTATE, a Node code or an AWS SDK error code.
 const LOGGABLE_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
