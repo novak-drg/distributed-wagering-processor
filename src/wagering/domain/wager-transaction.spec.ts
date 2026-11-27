@@ -101,6 +101,15 @@ function pendingReferenceRefund(): WagerTransaction {
   return tx;
 }
 
+describe('WagerTransaction construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only create, createOpening and rehydrate build one
+      new WagerTransaction({ ...props(), status: WagerTransactionStatus.Pending, attempts: 0 });
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 describe('WagerTransaction.create', () => {
   it.each([
     [WagerTransactionKind.Bet, undefined],

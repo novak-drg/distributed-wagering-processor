@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { Decimal } from 'decimal.js';
 import { CurrencyMismatchError, DomainError, InvalidMoneyError } from './errors.ts';
 import { Money, type MoneyProps } from './money.ts';
 
@@ -28,6 +29,15 @@ function failureOf(action: () => unknown): Error {
 function fromUntyped(input: unknown): Money {
   return Money.from(input as MoneyProps);
 }
+
+describe('Money construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only from, zero and max build one
+      new Money(new Decimal('1.00'), 'BRL');
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
 
 describe('Money.from', () => {
   it('keeps the scale of 2 in the output, trailing zeros included', () => {

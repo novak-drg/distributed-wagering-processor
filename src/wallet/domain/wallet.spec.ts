@@ -59,6 +59,15 @@ function snapshot(wallet: Wallet) {
   };
 }
 
+describe('Wallet construction', () => {
+  it('is built only through its factories, because the constructor is private', () => {
+    const construct = () =>
+      // @ts-expect-error the constructor is private, so only open and rehydrate build one
+      new Wallet('wallet-1', 'player-1', 'BRL', brl('1.00'), 0, openedAt, openedAt);
+    expect(construct).toBeInstanceOf(Function);
+  });
+});
+
 describe('Wallet.open', () => {
   it('opens with a zero balance at version 1 and returns no ledger entry', () => {
     const { wallet, openingEntry } = Wallet.open({
