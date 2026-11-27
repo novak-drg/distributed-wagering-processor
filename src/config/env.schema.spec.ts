@@ -124,6 +124,41 @@ describe('loadConfig', () => {
     }
   });
 
+  it('turns tracing off when the OTLP endpoint is absent or empty', () => {
+    expect(loadConfig(validEnv).tracing).toEqual({ enabled: false });
+    expect(loadConfig({ ...validEnv, OTEL_EXPORTER_OTLP_ENDPOINT: '' }).tracing).toEqual({
+      enabled: false,
+    });
+  });
+
+  it('turns tracing on with the OTLP endpoint, without a trailing slash', () => {
+    for (const endpoint of [
+      'http://otel-collector:4318',
+      'http://otel-collector:4318/',
+      'http://otel-collector:4318//',
+    ]) {
+      expect(loadConfig({ ...validEnv, OTEL_EXPORTER_OTLP_ENDPOINT: endpoint }).tracing).toEqual({
+        enabled: true,
+        otlpEndpoint: 'http://otel-collector:4318',
+      });
+    }
+    expect(
+      loadConfig({ ...validEnv, OTEL_EXPORTER_OTLP_ENDPOINT: 'https://collector.local/otlp/' })
+        .tracing,
+    ).toEqual({ enabled: true, otlpEndpoint: 'https://collector.local/otlp' });
+  });
+
+  it('refuses an OTLP endpoint that is not an http(s) URL, without printing it', () => {
+    for (const endpoint of ['not a url secret-token', 'otel-collector:4318', 'ftp://collector']) {
+      const error = failureOf({ ...validEnv, OTEL_EXPORTER_OTLP_ENDPOINT: endpoint });
+
+      expect(error.problems).toEqual([
+        'OTEL_EXPORTER_OTLP_ENDPOINT: must be empty or an http(s) URL',
+      ]);
+      expect(error.message).not.toContain(endpoint);
+    }
+  });
+
   it('rejects empty strings and out-of-range ports', () => {
     const error = failureOf({ ...validEnv, SERVICE_NAME: '', DATABASE_PORT: '70000' });
     expect(error.message).toContain('SERVICE_NAME: must not be empty');

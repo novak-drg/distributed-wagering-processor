@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { IsolationLevel } from '@mikro-orm/core';
 import { type EntityManager, MikroORM } from '@mikro-orm/postgresql';
 import { Inject, Injectable } from '@nestjs/common';
-import { TransientFailureError } from '../shared/errors.ts';
+import { SpanKind, SpanStatusCode, type Tracer, trace } from '@opentelemetry/api';
+import { PersistenceError, TransientFailureError } from '../shared/errors.ts';
 import type { TransactionRunner } from '../shared/transaction-runner.ts';
 import {
   NestedTransactionError,
@@ -22,6 +23,9 @@ export interface TransactionRunnerOptions {
 }
 
 export const TRANSACTION_RUNNER_OPTIONS = Symbol('TransactionRunnerOptions');
+
+/** Looked up on every use, so a registration made after this module loaded is the one used. */
+const tracer = (): Tracer => trace.getTracer('wagering.database');
 
 /**
  * A wallet lock is only held for the few milliseconds of one operation, so 5 s of waiting means
@@ -81,6 +85,25 @@ export class MikroOrmTransactionRunner implements TransactionRunner {
     if (this.activeContext() !== undefined) {
       throw new NestedTransactionError();
     }
+    // Only inside a trace: the workers' idle passes would otherwise start a trace each.
+    if (trace.getActiveSpan() === undefined) {
+      return this.transaction(work);
+    }
+    // Ends after COMMIT or the failure, so its duration is the whole transaction's.
+    return tracer().startActiveSpan('db transaction', { kind: SpanKind.INTERNAL }, async (span) => {
+      try {
+        return await this.transaction(work);
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        span.setAttribute('error.type', errorType(error));
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  private async transaction<T>(work: () => Promise<T>): Promise<T> {
     try {
       // READ COMMITTED explicitly: after waiting for a row lock, SELECT ... FOR UPDATE re-reads the
       // committed row instead of failing with a serialization error as REPEATABLE READ would.
@@ -140,4 +163,18 @@ function translateRunError(error: unknown): unknown {
     return new TransientFailureError(transient.reason, transient.code);
   }
   return toPersistenceError(error);
+}
+
+const ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/** What left `run` as a code: the transient reason, the SQLSTATE or the name; never the message. */
+function errorType(error: unknown): string {
+  if (error instanceof TransientFailureError) {
+    return error.reason;
+  }
+  if (error instanceof PersistenceError) {
+    return error.code;
+  }
+  const name = error instanceof Error ? error.name : undefined;
+  return name !== undefined && ERROR_NAME.test(name) ? name : 'Error';
 }

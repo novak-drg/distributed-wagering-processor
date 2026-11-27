@@ -5,10 +5,12 @@ import { loadConfig } from './config/env.schema.ts';
 import { createLogger } from './observability/logging/logger.ts';
 import { NestLogger } from './observability/logging/nest-logger.ts';
 import { logStartupFailure } from './observability/logging/startup-failure.ts';
+import { startTracing } from './observability/tracing/tracing.ts';
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig(process.env);
   const logger = createLogger(config);
+  await startTracing(config, logger);
 
   const app = await NestFactory.create(AppModule.forRoot(config), {
     logger: new NestLogger(logger),

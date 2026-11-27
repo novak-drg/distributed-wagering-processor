@@ -9,6 +9,7 @@ import { ConfigError, loadConfig } from '../config/env.schema.ts';
 import { validate } from '../http/validation.ts';
 import { QueueUrls } from '../messaging/sqs/queue-urls.ts';
 import { createSqsClient, SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
+import { startTracing, stopTracing } from '../observability/tracing/tracing.ts';
 import { safeErrorFields } from '../shared/error-fields.ts';
 import { kindRequiresReference } from '../wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../wagering/domain/wager-transaction-kind.ts';
@@ -214,6 +215,8 @@ async function main(): Promise<void> {
     assertValidMessage(message);
     // On the host this needs the .env file, as the setup script does.
     const config = loadConfig(process.env);
+    // With tracing on, the send starts the trace that the consumer continues.
+    await startTracing(config);
     client = createSqsClient(config);
     const queueUrl = await new QueueUrls(client).urlOf(config.sqs.wagerQueueName);
     const correlationId = randomUUID();
@@ -238,6 +241,8 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   } finally {
     client?.destroy();
+    // Flushes the send's span before the process ends; does nothing without tracing.
+    await stopTracing();
   }
 }
 

@@ -8,6 +8,7 @@ import { WagerTransactionRecord } from '../wagering/infrastructure/persistence/w
 import { SystemLedgerEntryRecord } from '../wallet/infrastructure/persistence/system-ledger-entry.record.ts';
 import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';
 import { WalletLedgerEntryRecord } from '../wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
+import { traceConnection } from './query-tracing.ts';
 import { TimeoutClosingClient } from './timeout-closing-client.ts';
 
 // Absolute so the runner finds the folder regardless of the process working directory.
@@ -63,6 +64,8 @@ export function buildMikroOrmOptions(config: AppConfig, overrides: MikroOrmOptio
       keepAlive: true,
       keepAliveInitialDelayMillis: KEEPALIVE_INITIAL_DELAY_MS,
     },
+    // A span per statement, inside a trace; without tracing the connections are left as they are.
+    ...(config.tracing.enabled ? { onCreateConnection: traceConnection } : {}),
     entities: [
       WalletRecord,
       WalletLedgerEntryRecord,

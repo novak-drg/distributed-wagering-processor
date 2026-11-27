@@ -15,6 +15,8 @@ interface Layer {
   allowedPackages: string[];
   /** Packages that only the layer's spec files may import, besides the test runner. */
   specPackages?: string[];
+  /** Single files that only the layer's spec files may import. */
+  specFiles?: string[];
   /** A file that must exist in the layer, so a moved or emptied layer cannot pass unnoticed. */
   anchor: string;
 }
@@ -24,6 +26,13 @@ const PURE_PACKAGES = ['decimal.js'];
 
 /** Spec files may always import the test runner. */
 const TEST_PACKAGE = 'bun:test';
+
+/**
+ * What the spec files of an instrumented layer use to record spans: the tracing registration of
+ * the application and the SDK's in-memory exporter. The code itself uses the API only.
+ */
+const TRACING_SPEC_FILES = [join(SRC, 'observability', 'tracing', 'tracing-sdk.ts')];
+const TRACING_SPEC_PACKAGES = ['@opentelemetry/sdk-trace'];
 
 /** The ORM records that `src/database/mikro-orm.config.ts` registers. */
 const ORM_RECORD_FILES = [
@@ -125,7 +134,10 @@ const LAYERS: Layer[] = [
     // The ORM config registers every record, so it is the one place that may name them.
     allowedFiles: ORM_RECORD_FILES,
     // pg is the driver under MikroORM: its pool takes the client class the database code gives it.
-    allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:', 'pg'],
+    // The tracing API only, never the SDK: the spans of the transactions and their statements.
+    allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:', 'pg', '@opentelemetry/api'],
+    specPackages: TRACING_SPEC_PACKAGES,
+    specFiles: TRACING_SPEC_FILES,
     anchor: join(SRC, 'database', 'mikro-orm.config.ts'),
   },
   {
@@ -219,7 +231,10 @@ const LAYERS: Layer[] = [
       join(SRC, 'messaging', 'domain'),
     ],
     allowedFiles: [],
-    allowedPackages: ['@aws-sdk/client-sqs', '@nestjs/', 'node:'],
+    // The tracing API only, never the SDK: the spans of the queue calls and of each message.
+    allowedPackages: ['@aws-sdk/client-sqs', '@nestjs/', 'node:', '@opentelemetry/api'],
+    specPackages: TRACING_SPEC_PACKAGES,
+    specFiles: TRACING_SPEC_FILES,
     anchor: join(SRC, 'messaging', 'sqs', 'sqs-queue-consumer.ts'),
   },
   {
@@ -296,18 +311,19 @@ function matchesPackage(entry: string, specifier: string): boolean {
 function findViolations(layer: Layer, file: string, source: string): string[] {
   const shown = relative(SRC, file).split(sep).join('/');
   const violations: string[] = [];
+  const isSpec = file.endsWith('.spec.ts');
 
   for (const specifier of extractSpecifiers(source)) {
     if (specifier.startsWith('.')) {
       const target = resolve(dirname(file), specifier);
       const allowed =
         layer.allowedDirs.some((dir) => isInside(dir, target)) ||
-        layer.allowedFiles.includes(target);
+        layer.allowedFiles.includes(target) ||
+        (isSpec && (layer.specFiles ?? []).includes(target));
       if (!allowed) {
         violations.push(`${shown}: "${specifier}" is outside what ${layer.name} may import`);
       }
     } else {
-      const isSpec = file.endsWith('.spec.ts');
       const allowed =
         layer.allowedPackages.some((entry) => matchesPackage(entry, specifier)) ||
         (isSpec && specifier === TEST_PACKAGE) ||
@@ -565,10 +581,11 @@ describe('findViolations for persistence and database', () => {
     expect(findViolations(database, databaseFile, source)).toHaveLength(1);
   });
 
-  it('lets database import the ORM, pg, node built-ins, config, logging and the registered records', () => {
+  it('lets database import the ORM, pg, the tracing API, node built-ins, config, logging and the registered records', () => {
     const source = [
       `import { MikroORM } from '@mikro-orm/postgresql';`,
       `import { Client } from 'pg';`,
+      `import { trace } from '@opentelemetry/api';`,
       `import { Module } from '@nestjs/common';`,
       `import { fileURLToPath } from 'node:url';`,
       `import { env } from '../config/env.schema.ts';`,
@@ -584,9 +601,25 @@ describe('findViolations for persistence and database', () => {
     const source = [
       `import { m } from '../wallet/infrastructure/persistence/wallet.mapper.ts';`,
       `import pino from 'pino';`,
+      `import { TracerProvider } from '@opentelemetry/sdk-trace';`,
     ].join('\n');
 
+    expect(findViolations(database, databaseFile, source)).toHaveLength(3);
+  });
+
+  it('lets only the spec files of database and messaging/sqs record spans with the SDK', () => {
+    const source = [
+      `import { registerTracing } from '../observability/tracing/tracing-sdk.ts';`,
+      `import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';`,
+    ].join('\n');
+    const sqs = LAYERS.find((candidate) => candidate.name === 'messaging/sqs') as Layer;
+    const sqsSource = source.replace('../observability', '../../observability');
+
+    expect(findViolations(database, join(SRC, 'database', 'x.spec.ts'), source)).toEqual([]);
     expect(findViolations(database, databaseFile, source)).toHaveLength(2);
+    expect(findViolations(sqs, join(SRC, 'messaging', 'sqs', 'x.spec.ts'), sqsSource)).toEqual([]);
+    expect(findViolations(sqs, join(SRC, 'messaging', 'sqs', 'x.ts'), sqsSource)).toHaveLength(2);
+    expect(findViolations(wallet, join(walletDir, 'x.spec.ts'), source)).toHaveLength(2);
   });
 
   it('catches a violation added to the text of a real persistence file', () => {
@@ -762,10 +795,11 @@ describe('findViolations for application and http', () => {
     ).toHaveLength(7);
   });
 
-  it('lets messaging/sqs import the SQS SDK, Nest, node, config, logging and messaging', () => {
+  it('lets messaging/sqs import the SQS SDK, the tracing API, Nest, node, config, logging and messaging', () => {
     const messagingSqsFile = join(SRC, 'messaging', 'sqs', 'x.ts');
     const allowed = [
       `import { SQSClient } from '@aws-sdk/client-sqs';`,
+      `import { trace } from '@opentelemetry/api';`,
       `import { Global, Module } from '@nestjs/common';`,
       `import { randomUUID } from 'node:crypto';`,
       `import { APP_CONFIG } from '../../config/config.module.ts';`,
@@ -783,10 +817,26 @@ describe('findViolations for application and http', () => {
       `import { HealthService } from '../../observability/health/health.service.ts';`,
       `import { z } from 'zod';`,
       `import pino from 'pino';`,
+      `import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';`,
     ].join('\n');
 
     expect(findViolations(layer('messaging/sqs'), messagingSqsFile, allowed)).toEqual([]);
-    expect(findViolations(layer('messaging/sqs'), messagingSqsFile, forbidden)).toHaveLength(7);
+    expect(findViolations(layer('messaging/sqs'), messagingSqsFile, forbidden)).toHaveLength(8);
+  });
+
+  it('keeps OpenTelemetry out of the domains, the applications, shared and the other layers', () => {
+    const source = [
+      `import { trace } from '@opentelemetry/api';`,
+      `import { TracerProvider } from '@opentelemetry/sdk-trace';`,
+    ].join('\n');
+    const withoutTracing = LAYERS.filter(
+      (candidate) => candidate.name !== 'database' && candidate.name !== 'messaging/sqs',
+    );
+
+    expect(withoutTracing.map((candidate) => candidate.name)).toContain('wagering/application');
+    for (const candidate of withoutTracing) {
+      expect(findViolations(candidate, join(candidate.dir, 'x.ts'), source)).toHaveLength(2);
+    }
   });
 
   it('lets wagering/messaging import its application, messaging ports and two HTTP files', () => {
