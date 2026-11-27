@@ -39,7 +39,8 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Transações decididas por segundo",
+      "title": "Transações por segundo",
+      "description": "Transações decididas por segundo, somadas entre as instâncias.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1073,6 +1074,7 @@
       "id": 19,
       "type": "stat",
       "title": "Instâncias raspadas",
+      "description": "Instâncias da aplicação que o Prometheus raspou com sucesso. A demonstração roda 3 réplicas (app, app-2 e app-3): amarelo abaixo de 3, vermelho abaixo de 1.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1106,8 +1108,12 @@
                 "value": null
               },
               {
-                "color": "green",
+                "color": "yellow",
                 "value": 1
+              },
+              {
+                "color": "green",
+                "value": 3
               }
             ]
           },

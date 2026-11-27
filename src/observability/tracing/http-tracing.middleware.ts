@@ -38,6 +38,17 @@ export function isUntracedPath(path: string): boolean {
 /** Express sets `route` once a route matched; its `path` is the route template, without ids. */
 type RoutedRequest = HttpRequest & { route?: { path?: unknown } };
 
+// A template that is a wildcard alone (`/{*all}`, `/*path`, `*`, `(.*)`) is the mount of a
+// middleware for every path, such as MikroORM's request context: Express leaves it in `route`
+// when no route of the application matched.
+const CATCH_ALL = /^\/?(?:\*\w*|\{\*\w*\}|\(\.\*\))$/;
+
+/** The route template the request matched, if a route of the application did. */
+export function matchedRoute(req: RoutedRequest): string | undefined {
+  const path = req.route?.path;
+  return typeof path === 'string' && !CATCH_ALL.test(path) ? path : undefined;
+}
+
 /**
  * One SERVER span per request, continuing the caller's W3C traceparent. Named after the route
  * template on finish; the path itself (which carries ids) is not recorded.
@@ -69,7 +80,7 @@ export class HttpTracingMiddleware implements NestMiddleware {
         return;
       }
       ended = true;
-      const route = typeof req.route?.path === 'string' ? req.route.path : undefined;
+      const route = matchedRoute(req);
       if (route !== undefined) {
         span.setAttribute('http.route', route);
         span.updateName(`${method} ${route}`);

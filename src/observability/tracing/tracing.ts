@@ -6,6 +6,12 @@ export interface TracingHandle {
   shutdown(): Promise<void>;
 }
 
+/**
+ * The longest the stop waits for the last export. The exporter's own timeout does not cover a
+ * connection that never opens (a collector that drops packets), which stays pending for ~20 s.
+ */
+export const STOP_TRACING_TIMEOUT_MS = 2_000;
+
 let current: TracingHandle | undefined;
 
 /**
@@ -33,9 +39,40 @@ export async function startTracing(
   return true;
 }
 
-/** Flushes what is still buffered (bounded by the export timeout) and unregisters; never throws. */
-export async function stopTracing(): Promise<void> {
+/**
+ * Flushes what is still buffered and unregisters, waiting at most STOP_TRACING_TIMEOUT_MS; never
+ * throws. A no-op when tracing never started.
+ */
+export async function stopTracing(logger?: Pick<ApplicationLogger, 'warn'>): Promise<void> {
   const handle = current;
   current = undefined;
-  await handle?.shutdown().catch(() => undefined);
+  if (handle !== undefined) {
+    await shutdownWithin(handle, STOP_TRACING_TIMEOUT_MS, logger);
+  }
+}
+
+/**
+ * The handle's shutdown, given up after `timeoutMs` with a warning: the export may still be pending
+ * then, so the caller is expected to exit. Never throws; the timer is cleared either way.
+ */
+export async function shutdownWithin(
+  handle: TracingHandle,
+  timeoutMs: number,
+  logger?: Pick<ApplicationLogger, 'warn'>,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<true>((resolve) => {
+    timer = setTimeout(() => resolve(true), timeoutMs);
+  });
+  const finished = handle.shutdown().then(
+    () => false as const,
+    () => false as const,
+  );
+  try {
+    if (await Promise.race([finished, timedOut])) {
+      logger?.warn({ reason: 'timeout' }, 'tracing stop timed out');
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -24,8 +24,8 @@
     "setup": "bun run db:migrate && bun run sqs:bootstrap",
     "infra:up": "docker compose up -d --wait postgres sqs",
     "infra:down": "docker compose down -v",
-    "observability:up": "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability up -d --build --wait",
-    "observability:down": "docker compose --profile observability down",
+    "observability:up": "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability --profile replicas up -d --build --wait",
+    "observability:down": "docker compose --profile observability --profile replicas down",
     "observability:check": "bun run src/tools/check-observability.ts"
   },
   "dependencies": {

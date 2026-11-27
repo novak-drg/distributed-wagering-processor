@@ -5,7 +5,7 @@ import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace';
 import { HttpLoggingMiddleware, type HttpRequest } from '../logging/http-logging.middleware.ts';
 import { createLogger } from '../logging/logger.ts';
-import { HttpTracingMiddleware, isUntracedPath } from './http-tracing.middleware.ts';
+import { HttpTracingMiddleware, isUntracedPath, matchedRoute } from './http-tracing.middleware.ts';
 import { registerTracing } from './tracing-sdk.ts';
 
 const TRACE_ID = '0af7651916cd43dd8448eb211c80319c';
@@ -25,8 +25,19 @@ function fakeResponse(): FakeResponse {
 
 type FakeRequest = HttpRequest & { route?: { path?: unknown } };
 
-function fakeRequest(method: string, path: string, headers: Record<string, string> = {}) {
-  return { method, url: path, originalUrl: path, headers } as unknown as FakeRequest;
+function fakeRequest(
+  method: string,
+  path: string,
+  headers: Record<string, string> = {},
+  route?: string,
+) {
+  return {
+    method,
+    url: path,
+    originalUrl: path,
+    headers,
+    ...(route === undefined ? {} : { route: { path: route } }),
+  } as unknown as FakeRequest;
 }
 
 /** The response ends as Express ends it: the route matched, then 'finish'. */
@@ -61,6 +72,32 @@ describe('isUntracedPath', () => {
     ['', false],
   ] as const)('%p is untraced: %p', (path, expected) => {
     expect(isUntracedPath(path)).toBe(expected);
+  });
+});
+
+describe('matchedRoute', () => {
+  it.each([
+    ['/wallets/:walletId', '/wallets/:walletId'],
+    ['/wagering/transactions', '/wagering/transactions'],
+    ['/files/{*path}', '/files/{*path}'],
+    ['/', '/'],
+    ['/{*all}', undefined],
+    ['{*all}', undefined],
+    ['/{*path}', undefined],
+    ['/*splat', undefined],
+    ['*', undefined],
+    ['/*', undefined],
+    ['(.*)', undefined],
+    ['/(.*)', undefined],
+  ] as const)('%p gives %p', (path, expected) => {
+    expect(matchedRoute(fakeRequest('GET', '/x', {}, path))).toBe(expected);
+  });
+
+  it('gives nothing without a route or with a route without a text path', () => {
+    expect(matchedRoute(fakeRequest('GET', '/x'))).toBeUndefined();
+    const req = fakeRequest('GET', '/x');
+    req.route = { path: /x/ };
+    expect(matchedRoute(req)).toBeUndefined();
   });
 });
 
@@ -150,6 +187,40 @@ describe('HttpTracingMiddleware', () => {
     expect(span?.attributes['http.route']).toBeUndefined();
     expect(span?.attributes['http.response.status_code']).toBe(404);
     expect(span?.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('keeps only the method when the route left is the catch-all of a middleware', () => {
+    // As Express leaves it when no route matched: the mount of MikroORM's request context.
+    for (const [method, mount] of [
+      ['GET', '/{*all}'],
+      ['DELETE', '/{*path}'],
+      ['BREW', '*'],
+    ] as const) {
+      const req = fakeRequest(method, `/nowhere/${WALLET_ID}?x=1`);
+      req.route = { path: mount };
+      const res = fakeResponse();
+      middleware.use(req, res, () => undefined);
+      finish(res, 404);
+    }
+
+    const spans = exporter.getFinishedSpans();
+    expect(spans.map((span) => span.name)).toEqual(['GET', 'DELETE', '_OTHER']);
+    for (const span of spans) {
+      expect(span.attributes['http.route']).toBeUndefined();
+      expect(span.attributes['http.response.status_code']).toBe(404);
+    }
+  });
+
+  it('names the span after the route that matched after the catch-all', () => {
+    const req = fakeRequest('GET', `/wallets/${WALLET_ID}`);
+    req.route = { path: '/{*all}' };
+    const res = fakeResponse();
+
+    middleware.use(req, res, () => undefined);
+    req.route = { path: '/wallets/:walletId' };
+    finish(res, 200);
+
+    expect(exporter.getFinishedSpans()[0]?.name).toBe('GET /wallets/:walletId');
   });
 
   it('records a server error as ERROR, a client error not', () => {

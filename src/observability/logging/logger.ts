@@ -23,6 +23,29 @@ function tracedFields(): Record<string, string> {
   return { ...fields, traceId: spanContext.traceId, spanId: spanContext.spanId };
 }
 
+let stdout: ReturnType<typeof pino.destination> | undefined;
+
+/**
+ * The stdout destination shared by every logger made without one: asynchronous, so a log line
+ * never blocks the event loop; flushLogs() writes out what it still holds.
+ */
+function stdoutDestination(): ReturnType<typeof pino.destination> {
+  stdout ??= pino.destination({ fd: 1, sync: false });
+  return stdout;
+}
+
+/**
+ * Writes what the stdout destination still holds, synchronously: for the moment right before the
+ * process exits. Never throws.
+ */
+export function flushLogs(): void {
+  try {
+    stdout?.flushSync();
+  } catch {
+    // Nothing more can be written (stdout closed).
+  }
+}
+
 /** Tracing is optional, so callers that pass only the level and the service name log without it. */
 export function createLogger(
   config: Pick<AppConfig, 'logLevel' | 'serviceName'> & Partial<Pick<AppConfig, 'tracing'>>,
@@ -39,6 +62,6 @@ export function createLogger(
       },
       mixin: config.tracing?.enabled === true ? tracedFields : correlationFields,
     },
-    destination,
+    destination ?? stdoutDestination(),
   );
 }

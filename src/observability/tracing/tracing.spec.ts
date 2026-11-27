@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, jest } from 'bun:test';
 import {
   context,
   type ProxyTracerProvider,
@@ -8,7 +8,7 @@ import {
 } from '@opentelemetry/api';
 import { InMemorySpanExporter, TracerProvider } from '@opentelemetry/sdk-trace';
 import type { LogFields } from '../../shared/application-logger.ts';
-import { startTracing, stopTracing } from './tracing.ts';
+import { STOP_TRACING_TIMEOUT_MS, shutdownWithin, startTracing, stopTracing } from './tracing.ts';
 import { registerTracing } from './tracing-sdk.ts';
 
 /** The span inside a startActiveSpan, as the instrumented code would see it. */
@@ -70,6 +70,59 @@ describe('startTracing', () => {
 
   it('stops without throwing when tracing never started', async () => {
     await expect(stopTracing()).resolves.toBeUndefined();
+  });
+});
+
+describe('shutdownWithin', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  /** Lets the promise callbacks queued by a timer run. */
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 5; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  it('gives up on a shutdown that never settles at the deadline, with a warning', async () => {
+    jest.useFakeTimers();
+    const { lines, logger } = recordingLogger();
+    let returned = false;
+
+    const stopping = shutdownWithin(
+      { shutdown: () => new Promise<void>(() => undefined) },
+      STOP_TRACING_TIMEOUT_MS,
+      logger,
+    ).then(() => {
+      returned = true;
+    });
+    jest.advanceTimersByTime(STOP_TRACING_TIMEOUT_MS - 1);
+    await settle();
+    expect(returned).toBe(false);
+    expect(lines).toEqual([]);
+
+    jest.advanceTimersByTime(1);
+    await stopping;
+
+    expect(STOP_TRACING_TIMEOUT_MS).toBe(2_000);
+    expect(lines).toEqual([{ fields: { reason: 'timeout' }, message: 'tracing stop timed out' }]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('returns as soon as the shutdown settles, without a warning and without a timer left', async () => {
+    jest.useFakeTimers();
+    const { lines, logger } = recordingLogger();
+
+    for (const shutdown of [
+      () => Promise.resolve(),
+      () => Promise.reject(new Error('export failed: player-secret')),
+    ]) {
+      await shutdownWithin({ shutdown }, STOP_TRACING_TIMEOUT_MS, logger);
+      expect(jest.getTimerCount()).toBe(0);
+    }
+
+    expect(lines).toEqual([]);
   });
 });
 

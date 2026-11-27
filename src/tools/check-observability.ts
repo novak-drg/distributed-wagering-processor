@@ -2,22 +2,31 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 
 // End-to-end check of the observability profile, run after `bun run observability:up`: Grafana and
-// its data sources are up, a request sent with a known trace context shows up as a trace in Tempo
-// without the player or the amount in it, and every query of the provisioned dashboard answers.
+// its data sources are up, every Prometheus target is up, a request and a queue message sent with
+// a known trace context show up as traces in Tempo, these and the outbox publications without the
+// player or the amount in them, and every query of the provisioned dashboard answers.
 // It only talks HTTP to the published ports and imports nothing from the application.
 
 const USAGE = `bun run observability:check [-- --token <jwt>] [--skip-app]
   --token <jwt>  bearer token for the API, when authentication is on
-  --skip-app     check only Grafana and the dashboard (no traffic, no trace)
-Ports come from GRAFANA_HOST_PORT (3300) and APP_HOST_PORT (3000).`;
+  --skip-app     check only Grafana, the scrape targets and the dashboard (no traffic, no trace)
+Ports come from GRAFANA_HOST_PORT (3300), APP_HOST_PORT (3000) and SQS_HOST_PORT (4566).`;
 
 const GRAFANA = `http://127.0.0.1:${process.env.GRAFANA_HOST_PORT ?? '3300'}`;
 const APP = `http://127.0.0.1:${process.env.APP_HOST_PORT ?? '3000'}`;
+const SQS = `http://127.0.0.1:${process.env.SQS_HOST_PORT ?? '4566'}`;
 const GRAFANA_AUTHORIZATION = `Basic ${Buffer.from('admin:admin').toString('base64')}`;
 
+// The queue names of docker-compose.yml.
+const WAGER_QUEUE = 'wager-transactions.fifo';
+const EVENTS_QUEUE = 'wager-events.fifo';
+
 const STARTUP_DEADLINE_MS = 60_000;
+const TARGETS_DEADLINE_MS = 30_000;
 const TRACE_DEADLINE_MS = 30_000;
 const VALUES_DEADLINE_MS = 60_000;
+/** How many outbox publication traces are read, at most. */
+const PUBLICATION_TRACES = 20;
 const POLL_INTERVAL_MS = 2_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -27,7 +36,7 @@ const CHECK_PROVIDER = 'provider-check';
 
 /** Queries that must return a value once the application has handled traffic and been scraped twice. */
 const REQUIRED_VALUES: readonly { readonly panel: string; readonly refId?: string }[] = [
-  { panel: 'Transações decididas por segundo' },
+  { panel: 'Transações por segundo' },
   { panel: 'Latência p99 do caso de uso' },
   { panel: 'Conflitos de lock', refId: 'A' },
   { panel: 'Backlog' },
@@ -84,7 +93,11 @@ async function grafanaJson(
 
 interface Frame {
   readonly schema?: {
-    readonly fields?: readonly { readonly name: string; readonly type: string }[];
+    readonly fields?: readonly {
+      readonly name: string;
+      readonly type: string;
+      readonly labels?: Readonly<Record<string, string>>;
+    }[];
   };
   readonly data?: { readonly values?: readonly (readonly unknown[])[] };
 }
@@ -121,6 +134,77 @@ function hasFiniteValue(result: QueryResult | undefined): boolean {
         column.some((value) => typeof value === 'number' && Number.isFinite(value)),
       ),
   );
+}
+
+// ---------- the scrape targets ----------
+
+interface ScrapeTarget {
+  readonly instance: string;
+  readonly up: boolean;
+}
+
+/** The last value of `up` for every target Prometheus scrapes, through Grafana. */
+async function scrapeTargets(): Promise<ScrapeTarget[]> {
+  const results = await dataSourceQuery(
+    [
+      {
+        refId: 'A',
+        datasource: { type: 'prometheus', uid: 'prometheus' },
+        expr: 'up',
+        instant: true,
+        range: false,
+      },
+    ],
+    'now-1m',
+    'now',
+  );
+  return (results.A?.frames ?? []).map((frame) => {
+    const fields = frame.schema?.fields ?? [];
+    const valueIndex = fields.findIndex((field) => field.type === 'number');
+    const values = frame.data?.values?.[valueIndex] ?? [];
+    const labels = fields[valueIndex]?.labels ?? {};
+    return {
+      instance: `${labels.job ?? '?'}/${labels.instance ?? '?'}`,
+      up: values.at(-1) === 1,
+    };
+  });
+}
+
+/** Every target up: a replica the demonstration runs (app-2, app-3) that is down fails it. */
+async function checkTargets(): Promise<void> {
+  let targets: ScrapeTarget[] = [];
+  const allUp = await pollUntil(async () => {
+    targets = await scrapeTargets();
+    return targets.length > 0 && targets.every((target) => target.up) ? true : undefined;
+  }, TARGETS_DEADLINE_MS);
+  const down = targets.filter((target) => !target.up).map((target) => target.instance);
+  report(
+    allUp === true,
+    'every Prometheus target is up',
+    targets.length === 0
+      ? 'no target'
+      : down.length === 0
+        ? `${targets.length} of ${targets.length}`
+        : `down: ${down.join(', ')} (were the replicas started with --profile replicas?)`,
+  );
+}
+
+// ---------- the queue emulator ----------
+
+/** One call of the SQS JSON protocol; the emulator takes it unsigned. */
+async function sqsCall(operation: string, body: unknown): Promise<unknown> {
+  const response = await request(`${SQS}/`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-amz-json-1.0',
+      'x-amz-target': `AmazonSQS.${operation}`,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    throw new Error(`SQS ${operation} answered ${response.status}`);
+  }
+  return await response.json();
 }
 
 // ---------- the application ----------
@@ -160,30 +244,63 @@ class Traffic {
     this.walletId = body.id;
   }
 
-  /** One BET; `traceparent` is sent when given. Returns the HTTP status. */
-  async bet(amount: string, traceparent?: string): Promise<number> {
+  /** The body of one BET of this player on the open wallet. */
+  private betBody(amount: string): Record<string, unknown> {
     if (this.walletId === undefined) {
       throw new Error('no wallet open');
     }
     this.sent += 1;
+    return {
+      providerId: CHECK_PROVIDER,
+      externalTransactionId: `check-${randomUUID()}`,
+      playerId: this.playerId,
+      walletId: this.walletId,
+      roundId: `round-${this.sent}`,
+      gameId: 'check-game',
+      kind: 'BET',
+      money: { amount, currency: 'BRL' },
+    };
+  }
+
+  /** One BET; `traceparent` is sent when given. Returns the HTTP status. */
+  async bet(amount: string, traceparent?: string): Promise<number> {
+    const body = this.betBody(amount);
     const response = await request(`${APP}/wagering/transactions`, {
       method: 'POST',
       headers: this.headers({
         'idempotency-key': randomUUID(),
         ...(traceparent === undefined ? {} : { traceparent }),
       }),
-      body: JSON.stringify({
-        providerId: CHECK_PROVIDER,
-        externalTransactionId: `check-${randomUUID()}`,
-        playerId: this.playerId,
-        walletId: this.walletId,
-        roundId: `round-${this.sent}`,
-        gameId: 'check-game',
-        kind: 'BET',
-        money: { amount, currency: 'BRL' },
-      }),
+      body: JSON.stringify(body),
     });
     return response.status;
+  }
+
+  /** One BET as a provider sends it to the wager queue, with `traceparent` as an attribute. */
+  async betByQueue(amount: string, traceparent: string): Promise<void> {
+    const data = this.betBody(amount);
+    const messageId = randomUUID();
+    const { QueueUrl } = (await sqsCall('GetQueueUrl', { QueueName: WAGER_QUEUE })) as {
+      QueueUrl?: unknown;
+    };
+    if (typeof QueueUrl !== 'string') {
+      throw new Error(`no URL for the queue ${WAGER_QUEUE}`);
+    }
+    await sqsCall('SendMessage', {
+      QueueUrl,
+      MessageBody: JSON.stringify({
+        messageId,
+        type: 'WagerTransactionRequested',
+        occurredAt: new Date().toISOString(),
+        data: {
+          ...data,
+          idempotencyKey: `${CHECK_PROVIDER}:${String(data.externalTransactionId)}`,
+        },
+      }),
+      MessageGroupId: this.walletId,
+      MessageDeduplicationId: messageId,
+      MessageAttributes: { traceparent: { DataType: 'String', StringValue: traceparent } },
+    });
   }
 }
 
@@ -233,29 +350,78 @@ async function readTrace(traceId: string): Promise<SpanRow[] | undefined> {
   }));
 }
 
-async function checkTrace(traffic: Traffic): Promise<void> {
-  const traceId = randomBytes(16).toString('hex');
-  const callerSpanId = randomBytes(8).toString('hex');
-  const status = await traffic.bet(CHECK_AMOUNT, `00-${traceId}-${callerSpanId}-01`);
-  report(status === 200 || status === 201, 'bet sent with a traceparent', `HTTP ${status}`);
+/** The ids of the traces a TraceQL query finds between `from` and now, through Grafana. */
+async function searchTraces(query: string, from: number): Promise<string[] | undefined> {
+  const results = await dataSourceQuery(
+    [
+      {
+        refId: 'A',
+        datasource: { type: 'tempo', uid: 'tempo' },
+        queryType: 'traceql',
+        query,
+        limit: PUBLICATION_TRACES,
+        tableType: 'traces',
+      },
+    ],
+    String(from),
+    String(Date.now() + 60_000),
+  );
+  const frame = results.A?.frames?.[0];
+  const fields = frame?.schema?.fields ?? [];
+  const ids = frame?.data?.values?.[fields.findIndex((field) => field.name === 'traceID')];
+  if (results.A?.error !== undefined || ids === undefined) {
+    return undefined;
+  }
+  return ids.map(String);
+}
 
+function leaks(spans: readonly SpanRow[], traffic: Traffic): boolean {
+  return spans.some((row) =>
+    [traffic.player, CHECK_AMOUNT].some(
+      (sensitive) => row.name.includes(sensitive) || row.text.includes(sensitive),
+    ),
+  );
+}
+
+/** A new sampled W3C trace context, as a caller would send it. */
+function newTraceContext(): { traceId: string; spanId: string; traceparent: string } {
+  const traceId = randomBytes(16).toString('hex');
+  const spanId = randomBytes(8).toString('hex');
+  return { traceId, spanId, traceparent: `00-${traceId}-${spanId}-01` };
+}
+
+/** The trace once it has `required` spans, or undefined at the deadline (reported as missing). */
+async function awaitTrace(
+  traceId: string,
+  required: readonly string[],
+  what: string,
+): Promise<SpanRow[] | undefined> {
   const spans = await pollUntil(async () => {
     const rows = await readTrace(traceId);
-    return rows?.some((row) => row.name === 'SELECT wallets') ? rows : undefined;
+    return required.every((name) => rows?.some((row) => row.name === name)) ? rows : undefined;
   }, TRACE_DEADLINE_MS);
+  report(
+    spans !== undefined,
+    `${what} trace found in Tempo through Grafana`,
+    spans === undefined
+      ? `no trace ${traceId} with ${required.join(', ')}`
+      : `${spans.length} spans`,
+  );
+  return spans;
+}
+
+async function checkHttpTrace(traffic: Traffic): Promise<void> {
+  const caller = newTraceContext();
+  const status = await traffic.bet(CHECK_AMOUNT, caller.traceparent);
+  report(status === 200 || status === 201, 'bet sent with a traceparent', `HTTP ${status}`);
+
+  const spans = await awaitTrace(caller.traceId, ['SELECT wallets'], 'request');
   if (spans === undefined) {
-    report(
-      false,
-      'trace found in Tempo through Grafana',
-      `no trace ${traceId} with its statements`,
-    );
     return;
   }
-  report(true, 'trace found in Tempo through Grafana', `${spans.length} spans`);
-
   const server = spans.find((row) => row.name === 'POST /wagering/transactions');
   report(
-    server !== undefined && server.parentSpanId === callerSpanId,
+    server !== undefined && server.parentSpanId === caller.spanId,
     'server span is a child of the traceparent sent',
   );
   const transaction = spans.find((row) => row.name === 'db transaction');
@@ -263,18 +429,59 @@ async function checkTrace(traffic: Traffic): Promise<void> {
     transaction !== undefined && transaction.parentSpanId === server?.spanId,
     'db transaction span is a child of the server span',
   );
+  report(!leaks(spans, traffic), 'no request span carries the player id or the amount');
+}
+
+async function checkQueueTrace(traffic: Traffic): Promise<void> {
+  const caller = newTraceContext();
+  const sent = await traffic.betByQueue(CHECK_AMOUNT, caller.traceparent).then(
+    () => true,
+    () => false,
+  );
+  report(sent, 'bet sent to the queue with a traceparent', `${SQS} ${WAGER_QUEUE}`);
+  if (!sent) {
+    return;
+  }
+
+  const consumer = `process ${WAGER_QUEUE}`;
+  const spans = await awaitTrace(caller.traceId, [consumer, 'SELECT wallets'], 'queue message');
+  if (spans === undefined) {
+    return;
+  }
   report(
-    spans.some((row) => row.name === 'SELECT wallets'),
-    'SELECT wallets span present',
+    spans.some((row) => row.name === consumer && row.parentSpanId === caller.spanId),
+    'consumer span is a child of the traceparent sent',
   );
-  const leaked = spans.some(
-    (row) =>
-      row.name.includes(traffic.player) ||
-      row.text.includes(traffic.player) ||
-      row.name.includes(CHECK_AMOUNT) ||
-      row.text.includes(CHECK_AMOUNT),
+  report(!leaks(spans, traffic), 'no queue span carries the player id or the amount');
+}
+
+/**
+ * The outbox publications since `since`, which include the events of the bets above: they are
+ * traces of their own, so they are found by name and every one read is checked.
+ */
+async function checkPublicationTraces(traffic: Traffic, since: number): Promise<void> {
+  const publication = `SendMessageBatch ${EVENTS_QUEUE}`;
+  const traces = await pollUntil(async () => {
+    const ids = await searchTraces(`{ name = "${publication}" }`, since);
+    if (ids === undefined || ids.length === 0) {
+      return undefined;
+    }
+    const read = await Promise.all(ids.map((id) => readTrace(id)));
+    return read.every((spans) => spans?.some((row) => row.name === publication))
+      ? (read as SpanRow[][])
+      : undefined;
+  }, TRACE_DEADLINE_MS);
+  report(
+    traces !== undefined,
+    'outbox publication traces found in Tempo through Grafana',
+    traces === undefined ? `no trace with ${publication}` : `${traces.length} traces`,
   );
-  report(!leaked, 'no span carries the player id or the amount');
+  if (traces !== undefined) {
+    report(
+      !traces.some((spans) => leaks(spans, traffic)),
+      'no publication span carries the player id or the amount',
+    );
+  }
 }
 
 // ---------- the dashboard ----------
@@ -438,10 +645,14 @@ async function main(): Promise<number> {
     if (ready !== true) {
       return 1;
     }
+    const since = Date.now();
     traffic = new Traffic(values.token);
     await traffic.openWallet();
-    await checkTrace(traffic);
+    await checkHttpTrace(traffic);
+    await checkQueueTrace(traffic);
+    await checkPublicationTraces(traffic, since);
   }
+  await checkTargets();
   await checkDashboard(traffic);
 
   console.log(

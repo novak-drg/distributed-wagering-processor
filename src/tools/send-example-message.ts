@@ -241,11 +241,15 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   } finally {
     client?.destroy();
-    // Flushes the send's span before the process ends; does nothing without tracing.
-    await stopTracing();
+    // Flushes the send's span, waiting at most STOP_TRACING_TIMEOUT_MS; does nothing without tracing.
+    await stopTracing({
+      warn: (fields, message) => console.error(JSON.stringify({ msg: message, ...fields })),
+    });
   }
 }
 
 if (import.meta.main) {
   await main();
+  // With the exit code main set: an export still pending must not keep the tool running.
+  process.exit();
 }

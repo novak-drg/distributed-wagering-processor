@@ -456,8 +456,8 @@ describe('restart of the service', () => {
 
     expect(first.code).toBe(137);
     if (SIGNALS_ARE_DELIVERED) {
-      // Exit 143 either way on Linux: only the log lines tell the graceful stop.
-      expect(second.code).toBe(143);
+      // The graceful stop exits with 0 (an end by the signal would be 143).
+      expect(second.code).toBe(0);
       const stopped = second.instance.logs.map((record) => record.msg);
       const stopping = stopped.indexOf('workers stopping');
       const workersStopped = stopped.indexOf('workers stopped');

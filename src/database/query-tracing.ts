@@ -13,8 +13,25 @@ const TABLES: ReadonlySet<string> = new Set([
   'schema_migrations',
 ]);
 
+/** The only operations a span may carry; a statement starting with any other word is a QUERY. */
+const OPERATIONS: ReadonlySet<string> = new Set([
+  'SELECT',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'START',
+  'BEGIN',
+  'COMMIT',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'RELEASE',
+  'WITH',
+  'SET',
+  'SHOW',
+]);
+
 export interface StatementName {
-  /** First keyword, upper case: SELECT, INSERT, UPDATE, DELETE, START, COMMIT, ROLLBACK... */
+  /** First keyword, upper case, when it is in the known list (SELECT, INSERT...); else QUERY. */
   readonly operation: string;
   /** The first known table after FROM, INTO, UPDATE or JOIN, when there is one. */
   readonly table?: string;
@@ -26,7 +43,8 @@ export interface StatementName {
  */
 export function statementName(sql: string): StatementName {
   const head = sql.split("'", 1)[0] ?? '';
-  const operation = (/^\s*([A-Za-z]+)/.exec(head)?.[1] ?? 'QUERY').toUpperCase();
+  const keyword = (/^\s*([A-Za-z]+)/.exec(head)?.[1] ?? '').toUpperCase();
+  const operation = OPERATIONS.has(keyword) ? keyword : 'QUERY';
   const table = /\b(?:from|into|update|join)\s+"([a-z_]+)"/i.exec(head)?.[1];
   return table !== undefined && TABLES.has(table) ? { operation, table } : { operation };
 }

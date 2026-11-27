@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { trace } from '@opentelemetry/api';
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';
+import pino from 'pino';
 import type { AppConfig } from '../../config/env.schema.ts';
 import { registerTracing } from '../tracing/tracing-sdk.ts';
-import { createLogger } from './logger.ts';
+import { type AppLogger, createLogger, flushLogs } from './logger.ts';
 import { runWithCorrelationId } from './request-context.ts';
 
 const ON: AppConfig['tracing'] = { enabled: true, otlpEndpoint: 'http://127.0.0.1:4318' };
@@ -92,6 +93,34 @@ describe('createLogger', () => {
           msg: 'inside',
         },
       ]);
+    }
+  });
+
+  it('writes to one asynchronous stdout destination without a destination, which flushLogs flushes synchronously', () => {
+    const streamOf = (logger: AppLogger) =>
+      (logger as unknown as Record<symbol, unknown>)[pino.symbols.streamSym] as {
+        fd?: unknown;
+        sync?: unknown;
+        flushSync(): void;
+      };
+    const first = streamOf(createLogger({ logLevel: 'silent', serviceName: 'test-service' }));
+    const second = streamOf(createLogger({ logLevel: 'silent', serviceName: 'other' }));
+
+    expect(second).toBe(first);
+    expect(first.fd).toBe(1);
+    expect(first.sync).toBe(false);
+
+    const flushSync = spyOn(first, 'flushSync');
+    try {
+      flushLogs();
+      expect(flushSync).toHaveBeenCalledTimes(1);
+
+      flushSync.mockImplementation(() => {
+        throw new Error('SonicBoom destroyed');
+      });
+      expect(() => flushLogs()).not.toThrow();
+    } finally {
+      flushSync.mockRestore();
     }
   });
 });

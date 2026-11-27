@@ -80,6 +80,45 @@ describe('statementName', () => {
     expect(statementName('(select 1)')).toEqual({ operation: 'QUERY' });
     expect(statementName(`'${SECRET}'`)).toEqual({ operation: 'QUERY' });
   });
+
+  it.each([
+    'SELECT',
+    'INSERT',
+    'UPDATE',
+    'DELETE',
+    'START',
+    'BEGIN',
+    'COMMIT',
+    'ROLLBACK',
+    'SAVEPOINT',
+    'RELEASE',
+    'WITH',
+    'SET',
+    'SHOW',
+  ])('keeps the known operation %p, whatever its case', (operation) => {
+    expect(statementName(`  ${operation.toLowerCase()} x`)).toEqual({ operation });
+    expect(statementName(`${operation} x`)).toEqual({ operation });
+  });
+
+  it('calls a statement led by any other word QUERY, never repeating that word', () => {
+    for (const sql of [
+      `${SECRET.replaceAll('-', '')} from "wallets"`,
+      'playerSecret123 select 1',
+      'truncate "wallets"',
+      'vacuum',
+      'explain select 1',
+      'copy "wallets" to stdout',
+      'listen channel',
+    ]) {
+      const name = statementName(sql);
+      expect(name.operation).toBe('QUERY');
+      expect(JSON.stringify(name)).not.toMatch(/secret|truncate|vacuum|explain|copy|listen/i);
+    }
+    expect(statementName(`playerSecret from "wallets" where "id" = '${SECRET}'`)).toEqual({
+      operation: 'QUERY',
+      table: 'wallets',
+    });
+  });
 });
 
 /** A Kysely connection double whose statements answer or fail as the test says. */

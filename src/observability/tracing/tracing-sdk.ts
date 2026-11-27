@@ -14,7 +14,10 @@ import {
 } from '@opentelemetry/sdk-trace';
 import type { TracingHandle } from './tracing.ts';
 
-/** Bound of one export and of the flush at shutdown: a missing collector never holds the stop. */
+/**
+ * Bound of one export, as the exporter applies it. In Bun it does not cover a connection that never
+ * opens, so the stop has a bound of its own (STOP_TRACING_TIMEOUT_MS in tracing.ts).
+ */
 export const EXPORT_TIMEOUT_MS = 2_000;
 
 export function otlpExporter(endpoint: string): SpanExporter {

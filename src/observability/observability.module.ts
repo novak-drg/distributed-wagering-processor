@@ -71,8 +71,8 @@ export class ObservabilityModule implements NestModule, OnApplicationShutdown {
   }
 
   async onApplicationShutdown(signal?: string): Promise<void> {
-    // Bounded by the export timeout when the collector is gone; a no-op when tracing is off.
-    await stopTracing();
+    // At most STOP_TRACING_TIMEOUT_MS (2 s), whatever the collector does; a no-op without tracing.
+    await stopTracing(this.logger);
     this.logger.info({ signal }, 'shutdown hook executed');
   }
 }

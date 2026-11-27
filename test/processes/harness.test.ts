@@ -105,18 +105,17 @@ describe('an instance', () => {
 });
 
 // Measured on Linux: Bun's kill('SIGTERM') reaches the child's handlers; NestJS runs the shutdown
-// hooks and then sends the signal to itself again, so the process still ends by the signal (exit
-// 143). Only the log lines tell a graceful stop from an abrupt one. An idle instance takes up to
-// the consumer's long poll (5 s) to stop.
+// hooks and then the application exits with 0 (an abrupt end by the signal would be 143). An idle
+// instance takes up to the consumer's long poll (5 s) to stop.
 describe.skipIf(!SIGNALS_ARE_DELIVERED)('SIGTERM, where signals are delivered', () => {
-  it('stops the workers, runs the shutdown hooks and exits with 143', async () => {
+  it('stops the workers, runs the shutdown hooks and exits with 0', async () => {
     const instance = await env.start('instance-2');
 
     const startedAt = performance.now();
     const code = await instance.terminate();
     const tookMs = performance.now() - startedAt;
 
-    expect(code).toBe(143);
+    expect(code).toBe(0);
     expect(tookMs).toBeLessThan(15_000);
     const messages = instance.logs.map((record) => record.msg);
     const stopping = messages.indexOf('workers stopping');

@@ -2,10 +2,15 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
 import { loadConfig } from './config/env.schema.ts';
-import { createLogger } from './observability/logging/logger.ts';
+import { createLogger, flushLogs } from './observability/logging/logger.ts';
 import { NestLogger } from './observability/logging/nest-logger.ts';
 import { logStartupFailure } from './observability/logging/startup-failure.ts';
 import { startTracing } from './observability/tracing/tracing.ts';
+
+// Log lines are written asynchronously. Every end goes through process.exit (after the shutdown
+// hooks, after a failed hook, after a failed start), and what is still buffered is written,
+// synchronously, as it exits.
+process.once('exit', flushLogs);
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig(process.env);
@@ -18,7 +23,9 @@ async function bootstrap(): Promise<void> {
     // gets its fatal line below.
     abortOnError: false,
   });
-  app.enableShutdownHooks();
+  // After the shutdown hooks, exit 0 at once (1 if a hook failed): an export still pending (a
+  // collector that drops packets) must not hold the process. flushLogs runs on the way out.
+  app.enableShutdownHooks([], { useProcessExit: true });
   await app.listen(config.port, '0.0.0.0');
   logger.info({ port: config.port }, 'application listening');
 }
