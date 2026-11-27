@@ -27,29 +27,79 @@ const optionalHttpUrlVar = z
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 const NODE_ENVS = ['development', 'test', 'production'] as const;
+// Required, with no default: an unauthenticated API has to be asked for explicitly.
+const AUTH_MODES = ['anonymous', 'oidc'] as const;
 
-const envSchema = z.object({
-  NODE_ENV: z.enum(NODE_ENVS, { error: `must be one of: ${NODE_ENVS.join(', ')}` }),
-  PORT: integerVar(1, 65535),
-  LOG_LEVEL: z.enum(LOG_LEVELS, { error: `must be one of: ${LOG_LEVELS.join(', ')}` }),
-  SERVICE_NAME: requiredString,
-  DATABASE_HOST: requiredString,
-  DATABASE_PORT: integerVar(1, 65535),
-  DATABASE_NAME: requiredString,
-  DATABASE_USER: requiredString,
-  DATABASE_PASSWORD: requiredString,
-  AWS_REGION: requiredString,
-  AWS_ACCESS_KEY_ID: requiredString,
-  AWS_SECRET_ACCESS_KEY: requiredString,
-  SQS_ENDPOINT: urlVar,
-  SQS_WAGER_QUEUE_NAME: requiredString,
-  SQS_WAGER_DLQ_NAME: requiredString,
-  SQS_EVENTS_QUEUE_NAME: requiredString,
-  // SQS accepts a maxReceiveCount between 1 and 1000.
-  SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
-  // Optional: absent or empty turns tracing off.
-  OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrlVar,
-});
+/** The OIDC variables that must hold a URL when AUTH_MODE is oidc. */
+const OIDC_URL_VARIABLES = ['OIDC_ISSUER', 'OIDC_JWKS_URL'] as const;
+
+/** Why an OIDC URL is refused, or undefined when it is fine; never the value itself. */
+function oidcUrlProblem(value: string | undefined): string | undefined {
+  if (value === undefined || value === '') {
+    return 'is required when AUTH_MODE is oidc';
+  }
+  if (!URL.canParse(value)) {
+    return 'must be a valid URL';
+  }
+  const url = new URL(value);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return 'must be an http or https URL';
+  }
+  // The issuer is written in the startup line: a credential has no place in either URL.
+  if (url.username !== '' || url.password !== '') {
+    return 'must not hold credentials';
+  }
+  return undefined;
+}
+
+const envSchema = z
+  .object({
+    NODE_ENV: z.enum(NODE_ENVS, { error: `must be one of: ${NODE_ENVS.join(', ')}` }),
+    PORT: integerVar(1, 65535),
+    LOG_LEVEL: z.enum(LOG_LEVELS, { error: `must be one of: ${LOG_LEVELS.join(', ')}` }),
+    SERVICE_NAME: requiredString,
+    DATABASE_HOST: requiredString,
+    DATABASE_PORT: integerVar(1, 65535),
+    DATABASE_NAME: requiredString,
+    DATABASE_USER: requiredString,
+    DATABASE_PASSWORD: requiredString,
+    AWS_REGION: requiredString,
+    AWS_ACCESS_KEY_ID: requiredString,
+    AWS_SECRET_ACCESS_KEY: requiredString,
+    SQS_ENDPOINT: urlVar,
+    SQS_WAGER_QUEUE_NAME: requiredString,
+    SQS_WAGER_DLQ_NAME: requiredString,
+    SQS_EVENTS_QUEUE_NAME: requiredString,
+    // SQS accepts a maxReceiveCount between 1 and 1000.
+    SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
+    // Optional: absent or empty turns tracing off.
+    OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrlVar,
+    AUTH_MODE: z.enum(AUTH_MODES, { error: `must be one of: ${AUTH_MODES.join(', ')}` }),
+    // Read only when AUTH_MODE is oidc.
+    OIDC_ISSUER: z.string().optional(),
+    OIDC_AUDIENCE: z.string().optional(),
+    OIDC_JWKS_URL: z.string().optional(),
+  })
+  .superRefine((env, ctx) => {
+    if (env.AUTH_MODE !== 'oidc') {
+      return;
+    }
+    for (const name of OIDC_URL_VARIABLES) {
+      const problem = oidcUrlProblem(env[name]);
+      if (problem !== undefined) {
+        ctx.addIssue({ code: 'custom', path: [name], message: problem });
+      }
+    }
+    if (env.OIDC_AUDIENCE === undefined || env.OIDC_AUDIENCE === '') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['OIDC_AUDIENCE'],
+        message: 'is required when AUTH_MODE is oidc',
+      });
+    }
+  });
+
+type Env = z.output<typeof envSchema>;
 
 export interface AppConfig {
   readonly nodeEnv: (typeof NODE_ENVS)[number];
@@ -84,6 +134,18 @@ export interface AppConfig {
         /** Base URL of the OTLP/HTTP collector, without a trailing slash. */
         readonly otlpEndpoint: string;
       };
+  /** How HTTP callers are authenticated: nobody (anonymous) or by an OIDC access token. */
+  readonly auth:
+    | { readonly mode: 'anonymous' }
+    | {
+        readonly mode: 'oidc';
+        /** The `iss` the identity provider writes in its tokens. */
+        readonly issuer: string;
+        /** What `aud` must contain: this API. */
+        readonly audience: string;
+        /** Where the identity provider's signing keys are fetched. */
+        readonly jwksUrl: string;
+      };
 }
 
 export class ConfigError extends Error {
@@ -117,6 +179,18 @@ function repeatedQueueNames(env: Record<string, string | undefined>): string[] {
     }
   });
   return problems;
+}
+
+/** The authentication settings of a parsed environment; the schema already refused oidc without its variables. */
+function authConfig(e: Env): AppConfig['auth'] {
+  if (e.AUTH_MODE === 'anonymous') {
+    return { mode: 'anonymous' };
+  }
+  const { OIDC_ISSUER: issuer, OIDC_AUDIENCE: audience, OIDC_JWKS_URL: jwksUrl } = e;
+  if (issuer === undefined || audience === undefined || jwksUrl === undefined) {
+    throw new ConfigError(['AUTH_MODE: oidc needs OIDC_ISSUER, OIDC_AUDIENCE and OIDC_JWKS_URL']);
+  }
+  return { mode: 'oidc', issuer, audience, jwksUrl };
 }
 
 /**
@@ -164,5 +238,6 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     tracing: e.OTEL_EXPORTER_OTLP_ENDPOINT
       ? { enabled: true, otlpEndpoint: e.OTEL_EXPORTER_OTLP_ENDPOINT.replace(/\/+$/, '') }
       : { enabled: false },
+    auth: authConfig(e),
   };
 }

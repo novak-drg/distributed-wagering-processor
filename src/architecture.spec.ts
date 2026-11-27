@@ -258,10 +258,22 @@ const LAYERS: Layer[] = [
   {
     name: 'http',
     dir: join(SRC, 'http'),
-    allowedDirs: [join(SRC, 'http'), join(SRC, 'shared'), join(SRC, 'observability', 'logging')],
-    // What PostgreSQL can store and the id format decide what input can exist.
-    allowedFiles: [join(SRC, 'database', 'storable-text.ts'), join(SRC, 'database', 'uuid.ts')],
-    allowedPackages: ['@nestjs/', 'zod', 'node:'],
+    // The module reads the configuration to choose the authenticator.
+    allowedDirs: [
+      join(SRC, 'http'),
+      join(SRC, 'shared'),
+      join(SRC, 'config'),
+      join(SRC, 'observability', 'logging'),
+    ],
+    // What PostgreSQL can store and the id format decide what input can exist; the authenticator
+    // refuses the provider id the wagering domain reserves for itself.
+    allowedFiles: [
+      join(SRC, 'database', 'storable-text.ts'),
+      join(SRC, 'database', 'uuid.ts'),
+      join(SRC, 'wagering', 'domain', 'wager-transaction.ts'),
+    ],
+    // jose verifies the identity provider's access tokens.
+    allowedPackages: ['@nestjs/', 'zod', 'node:', 'jose'],
     anchor: join(SRC, 'http', 'exception.filter.ts'),
   },
   areaHttpLayer('wallet', 'wallets.controller.ts'),
@@ -868,26 +880,40 @@ describe('findViolations for application and http', () => {
     ).toHaveLength(8);
   });
 
-  it('lets http import shared, logging, two database files, Nest, zod and node built-ins', () => {
+  it('lets http import shared, config, logging, two database files, one domain file, Nest, zod, jose and node built-ins', () => {
     const allowed = [
       `import { Catch } from '@nestjs/common';`,
       `import { APP_FILTER } from '@nestjs/core';`,
       `import { z } from 'zod';`,
+      `import { jwtVerify } from 'jose';`,
       `import type { AddressInfo } from 'node:net';`,
+      `import { APP_CONFIG } from '../config/config.module.ts';`,
       `import { isStorableText } from '../database/storable-text.ts';`,
       `import { isUuid } from '../database/uuid.ts';`,
+      `import { INTERNAL_PROVIDER_ID } from '../wagering/domain/wager-transaction.ts';`,
       `import { LOGGER } from '../observability/logging/logger.ts';`,
       `import { Money } from '../shared/money.ts';`,
     ].join('\n');
     const forbidden = [
       `import { DatabaseModule } from '../database/database.module.ts';`,
       `import { Wallet } from '../wallet/domain/wallet.ts';`,
+      `import { FailureCode } from '../wagering/domain/failure-code.ts';`,
       `import { HealthService } from '../observability/health/health.service.ts';`,
       `import pino from 'pino';`,
+      `import { decodeJwt } from 'jose/jwt/decode';`,
     ].join('\n');
 
     expect(findViolations(layer('http'), httpFile, allowed)).toEqual([]);
-    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(4);
+    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(6);
+  });
+
+  it('keeps jose out of every layer but http', () => {
+    const source = `import { jwtVerify } from 'jose';`;
+    const others = LAYERS.filter((candidate) => candidate.name !== 'http');
+
+    for (const other of others) {
+      expect(findViolations(other, join(other.dir, 'x.ts'), source)).toHaveLength(1);
+    }
   });
 
   it('lets an area http layer import both areas domain and application, http and logging', () => {

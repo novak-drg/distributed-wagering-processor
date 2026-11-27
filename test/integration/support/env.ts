@@ -24,6 +24,8 @@ export function integrationEnv(overrides: Record<string, string> = {}): Record<s
     SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
     SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
     SQS_MAX_RECEIVE_COUNT: '5',
+    // The suite authenticates nobody unless a test asks for an authenticator of its own.
+    AUTH_MODE: 'anonymous',
     ...overrides,
   };
 }

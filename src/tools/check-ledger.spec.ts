@@ -185,6 +185,7 @@ const config = loadConfig({
   SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
   SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
   SQS_MAX_RECEIVE_COUNT: '10',
+  AUTH_MODE: 'anonymous',
 });
 
 describe('ledgerCheckOrmOptions', () => {

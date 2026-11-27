@@ -190,6 +190,7 @@ describe('TransientFailureError', () => {
     'DATABASE_UNAVAILABLE',
     'TOO_MANY_CONNECTIONS',
     'POOL_EXHAUSTED',
+    'IDENTITY_PROVIDER_UNAVAILABLE',
   ];
 
   it.each(reasons)('carries the %s reason and the code', (reason) => {

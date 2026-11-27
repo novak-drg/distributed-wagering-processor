@@ -36,7 +36,7 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     labels: ['conflict'],
   },
   transient_failures_total: {
-    help: `Failures a retry can overcome, by reason; LOCK_TIMEOUT, DEADLOCK and SERIALIZATION_FAILURE are lock conflicts, and CONNECTION includes a database that stopped answering a query. ${PER_INSTANCE}`,
+    help: `Failures a retry can overcome, by reason; LOCK_TIMEOUT, DEADLOCK and SERIALIZATION_FAILURE are lock conflicts, CONNECTION includes a database that stopped answering a query, and IDENTITY_PROVIDER_UNAVAILABLE means the identity provider's keys could not be fetched. ${PER_INSTANCE}`,
     labels: ['reason'],
   },
   wallet_reconciliations_total: {
