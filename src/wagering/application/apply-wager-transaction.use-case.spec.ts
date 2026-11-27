@@ -1,21 +1,33 @@
 import { describe, expect, it } from 'bun:test';
+import type { InboxMessage } from '../../messaging/domain/inbox-message.ts';
 import type { InboxRepository } from '../../messaging/domain/inbox-repository.ts';
 import type { OutboxRepository } from '../../messaging/domain/outbox-repository.ts';
-import type { ApplicationLogger } from '../../shared/application-logger.ts';
-import { InvalidCommandError, TransientFailureError } from '../../shared/errors.ts';
+import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
+import {
+  ConcurrentModificationError,
+  InvalidCommandError,
+  TransientFailureError,
+} from '../../shared/errors.ts';
 import type { HistogramName, Metrics } from '../../shared/metrics.ts';
 import { Money } from '../../shared/money.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
+import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
-import type { SubmitWagerTransactionCommand } from './apply-wager-transaction.contract.ts';
+import type {
+  ApplyContext,
+  SubmitWagerTransactionCommand,
+} from './apply-wager-transaction.contract.ts';
 import { ApplyWagerTransactionUseCase } from './apply-wager-transaction.use-case.ts';
+import { computePayloadHash } from './payload-hash.ts';
 
 // Commands refused before any I/O: the ports below record every call and fail it, so a refused
-// command must throw InvalidCommandError without touching any of them. Metrics only record.
+// command must throw InvalidCommandError without touching any of them. Metrics and the logger only
+// record.
 
 const SECRET = 'secret-value-7731';
+const NOW = new Date('2026-11-27T12:00:00.000Z');
 
 /** An object whose every method records its call and throws. */
 function untouchable<T>(name: string, calls: string[]): T {
@@ -25,6 +37,26 @@ function untouchable<T>(name: string, calls: string[]): T {
       get: (_target, property) => () => {
         calls.push(`${name}.${String(property)}`);
         throw new Error(`${name} was called`);
+      },
+    },
+  ) as T;
+}
+
+/** `untouchable`, except for the methods given, which record their call and run as written. */
+function stub<T extends object>(name: string, calls: string[], methods: Partial<T>): T {
+  const fallback = untouchable<T>(name, calls);
+  return new Proxy(
+    {},
+    {
+      get: (_target, property) => {
+        const method: unknown = Reflect.get(methods, property);
+        if (typeof method !== 'function') {
+          return Reflect.get(fallback, property);
+        }
+        return (...args: unknown[]) => {
+          calls.push(`${name}.${String(property)}`);
+          return method(...args);
+        };
       },
     },
   ) as T;
@@ -43,28 +75,60 @@ function recordingMetrics(calls: string[], observed: [HistogramName, number][] =
   };
 }
 
-function useCase(
-  calls: string[],
-  runner: TransactionRunner = untouchable<TransactionRunner>('runner', calls),
-  observed: [HistogramName, number][] = [],
-): ApplyWagerTransactionUseCase {
+interface LoggedLine {
+  level: string;
+  message: string;
+  fields: LogFields;
+}
+
+/** A logger that records each call by level and never throws, as the real one. */
+function recordingLogger(calls: string[], lines: LoggedLine[]): ApplicationLogger {
+  const at =
+    (level: string) =>
+    (fields: LogFields, message: string): void => {
+      calls.push(`logger.${level}`);
+      lines.push({ level, message, fields });
+    };
+  return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
+}
+
+interface Ports {
+  runner?: TransactionRunner;
+  wallets?: WalletRepository;
+  transactions?: WagerTransactionRepository;
+  inbox?: InboxRepository;
+  observed?: [HistogramName, number][];
+  lines?: LoggedLine[];
+}
+
+function useCase(calls: string[], ports: Ports = {}): ApplyWagerTransactionUseCase {
   let sequence = 0;
   return new ApplyWagerTransactionUseCase(
-    runner,
-    untouchable<WalletRepository>('wallets', calls),
-    untouchable<WagerTransactionRepository>('transactions', calls),
-    untouchable<InboxRepository>('inbox', calls),
+    ports.runner ?? untouchable<TransactionRunner>('runner', calls),
+    ports.wallets ?? untouchable<WalletRepository>('wallets', calls),
+    ports.transactions ?? untouchable<WagerTransactionRepository>('transactions', calls),
+    ports.inbox ?? untouchable<InboxRepository>('inbox', calls),
     untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date('2026-11-27T12:00:00.000Z') },
+    { now: () => new Date(NOW) },
     {
       next: () => {
         sequence += 1;
         return `id-${sequence}`;
       },
     },
-    recordingMetrics(calls, observed),
-    untouchable<ApplicationLogger>('logger', calls),
+    recordingMetrics(calls, ports.observed),
+    recordingLogger(calls, ports.lines ?? []),
   );
+}
+
+/** A runner that records its call and runs the work, as one SQL transaction would. */
+function passingRunner(calls: string[]): TransactionRunner {
+  return {
+    run: async (work) => {
+      calls.push('runner.run');
+      return work();
+    },
+  };
 }
 
 function command(overrides: Record<string, unknown> = {}): SubmitWagerTransactionCommand {
@@ -152,7 +216,8 @@ describe('ApplyWagerTransactionUseCase before any I/O', () => {
       const { error, calls } = await refusal({ ...base, [field]: ofLength(maxLength) });
 
       expect(error).not.toBeInstanceOf(InvalidCommandError);
-      expect(calls).toEqual(['runner.run', 'metrics.observe']);
+      // The runner fails here, so the run ends with its failure line.
+      expect(calls).toEqual(['runner.run', 'logger.warn', 'metrics.observe']);
     });
 
     it('refuses one character more as InvalidCommandError, touching no port', async () => {
@@ -185,33 +250,239 @@ describe('ApplyWagerTransactionUseCase before any I/O', () => {
     const { error, calls } = await refusal({});
 
     expect(error).not.toBeInstanceOf(InvalidCommandError);
-    expect(calls).toEqual(['runner.run', 'metrics.observe']);
+    expect(calls).toEqual(['runner.run', 'logger.warn', 'metrics.observe']);
   });
 });
 
-describe('ApplyWagerTransactionUseCase when the run fails', () => {
-  it('observes the processing time of a run that ends in an error, and counts or logs nothing', async () => {
-    const calls: string[] = [];
-    const observed: [HistogramName, number][] = [];
-    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', 'LOCK_TIMEOUT');
-    const runner: TransactionRunner = {
-      run: async () => {
-        calls.push('runner.run');
-        throw lockTimeout;
-      },
-    };
+/** Fields a log line never carries: input values and the free text of an error. */
+const FORBIDDEN_FIELDS = [
+  'playerId',
+  'money',
+  'amount',
+  'balance',
+  'idempotencyKey',
+  'payloadHash',
+  'message',
+  'detail',
+  'cause',
+];
 
-    const error = await useCase(calls, runner, observed)
-      .execute(command(), { correlationId: 'correlation-1' })
-      .then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
+async function failure(
+  thrown: unknown,
+  context: ApplyContext = { correlationId: 'correlation-1' },
+): Promise<{
+  error: unknown;
+  calls: string[];
+  lines: LoggedLine[];
+  observed: [HistogramName, number][];
+}> {
+  const calls: string[] = [];
+  const lines: LoggedLine[] = [];
+  const observed: [HistogramName, number][] = [];
+  const runner: TransactionRunner = {
+    run: async () => {
+      calls.push('runner.run');
+      throw thrown;
+    },
+  };
+  const error = await useCase(calls, { runner, observed, lines })
+    .execute(command(), context)
+    .then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+  return { error, calls, lines, observed };
+}
+
+describe('ApplyWagerTransactionUseCase when the run fails', () => {
+  it('observes the processing time of a run that ends in an error, and counts nothing', async () => {
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', 'LOCK_TIMEOUT');
+
+    const { error, calls, observed } = await failure(lockTimeout);
 
     expect(error).toBe(lockTimeout);
-    expect(calls).toEqual(['runner.run', 'metrics.observe']);
+    expect(calls).toEqual(['runner.run', 'logger.warn', 'metrics.observe']);
     expect(observed).toHaveLength(1);
     expect(observed[0]?.[0]).toBe('wager_transaction_processing_seconds');
     expect(observed[0]?.[1]).toBeGreaterThanOrEqual(0);
+  });
+
+  it('writes one failure line naming the wallet and the provider, and rethrows the same error', async () => {
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    const cmd = command();
+
+    const { error, lines, observed } = await failure(lockTimeout);
+
+    expect(error).toBe(lockTimeout);
+    expect(lines).toHaveLength(1);
+    const [line] = lines;
+    expect(line?.level).toBe('warn');
+    expect(line?.message).toBe('wager transaction failed');
+    expect(line?.fields).toEqual({
+      walletId: cmd.walletId,
+      providerId: cmd.providerId,
+      externalTransactionId: cmd.externalTransactionId,
+      kind: cmd.kind,
+      durationMs: expect.any(Number),
+      errorName: 'TransientFailureError',
+      code: '55P03',
+      reason: 'LOCK_TIMEOUT',
+      stack: expect.any(String),
+    });
+    // The same duration the histogram observed.
+    expect((line?.fields.durationMs as number) / 1000).toBe(observed[0]?.[1] as number);
+    for (const field of FORBIDDEN_FIELDS) {
+      expect(line?.fields).not.toHaveProperty(field);
+    }
+    const written = JSON.stringify(line);
+    expect(written).not.toContain(cmd.playerId);
+    expect(written).not.toContain(cmd.idempotencyKey);
+    expect(written).not.toContain('25.00');
+    expect(written).not.toContain(lockTimeout.message);
+  });
+
+  it('adds the messageId of a queue delivery', async () => {
+    const { lines } = await failure(new TransientFailureError('LOCK_TIMEOUT', '55P03'), {
+      correlationId: 'correlation-1',
+      inbox: { consumerName: 'wager-transactions-consumer', messageId: 'message-1' },
+    });
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.fields.messageId).toBe('message-1');
+  });
+
+  it('logs the error recover throws in place of the one of the run', async () => {
+    const { error, lines } = await failure(new ConcurrentModificationError('guard matched no row'));
+
+    expect(error).toBeInstanceOf(TransientFailureError);
+    expect(lines.map((line) => line.message)).toEqual(['wager transaction failed']);
+    expect(lines[0]?.fields).toMatchObject({
+      errorName: 'TransientFailureError',
+      reason: 'SERIALIZATION_FAILURE',
+      code: 'CONCURRENT_MODIFICATION',
+    });
+  });
+});
+
+/** A transaction already stored under this provider pair, with the key and payload hash given. */
+function stored(
+  cmd: SubmitWagerTransactionCommand,
+  idempotencyKey: string,
+  payloadHash: string,
+): WagerTransaction {
+  return WagerTransaction.create({
+    id: 'stored-1',
+    providerId: cmd.providerId,
+    externalTransactionId: cmd.externalTransactionId,
+    idempotencyKey,
+    payloadHash,
+    walletId: '0192f291-27dd-7d3f-8071-5f8685deef99',
+    playerId: 'player-2',
+    roundId: cmd.roundId,
+    gameId: cmd.gameId,
+    kind: cmd.kind,
+    money: cmd.money,
+    createdAt: NOW,
+  });
+}
+
+/**
+ * Runs a command whose lookups find `byKey` and `byProvider`. The wallet is not read on these
+ * paths: every outcome here is decided before it.
+ */
+async function lookups(
+  cmd: SubmitWagerTransactionCommand,
+  found: { byKey?: WagerTransaction; byProvider?: WagerTransaction },
+  context: ApplyContext = { correlationId: 'correlation-1' },
+): Promise<{
+  outcome: unknown;
+  calls: string[];
+  lines: LoggedLine[];
+  processed: (Date | undefined)[];
+}> {
+  const calls: string[] = [];
+  const lines: LoggedLine[] = [];
+  const processed: (Date | undefined)[] = [];
+  const outcome = await useCase(calls, {
+    runner: passingRunner(calls),
+    lines,
+    wallets: stub<WalletRepository>('wallets', calls, { lockById: async () => undefined }),
+    transactions: stub<WagerTransactionRepository>('transactions', calls, {
+      findByIdempotencyKey: async () => found.byKey,
+      findByProviderAndExternalId: async () => found.byProvider,
+    }),
+    inbox: stub<InboxRepository>('inbox', calls, {
+      insertIfAbsent: async () => true,
+      markProcessed: async (message: InboxMessage) => {
+        processed.push(message.processedAt);
+      },
+    }),
+  }).execute(cmd, context);
+  return { outcome, calls, lines, processed };
+}
+
+describe('ApplyWagerTransactionUseCase when only the lookup by provider pair finds the request', () => {
+  // Another request on another wallet under the same key may commit between the two lookups.
+
+  it('is IDEMPOTENCY_CONFLICT when the row has this key and another payload', async () => {
+    const cmd = command();
+
+    const { outcome, calls } = await lookups(cmd, {
+      byProvider: stored(cmd, cmd.idempotencyKey, 'f'.repeat(64)),
+    });
+
+    expect(outcome).toEqual({ type: 'IDEMPOTENCY_CONFLICT' });
+    expect(calls).toContain('metrics.increment:idempotency_conflicts_total');
+  });
+
+  it('is a replay when the row has this key and this payload', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+
+    const { outcome } = await lookups(cmd, { byProvider: row });
+
+    expect(outcome).toEqual({ type: 'RESULT', transaction: row, idempotentReplay: true });
+  });
+
+  it('is EXTERNAL_TRANSACTION_CONFLICT when the row has another key', async () => {
+    const cmd = command();
+
+    const { outcome } = await lookups(cmd, {
+      byProvider: stored(cmd, 'provider-a:another-key', computePayloadHash(cmd)),
+    });
+
+    expect(outcome).toEqual({ type: 'EXTERNAL_TRANSACTION_CONFLICT' });
+  });
+
+  it('marks a queue delivery processed exactly as a replay found by key does', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+    const queue: ApplyContext = {
+      correlationId: 'correlation-1',
+      inbox: { consumerName: 'wager-transactions-consumer', messageId: 'message-1' },
+    };
+
+    const byKey = await lookups(cmd, { byKey: row }, queue);
+    const byProvider = await lookups(cmd, { byProvider: row }, queue);
+
+    expect(byProvider.outcome).toEqual(byKey.outcome);
+    expect(byProvider.processed).toEqual([NOW]);
+    expect(byKey.processed).toEqual([NOW]);
+    // The same calls, but the lookup by provider pair that only the second one makes.
+    expect(
+      byProvider.calls.filter((call) => call !== 'transactions.findByProviderAndExternalId'),
+    ).toEqual(byKey.calls);
+  });
+
+  it('writes no failure line on an outcome', async () => {
+    const cmd = command();
+
+    const { lines } = await lookups(cmd, {
+      byProvider: stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd)),
+    });
+
+    expect(lines.map((line) => [line.level, line.message])).toEqual([
+      ['info', 'wager transaction handled'],
+    ]);
   });
 });
