@@ -1,14 +1,71 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { findClosedPort } from '../../integration/support/app-factory.ts';
+import { parsePrometheusText } from '../../integration/support/prometheus-text.ts';
 import {
   clientAnswerOf,
   errorRateOf,
   externalTransactionIdOf,
   idempotencyKeyOf,
+  metricsNotRead,
   networkErrorName,
   postTransaction,
   requestRecordOf,
+  windowMetricsOf,
 } from './repetition.ts';
+
+describe('windowMetricsOf', () => {
+  const families = (failures: number, duplicates: number, retries: number): string =>
+    [
+      '# HELP transient_failures_total help',
+      '# TYPE transient_failures_total counter',
+      `transient_failures_total{reason="LOCK_TIMEOUT"} ${failures}`,
+      '# HELP duplicate_deliveries_total help',
+      '# TYPE duplicate_deliveries_total counter',
+      `duplicate_deliveries_total ${duplicates}`,
+      '# HELP queue_message_retries_total help',
+      '# TYPE queue_message_retries_total counter',
+      `queue_message_retries_total{reason="TRANSIENT_FAILURE"} ${retries}`,
+      '',
+    ].join('\n');
+  const scrape = (text: string) => ({ perInstance: [parsePrometheusText(text)] });
+
+  test('takes the conflicts, the queue counters and the gauge maxima of the window', () => {
+    const metrics = windowMetricsOf(scrape(families(1, 2, 0)), scrape(families(4, 7, 1)), {
+      samples: [
+        { atMs: 0, pending: 12, oldestAgeSeconds: 0.2 },
+        { atMs: 1000, pending: 40, oldestAgeSeconds: 0.9 },
+        { atMs: 2000, pending: 25, oldestAgeSeconds: 1.4 },
+      ],
+      missing: 1,
+    });
+    expect(metrics.transientFailures).toEqual({ LOCK_TIMEOUT: 3 });
+    expect(metrics.queue).toMatchObject({ duplicateDeliveries: 5, deadLettered: 0, retries: 1 });
+    expect(metrics.pendingMax).toBe(40);
+    expect(metrics.oldestAgeMaxSeconds).toBe(1.4);
+    expect(metrics.gaugeSeries).toHaveLength(3);
+    expect(metrics.lockWait).toEqual({ bounds: [], cumulative: [], sum: 0, count: 0 });
+    expect(metrics.checks).toEqual([
+      {
+        name: 'instance metrics read',
+        passed: true,
+        detail: '1 instances scraped at both edges of the window; 3 gauge readings, 1 missing',
+      },
+    ]);
+  });
+
+  test('without gauge readings the maxima are NaN; nothing read is a failing check', () => {
+    const empty = windowMetricsOf(scrape(families(0, 0, 0)), scrape(families(0, 0, 0)), {
+      samples: [],
+      missing: 0,
+    });
+    expect(empty.pendingMax).toBeNaN();
+    const notRead = metricsNotRead('a scrape failed');
+    expect(notRead.checks).toEqual([
+      { name: 'instance metrics read', passed: false, detail: 'a scrape failed' },
+    ]);
+    expect(notRead.queue.duplicateDeliveries).toBeNaN();
+  });
+});
 
 describe('externalTransactionIdOf', () => {
   test('tells apart the two blocks of one scenario in the same instance group', () => {

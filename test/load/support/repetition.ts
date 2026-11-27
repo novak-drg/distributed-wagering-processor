@@ -3,9 +3,18 @@ import type { TestDatabase } from '../../integration/support/database.ts';
 import type { ScenarioContext } from '../scenarios/scenario.ts';
 import type { ScenarioName } from './args.ts';
 import { type RequestRecord, runClosedLoop } from './closed-loop.ts';
-import type { HistogramDelta } from './metrics.ts';
+import {
+  counterDelta,
+  counterDeltaByLabel,
+  type GaugeSamples,
+  type HistogramDelta,
+  histogramDelta,
+  type MetricsScrape,
+  sampleOutboxGauges,
+  scrapeAll,
+} from './metrics.ts';
 import { waitForOutboxPublished, waitForQuiet } from './quiet.ts';
-import type { CheckResult, RepetitionReport } from './report.ts';
+import type { CheckResult, OutboxGaugeSample, RepetitionReport } from './report.ts';
 import { summarize } from './stats.ts';
 import { type ClientAnswer, invariantChecks, mapLimit } from './verify.ts';
 
@@ -229,36 +238,135 @@ export const epochMsOf = (performanceMs: number): number => performance.timeOrig
 
 // ---- what the instances' /metrics tell -----------------------------------------------------
 
+/** Between two gauge readings of a window. */
+export const GAUGE_INTERVAL_MS = 1_000;
+
 /** The numbers of a window that only the instances' /metrics give. */
 export interface WindowMetrics {
+  /** transient_failures_total by reason: lock conflicts that became failures, among others. */
   readonly transientFailures: Readonly<Record<string, number>>;
+  /** wallet_lock_wait_seconds: lock conflicts that became waits. */
   readonly lockWait: HistogramDelta;
+  /** outbox_publish_lag_seconds. */
   readonly publishLag: HistogramDelta;
+  /** The largest of each gauge over gaugeSeries; NaN without a reading. */
   readonly pendingMax: number;
   readonly oldestAgeMaxSeconds: number;
+  /** The outbox gauges of the first instance, every GAUGE_INTERVAL_MS; absent when not read. */
+  readonly gaugeSeries?: readonly OutboxGaugeSample[];
+  /** The queue counters, summed across instances; what the queue scenario reports. */
+  readonly queue: {
+    /** duplicate_deliveries_total. */
+    readonly duplicateDeliveries: number;
+    /** queue_messages_dead_lettered_total, every reason. */
+    readonly deadLettered: number;
+    /** queue_message_retries_total, every reason. */
+    readonly retries: number;
+    /** queue_message_handling_seconds, every disposition. */
+    readonly handling: HistogramDelta;
+  };
   readonly checks: readonly CheckResult[];
 }
 
 const NOT_READ: HistogramDelta = { bounds: [], cumulative: [], sum: Number.NaN, count: Number.NaN };
 
 /**
- * Nothing is read from /metrics yet: every number is NaN (null in report.json) and a failing check
- * says so, so no run passes without them.
+ * Nothing could be read from /metrics: every number is NaN (null in report.json) and a failing
+ * check says why, so the run does not pass without them.
  */
-export function metricsNotRead(): WindowMetrics {
+export function metricsNotRead(detail: string): WindowMetrics {
   return {
     transientFailures: {},
     lockWait: NOT_READ,
     publishLag: NOT_READ,
     pendingMax: Number.NaN,
     oldestAgeMaxSeconds: Number.NaN,
+    queue: {
+      duplicateDeliveries: Number.NaN,
+      deadLettered: Number.NaN,
+      retries: Number.NaN,
+      handling: NOT_READ,
+    },
+    checks: [{ name: 'instance metrics read', passed: false, detail }],
+  };
+}
+
+/** The differences between the scrapes at the edges of a window, with its gauge readings. */
+export function windowMetricsOf(
+  before: MetricsScrape,
+  after: MetricsScrape,
+  gauges: GaugeSamples,
+): WindowMetrics {
+  const max = (values: readonly number[]): number =>
+    values.length === 0 ? Number.NaN : Math.max(...values);
+  return {
+    transientFailures: counterDeltaByLabel(before, after, 'transient_failures_total', 'reason'),
+    lockWait: histogramDelta(before, after, 'wallet_lock_wait_seconds'),
+    publishLag: histogramDelta(before, after, 'outbox_publish_lag_seconds'),
+    pendingMax: max(gauges.samples.map((sample) => sample.pending)),
+    oldestAgeMaxSeconds: max(gauges.samples.map((sample) => sample.oldestAgeSeconds)),
+    gaugeSeries: gauges.samples,
+    queue: {
+      duplicateDeliveries: counterDelta(before, after, 'duplicate_deliveries_total'),
+      deadLettered: counterDelta(before, after, 'queue_messages_dead_lettered_total'),
+      retries: counterDelta(before, after, 'queue_message_retries_total'),
+      handling: histogramDelta(before, after, 'queue_message_handling_seconds'),
+    },
     checks: [
       {
         name: 'instance metrics read',
-        passed: false,
-        detail: 'the /metrics of the instances are not read yet',
+        passed: true,
+        detail: `${after.perInstance.length} instances scraped at both edges of the window; ${gauges.samples.length} gauge readings, ${gauges.missing} missing`,
       },
     ],
+  };
+}
+
+export interface WindowMetricsTiming {
+  /** When the window opens, from now: the first scrape of every instance and gauge reading. */
+  readonly startDelayMs: number;
+  /** When it closes, from now: the second scrape. Without it, when result() is called. */
+  readonly endDelayMs?: number;
+}
+
+/** The /metrics of a window being read. */
+export interface WindowMetricsReading {
+  /** The second scrape, unless its timer already took it, then the differences. Never rejects. */
+  result(): Promise<WindowMetrics>;
+}
+
+/**
+ * Scrapes every instance of the context when the window opens and when it closes, and reads the
+ * outbox gauges of the first instance every GAUGE_INTERVAL_MS in between.
+ */
+export function readWindowMetrics(
+  context: ScenarioContext,
+  timing: WindowMetricsTiming,
+): WindowMetricsReading {
+  const { instances } = context;
+  const first = instances[0];
+  if (first === undefined) {
+    throw new Error('no instance to read metrics from');
+  }
+  const before = readingAt(timing.startDelayMs, () => scrapeAll(instances));
+  const after =
+    timing.endDelayMs === undefined
+      ? undefined
+      : readingAt(timing.endDelayMs, () => scrapeAll(instances));
+  const gauges = sampleOutboxGauges(first, { ...timing, intervalMs: GAUGE_INTERVAL_MS });
+  return {
+    async result() {
+      try {
+        const opened = await before.result();
+        const closed = await (after === undefined ? scrapeAll(instances) : after.result());
+        return windowMetricsOf(opened, closed, await gauges.stop());
+      } catch (error) {
+        await gauges.stop();
+        return metricsNotRead(
+          `a scrape failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
   };
 }
 
@@ -275,7 +383,7 @@ export interface HttpRepetitionPlan {
   /** One request of one client; never throws. */
   readonly request: (worker: number, iteration: number) => Promise<RequestRecord>;
   /** The scenario's own checks (its oracle), run once the system is quiet. */
-  readonly verify: () => Promise<readonly CheckResult[]>;
+  readonly verify: (metrics: WindowMetrics) => Promise<readonly CheckResult[]>;
 }
 
 /** Throws when an instance of the context is not running: the repetition cannot run. */
@@ -307,6 +415,8 @@ function readingAt<T>(delayMs: number, read: () => Promise<T>): { result: () => 
   let reading: Promise<T> | undefined;
   const timer = setTimeout(() => {
     reading = read();
+    // Handled when result() is awaited; until then a failure must not count as unhandled.
+    reading.catch(() => {});
   }, delayMs);
   return {
     result: () => {
@@ -341,11 +451,22 @@ export interface MeasuredInterval {
   readonly endEpochMs: number;
 }
 
+type QueueReport = NonNullable<RepetitionReport['queue']>;
+/** The queue fields that /metrics give; finishRepetition fills them from the window's reading. */
+type QueueCounters = 'duplicateDeliveries' | 'deadLettered' | 'retries' | 'handling';
+
+/**
+ * What the queue scenario measured itself; the counters of /metrics may be left out, since
+ * finishRepetition always sets them from the window's reading.
+ */
+export type QueueMeasurement = Omit<QueueReport, QueueCounters> &
+  Partial<Pick<QueueReport, QueueCounters>>;
+
 /** The fields of a report that the load itself measured; finishRepetition fills the others. */
 export type LoadMeasurement = Omit<
   RepetitionReport,
-  'deadlocks' | 'transientFailures' | 'lockWait' | 'outbox' | 'checks'
->;
+  'deadlocks' | 'transientFailures' | 'lockWait' | 'outbox' | 'checks' | 'queue'
+> & { readonly queue?: QueueMeasurement };
 
 export interface RepetitionEnd {
   readonly context: ScenarioContext;
@@ -358,15 +479,21 @@ export interface RepetitionEnd {
   readonly loadChecks: readonly CheckResult[];
   /** The wallets of the repetition: the invariants run on them. */
   readonly walletIds: readonly string[];
-  /** The scenario's own checks (its oracle), run once the system is quiet. */
-  readonly verify: () => Promise<readonly CheckResult[]>;
+  /**
+   * The /metrics of the measured interval, started with readWindowMetrics when it opened; its
+   * result is taken once the system is quiet. Without it, the metrics check fails.
+   */
+  readonly metrics?: WindowMetricsReading;
+  /** The scenario's own checks (its oracle), run once the system is quiet, with the metrics. */
+  readonly verify: (metrics: WindowMetrics) => Promise<readonly CheckResult[]>;
 }
 
 /**
  * The end of a repetition, once its load is over: the instances still running, the outbox drain
  * and the wait for quiet, the deadlocks since `statsBefore`, the outbox lag of the events of the
- * interval, the invariants on the repetition's wallets, the scenario's oracle and what /metrics
- * tell. Returns the whole report: `measurement` plus all of that.
+ * interval, what /metrics tell, the invariants on the repetition's wallets and the scenario's
+ * oracle. Returns the whole report: `measurement` plus all of that, with the queue counters of
+ * /metrics set on `measurement.queue` when there is one.
  */
 export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionReport> {
   const { context, interval } = end;
@@ -390,19 +517,24 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
   const deadlocks = after.deadlocks - end.statsBefore.deadlocks;
 
   const lag = summarize(await outboxLagMs(db, interval.startEpochMs, interval.endEpochMs));
-  const metrics = metricsNotRead();
+  const metrics =
+    end.metrics === undefined
+      ? metricsNotRead('no /metrics were read for this repetition')
+      : await end.metrics.result();
   const api = liveApi(context);
   checks.push(
     ...(await invariantChecks(db, end.walletIds, {
       deadlocks,
       ...(api === undefined ? {} : { api }),
     })),
-    ...(await end.verify()),
+    ...(await end.verify(metrics)),
     ...metrics.checks,
   );
 
+  const { queue, ...measured } = end.measurement;
   return {
-    ...end.measurement,
+    ...measured,
+    ...(queue === undefined ? {} : { queue: { ...queue, ...metrics.queue } }),
     deadlocks,
     transientFailures: metrics.transientFailures,
     lockWait: metrics.lockWait,
@@ -412,6 +544,7 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
       pendingMax: metrics.pendingMax,
       oldestAgeMaxSeconds: metrics.oldestAgeMaxSeconds,
       publishLag: metrics.publishLag,
+      ...(metrics.gaugeSeries === undefined ? {} : { gaugeSeries: metrics.gaugeSeries }),
     },
     checks,
   };
@@ -431,6 +564,10 @@ export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<Repet
   const before = await readDatabaseStats(db);
   const atStart = readingAt(warmupMs, () => readDatabaseStats(db));
   const atEnd = readingAt(warmupMs + durationMs, () => readDatabaseStats(db));
+  const metrics = readWindowMetrics(context, {
+    startDelayMs: warmupMs,
+    endDelayMs: warmupMs + durationMs,
+  });
   const loop = await runClosedLoop({
     concurrency: plan.concurrency,
     warmupMs,
@@ -466,6 +603,7 @@ export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<Repet
       },
     ],
     walletIds: plan.walletIds,
+    metrics,
     verify: plan.verify,
   });
 }
