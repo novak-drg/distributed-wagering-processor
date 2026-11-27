@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const SRC = import.meta.dir;
@@ -11,8 +11,38 @@ interface Layer {
   allowedDirs: string[];
   /** Single files this layer may import from. */
   allowedFiles: string[];
+  /** External packages this layer may import; an entry ending in `/` or `:` matches by prefix. */
+  allowedPackages: string[];
   /** A file that must exist in the layer, so a moved or emptied layer cannot pass unnoticed. */
   anchor: string;
+}
+
+/** Domain layers and `shared` stay free of frameworks: only decimal.js. */
+const PURE_PACKAGES = ['decimal.js'];
+
+/** Spec files may always import the test runner. */
+const TEST_PACKAGE = 'bun:test';
+
+/** The ORM records that `src/database/mikro-orm.config.ts` registers. */
+const ORM_RECORD_FILES = [
+  join(SRC, 'messaging', 'infrastructure', 'persistence', 'inbox-message.record.ts'),
+  join(SRC, 'messaging', 'infrastructure', 'persistence', 'outbox-message.record.ts'),
+  join(SRC, 'wagering', 'infrastructure', 'persistence', 'wager-transaction.record.ts'),
+  join(SRC, 'wallet', 'infrastructure', 'persistence', 'wallet.record.ts'),
+  join(SRC, 'wallet', 'infrastructure', 'persistence', 'wallet-ledger-entry.record.ts'),
+];
+
+/** A persistence folder: its own files, its area's domain, shared and database; no other area. */
+function persistenceLayer(area: string, anchorFile: string): Layer {
+  const dir = join(SRC, area, 'infrastructure', 'persistence');
+  return {
+    name: `${area}/infrastructure/persistence`,
+    dir,
+    allowedDirs: [dir, join(SRC, area, 'domain'), join(SRC, 'shared'), join(SRC, 'database')],
+    allowedFiles: [],
+    allowedPackages: ['@mikro-orm/', '@nestjs/common'],
+    anchor: join(dir, anchorFile),
+  };
 }
 
 const LAYERS: Layer[] = [
@@ -21,6 +51,7 @@ const LAYERS: Layer[] = [
     dir: join(SRC, 'shared'),
     allowedDirs: [join(SRC, 'shared')],
     allowedFiles: [],
+    allowedPackages: PURE_PACKAGES,
     anchor: join(SRC, 'shared', 'money.ts'),
   },
   {
@@ -28,6 +59,7 @@ const LAYERS: Layer[] = [
     dir: join(SRC, 'wallet', 'domain'),
     allowedDirs: [join(SRC, 'shared'), join(SRC, 'wallet', 'domain')],
     allowedFiles: [],
+    allowedPackages: PURE_PACKAGES,
     anchor: join(SRC, 'wallet', 'domain', 'wallet.ts'),
   },
   {
@@ -35,6 +67,7 @@ const LAYERS: Layer[] = [
     dir: join(SRC, 'wagering', 'domain'),
     allowedDirs: [join(SRC, 'shared'), join(SRC, 'wagering', 'domain')],
     allowedFiles: [join(SRC, 'wallet', 'domain', 'ledger-direction.ts')],
+    allowedPackages: PURE_PACKAGES,
     anchor: join(SRC, 'wagering', 'domain', 'wager-transaction.ts'),
   },
   {
@@ -42,7 +75,25 @@ const LAYERS: Layer[] = [
     dir: join(SRC, 'messaging', 'domain'),
     allowedDirs: [join(SRC, 'shared'), join(SRC, 'messaging', 'domain')],
     allowedFiles: [],
+    allowedPackages: PURE_PACKAGES,
     anchor: join(SRC, 'messaging', 'domain', 'outbox-message.ts'),
+  },
+  persistenceLayer('wallet', 'mikro-orm-wallet.repository.ts'),
+  persistenceLayer('wagering', 'mikro-orm-wager-transaction.repository.ts'),
+  persistenceLayer('messaging', 'mikro-orm-outbox.repository.ts'),
+  {
+    name: 'database',
+    dir: join(SRC, 'database'),
+    allowedDirs: [
+      join(SRC, 'database'),
+      join(SRC, 'shared'),
+      join(SRC, 'config'),
+      join(SRC, 'observability', 'logging'),
+    ],
+    // The ORM config registers every record, so it is the one place that may name them.
+    allowedFiles: ORM_RECORD_FILES,
+    allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:'],
+    anchor: join(SRC, 'database', 'mikro-orm.config.ts'),
   },
 ];
 
@@ -80,6 +131,11 @@ function isInside(dir: string, target: string): boolean {
   return !isAbsolute(path) && path.split(sep)[0] !== '..';
 }
 
+function matchesPackage(entry: string, specifier: string): boolean {
+  const isPrefix = entry.endsWith('/') || entry.endsWith(':');
+  return isPrefix ? specifier.startsWith(entry) : specifier === entry;
+}
+
 /** Returns one message per broken rule in a single file; empty when the file is clean. */
 function findViolations(layer: Layer, file: string, source: string): string[] {
   const shown = relative(SRC, file).split(sep).join('/');
@@ -95,14 +151,32 @@ function findViolations(layer: Layer, file: string, source: string): string[] {
         violations.push(`${shown}: "${specifier}" is outside what ${layer.name} may import`);
       }
     } else {
-      const isSpec = file.endsWith('.spec.ts');
-      const allowed = specifier === 'decimal.js' || (specifier === 'bun:test' && isSpec);
+      const allowed =
+        layer.allowedPackages.some((entry) => matchesPackage(entry, specifier)) ||
+        (specifier === TEST_PACKAGE && file.endsWith('.spec.ts'));
       if (!allowed) {
         violations.push(`${shown}: "${specifier}" is not allowed in ${layer.name}`);
       }
     }
   }
   return violations;
+}
+
+const ORM_CONFIG = join(SRC, 'database', 'mikro-orm.config.ts');
+
+/** ORM records stay inside `<area>/infrastructure/persistence/`; only the ORM config names them. */
+function findRecordImportViolations(file: string, source: string): string[] {
+  const parts = relative(SRC, file).split(sep);
+  const inPersistence =
+    parts.length > 3 && parts[1] === 'infrastructure' && parts[2] === 'persistence';
+  if (inPersistence || file === ORM_CONFIG) {
+    return [];
+  }
+  return extractSpecifiers(source)
+    .filter((specifier) => specifier.startsWith('.') && /\.record(?:\.[jt]s)?$/.test(specifier))
+    .map(
+      (specifier) => `${parts.join('/')}: "${specifier}" imports an ORM record outside persistence`,
+    );
 }
 
 function scan(layer: Layer): string[] {
@@ -248,6 +322,156 @@ describe('findViolations', () => {
 
     expect(findViolations(wagering, wageringFile, source)).toHaveLength(2);
   });
+
+  it('keeps the domain layers and shared limited to decimal.js', () => {
+    for (const layer of LAYERS.slice(0, 4)) {
+      expect(layer.allowedPackages).toEqual(['decimal.js']);
+    }
+  });
+
+  it('matches package entries exactly, or by prefix when they end in / or :', () => {
+    expect(matchesPackage('@nestjs/common', '@nestjs/common')).toBe(true);
+    expect(matchesPackage('@nestjs/common', '@nestjs/core')).toBe(false);
+    expect(matchesPackage('@nestjs/common', '@nestjs/common/extra')).toBe(false);
+    expect(matchesPackage('@mikro-orm/', '@mikro-orm/core')).toBe(true);
+    expect(matchesPackage('node:', 'node:fs')).toBe(true);
+    expect(matchesPackage('node:', 'fs')).toBe(false);
+  });
+});
+
+describe('findViolations for persistence and database', () => {
+  const layer = (name: string): Layer => {
+    const found = LAYERS.find((candidate) => candidate.name === name);
+    if (found === undefined) {
+      throw new Error(`unknown layer ${name}`);
+    }
+    return found;
+  };
+  const wallet = layer('wallet/infrastructure/persistence');
+  const walletDir = join(SRC, 'wallet', 'infrastructure', 'persistence');
+  const walletFile = join(walletDir, 'x.ts');
+  const database = layer('database');
+  const databaseFile = join(SRC, 'database', 'x.ts');
+
+  it('lets persistence import the ORM, its own domain, shared and database', () => {
+    const source = [
+      `import { Entity } from '@mikro-orm/core';`,
+      `import { Injectable } from '@nestjs/common';`,
+      `import { Wallet } from '../../domain/wallet.ts';`,
+      `import { Money } from '../../../shared/money.ts';`,
+      `import { toDecimal } from '../../../database/money-columns.ts';`,
+      `import { WalletRecord } from './wallet.record.ts';`,
+    ].join('\n');
+
+    expect(findViolations(wallet, walletFile, source)).toEqual([]);
+  });
+
+  it('rejects other packages in persistence', () => {
+    const source = `import pino from 'pino';\nimport { existsSync, readFileSync } from 'node:fs';`;
+
+    expect(findViolations(wallet, walletFile, source)).toHaveLength(2);
+  });
+
+  it('allows bun:test only in persistence spec files', () => {
+    const source = `import { it } from 'bun:test';`;
+
+    expect(findViolations(wallet, join(walletDir, 'x.spec.ts'), source)).toEqual([]);
+    expect(findViolations(wallet, walletFile, source)).toHaveLength(1);
+  });
+
+  it('rejects persistence importing another area infrastructure', () => {
+    const source = `import { R } from '../../../wagering/infrastructure/persistence/wager-transaction.record.ts';`;
+
+    expect(findViolations(wallet, walletFile, source)).toHaveLength(1);
+  });
+
+  it('rejects persistence importing another area domain', () => {
+    const source = `import { W } from '../../../wagering/domain/wager-transaction.ts';`;
+
+    expect(findViolations(wallet, walletFile, source)).toHaveLength(1);
+  });
+
+  it('rejects database importing a domain', () => {
+    const source = `import { Wallet } from '../wallet/domain/wallet.ts';`;
+
+    expect(findViolations(database, databaseFile, source)).toHaveLength(1);
+  });
+
+  it('lets database import the ORM, node built-ins, config, logging and the registered records', () => {
+    const source = [
+      `import { MikroORM } from '@mikro-orm/postgresql';`,
+      `import { Module } from '@nestjs/common';`,
+      `import { fileURLToPath } from 'node:url';`,
+      `import { env } from '../config/env.schema.ts';`,
+      `import { logger } from '../observability/logging/logger.ts';`,
+      `import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';`,
+    ].join('\n');
+
+    expect(findViolations(database, databaseFile, source)).toEqual([]);
+  });
+
+  it('rejects database importing an unregistered persistence file or another package', () => {
+    const source = [
+      `import { m } from '../wallet/infrastructure/persistence/wallet.mapper.ts';`,
+      `import pino from 'pino';`,
+    ].join('\n');
+
+    expect(findViolations(database, databaseFile, source)).toHaveLength(2);
+  });
+
+  it('catches a violation added to the text of a real persistence file', () => {
+    const real = join(walletDir, 'wallet.mapper.ts');
+    const original = readFileSync(real, 'utf8');
+    const tampered = `${original}\nimport x from '../../../messaging/domain/outbox-message.ts';`;
+
+    expect(findViolations(wallet, real, original)).toEqual([]);
+    expect(findViolations(wallet, real, tampered)).toHaveLength(1);
+  });
+});
+
+describe('findRecordImportViolations', () => {
+  const record = `import { WalletRecord } from '../wallet/infrastructure/persistence/wallet.record.ts';`;
+
+  it('catches a record imported from outside persistence', () => {
+    expect(findRecordImportViolations(join(SRC, 'app.module.ts'), record)).toHaveLength(1);
+    expect(
+      findRecordImportViolations(
+        join(SRC, 'wallet', 'domain', 'x.ts'),
+        `import { R } from '../infrastructure/persistence/wallet.record.ts';`,
+      ),
+    ).toHaveLength(1);
+    expect(
+      findRecordImportViolations(
+        join(SRC, 'wagering', 'application', 'x.ts'),
+        `export { R } from '../../wallet/infrastructure/persistence/wallet.record';`,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('lets persistence folders and the ORM config import records', () => {
+    expect(
+      findRecordImportViolations(
+        join(SRC, 'wallet', 'infrastructure', 'persistence', 'x.ts'),
+        `import { R } from './wallet.record.ts';`,
+      ),
+    ).toEqual([]);
+    expect(findRecordImportViolations(ORM_CONFIG, record)).toEqual([]);
+  });
+
+  it('flags other database files and ignores unrelated imports', () => {
+    expect(findRecordImportViolations(join(SRC, 'database', 'x.ts'), record)).toHaveLength(1);
+    expect(
+      findRecordImportViolations(join(SRC, 'app.module.ts'), `import { a } from './recorder.ts';`),
+    ).toEqual([]);
+  });
+
+  it('catches a record import added to the text of a real file', () => {
+    const real = join(SRC, 'app.module.ts');
+    const original = readFileSync(real, 'utf8');
+
+    expect(findRecordImportViolations(real, original)).toEqual([]);
+    expect(findRecordImportViolations(real, `${original}\n${record}`)).toHaveLength(1);
+  });
 });
 
 describe('import boundaries', () => {
@@ -271,4 +495,23 @@ describe('import boundaries', () => {
       expect(violations).toEqual([]);
     },
   );
+
+  it('keeps every ORM record import inside persistence or the ORM config', () => {
+    // This file is skipped: its tests hold import statements as text.
+    const files = [...new Bun.Glob('**/*.ts').scanSync({ cwd: SRC, absolute: true })]
+      .filter((file) => file !== import.meta.path)
+      .sort();
+    const violations = files.flatMap((file) =>
+      findRecordImportViolations(file, readFileSync(file, 'utf8')),
+    );
+
+    expect(files.length).toBeGreaterThan(0);
+    expect(violations).toEqual([]);
+  });
+
+  it('lists only record files that exist', () => {
+    for (const file of ORM_RECORD_FILES) {
+      expect(existsSync(file)).toBe(true);
+    }
+  });
 });
