@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
 import {
   base64url,
   createLocalJWKSet,
@@ -11,9 +11,15 @@ import {
 } from 'jose';
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import { TransientFailureError } from '../../shared/errors.ts';
+import { INTERNAL_PROVIDER_ID } from '../../wagering/domain/wager-transaction.ts';
 import { UnauthenticatedError } from './auth-errors.ts';
 import type { AuthenticationRequest } from './authenticator.ts';
-import { MAX_TOKEN_LENGTH, OidcAuthenticator } from './oidc-authenticator.ts';
+import {
+  CLOCK_TOLERANCE_SECONDS,
+  MAX_TOKEN_LENGTH,
+  OidcAuthenticator,
+  remoteKeySet,
+} from './oidc-authenticator.ts';
 
 const ISSUER = 'http://issuer.test/realms/wagering';
 const AUDIENCE = 'wagering-api';
@@ -22,9 +28,8 @@ const SUBJECT = 'service-account-provider-a';
 
 const signing = await generateKeyPair('RS256');
 const stranger = await generateKeyPair('RS256');
-const keySet = createLocalJWKSet({
-  keys: [{ ...(await exportJWK(signing.publicKey)), kid: KID, alg: 'RS256', use: 'sig' }],
-});
+const signingJwk = { ...(await exportJWK(signing.publicKey)), kid: KID, alg: 'RS256', use: 'sig' };
+const keySet = createLocalJWKSet({ keys: [signingJwk] });
 
 interface LogLine {
   readonly level: string;
@@ -63,6 +68,7 @@ function claims(overrides: Record<string, unknown> = {}): JWTPayload {
     sub: SUBJECT,
     iat: now,
     exp: now + 300,
+    typ: 'Bearer',
     provider_id: 'provider-a',
     ...overrides,
   };
@@ -192,22 +198,26 @@ describe('OidcAuthenticator refuses with 401 before reading the token', () => {
     expect(await refusalOf(twice)).toEqual({ code: 'MALFORMED_HEADER' });
   });
 
-  it('passes a token of exactly 8192 characters on to the verification', async () => {
+  it('passes a token of exactly 8192 characters on to the token checks', async () => {
     const fields = await refusalOf(bearer('a'.repeat(MAX_TOKEN_LENGTH)));
 
-    expect(fields).toEqual({ code: 'ERR_JWS_INVALID' });
+    expect(fields).toEqual({ code: 'MALFORMED_TOKEN' });
   });
 });
 
 describe('OidcAuthenticator refuses with 401 a token', () => {
-  it('that is not a JWT', async () => {
-    expect(await refusalOf(bearer('abc.def'))).toEqual({ code: 'ERR_JWS_INVALID' });
+  it.each([
+    ['two segments', 'abc.def'],
+    ['a body that is not base64url JSON', `${base64url.encode('{}')}.not-json.sig`],
+    ['a body that is not an object', `${base64url.encode('{}')}.${base64url.encode('[]')}.sig`],
+  ])('that is not a JWT: %s', async (_label, token) => {
+    expect(await refusalOf(bearer(token))).toEqual({ code: 'MALFORMED_TOKEN' });
   });
 
   it('expired more than 5 s ago', async () => {
     const token = await sign(claims({ exp: nowSeconds() - 10 }));
 
-    expect(await refusalOf(bearer(token))).toEqual({ code: 'ERR_JWT_EXPIRED', claim: 'exp' });
+    expect(await refusalOf(bearer(token))).toEqual({ code: 'INVALID_EXPIRY_CLAIM' });
   });
 
   it('not valid yet', async () => {
@@ -220,14 +230,32 @@ describe('OidcAuthenticator refuses with 401 a token', () => {
   });
 
   it.each([
-    ['iss', 'another issuer', { iss: 'http://other.test/realms/wagering' }],
-    ['iss', 'the issuer by another host name', { iss: 'http://keycloak:8080/realms/wagering' }],
-    ['aud', 'another audience', { aud: 'account' }],
-    ['aud', 'an audience list without this API', { aud: ['account', 'other-api'] }],
-    ['exp', 'no expiry', { exp: undefined }],
+    ['another issuer', { iss: 'http://other.test/realms/wagering' }, 'INVALID_ISSUER_CLAIM'],
+    [
+      'the issuer by another host name',
+      { iss: 'http://keycloak:8080/realms/wagering' },
+      'INVALID_ISSUER_CLAIM',
+    ],
+    ['no issuer', { iss: undefined }, 'INVALID_ISSUER_CLAIM'],
+    ['another audience', { aud: 'account' }, 'INVALID_AUDIENCE_CLAIM'],
+    [
+      'an audience list without this API',
+      { aud: ['account', 'other-api'] },
+      'INVALID_AUDIENCE_CLAIM',
+    ],
+    ['no audience', { aud: undefined }, 'INVALID_AUDIENCE_CLAIM'],
+    ['an audience that is a number', { aud: 7 }, 'INVALID_AUDIENCE_CLAIM'],
+    ['no expiry', { exp: undefined }, 'INVALID_EXPIRY_CLAIM'],
+    ['an expiry that is not a number', { exp: 'tomorrow' }, 'INVALID_EXPIRY_CLAIM'],
+  ])('with %s, before its key is fetched', async (_label, overrides, code) => {
+    const token = await sign(claims(overrides));
+
+    expect(await refusalOf(bearer(token))).toEqual({ code });
+  });
+
+  it.each([
     ['iat', 'no issue time', { iat: undefined }],
     ['sub', 'no subject', { sub: undefined }],
-    ['exp', 'an expiry that is not a number', { exp: 'tomorrow' }],
   ])('with a bad %s claim: %s', async (claim, _label, overrides) => {
     const token = await sign(claims(overrides));
 
@@ -235,6 +263,17 @@ describe('OidcAuthenticator refuses with 401 a token', () => {
       code: 'ERR_JWT_CLAIM_VALIDATION_FAILED',
       claim,
     });
+  });
+
+  it.each([
+    ['an ID token', 'ID'],
+    ['a refresh token', 'Refresh'],
+    ['the type in lower case', 'bearer'],
+    ['no type', undefined],
+  ])('that is not an access token: %s', async (_label, typ) => {
+    const token = await sign(claims({ typ }));
+
+    expect(await refusalOf(bearer(token))).toEqual({ code: 'INVALID_TOKEN_TYPE' });
   });
 
   it('with alg none', async () => {
@@ -291,6 +330,7 @@ describe('OidcAuthenticator refuses with 401 a token', () => {
     ['with a space', 'provider a'],
     ['a number', 42],
     ['a list', ['provider-a']],
+    ['reserved by the domain for its own transactions', INTERNAL_PROVIDER_ID],
   ])('with a provider claim %s', async (_label, providerId) => {
     const token = await sign(claims({ provider_id: providerId }));
 
@@ -320,6 +360,183 @@ describe('OidcAuthenticator refuses with 401 a token', () => {
         .catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(UnauthenticatedError);
     }
+  });
+
+  it('expired at exactly the tolerance, as jwtVerify counts it, but not one second later', async () => {
+    setSystemTime(Date.now());
+    try {
+      const atTolerance = await sign(claims({ exp: nowSeconds() - CLOCK_TOLERANCE_SECONDS }));
+      const withinTolerance = await sign(
+        claims({ exp: nowSeconds() - CLOCK_TOLERANCE_SECONDS + 1 }),
+      );
+
+      expect(await refusalOf(bearer(atTolerance))).toEqual({ code: 'INVALID_EXPIRY_CLAIM' });
+      expect(await setup().authenticator.authenticate(bearer(withinTolerance))).toEqual({
+        subject: SUBJECT,
+        providerId: 'provider-a',
+      });
+    } finally {
+      setSystemTime();
+    }
+  });
+});
+
+describe('OidcAuthenticator with keys that cannot be fetched', () => {
+  /** A key function that fails as an unreachable identity provider, counting its calls. */
+  function unreachableKeys() {
+    const calls = { count: 0 };
+    const keys: JWTVerifyGetKey = async () => {
+      calls.count += 1;
+      throw Object.assign(new TypeError('Unable to connect'), { code: 'ECONNREFUSED' });
+    };
+    return { calls, keys };
+  }
+
+  const header = base64url.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: KID }));
+
+  it.each([
+    ['expired', () => sign(claims({ exp: nowSeconds() - 60 })), 'INVALID_EXPIRY_CLAIM'],
+    [
+      'of another issuer',
+      () => sign(claims({ iss: 'http://other.test/realms/wagering' })),
+      'INVALID_ISSUER_CLAIM',
+    ],
+    ['of another audience', () => sign(claims({ aud: 'account' })), 'INVALID_AUDIENCE_CLAIM'],
+    ['that is an ID token', () => sign(claims({ typ: 'ID' })), 'INVALID_TOKEN_TYPE'],
+    [
+      'with an invalid provider claim',
+      () => sign(claims({ provider_id: 'provider:a' })),
+      'INVALID_PROVIDER_CLAIM',
+    ],
+    [
+      'with the reserved provider id',
+      () => sign(claims({ provider_id: INTERNAL_PROVIDER_ID })),
+      'INVALID_PROVIDER_CLAIM',
+    ],
+    [
+      'whose body is not a claims set',
+      async () => `${header}.${base64url.encode('[]')}.c2ln`,
+      'MALFORMED_TOKEN',
+    ],
+  ] as const)(
+    'refuses with 401, without asking for a key, a token %s',
+    async (_label, token, code) => {
+      const { calls, keys } = unreachableKeys();
+
+      expect(await refusalOf(bearer(await token()), keys)).toEqual({ code });
+      expect(calls.count).toBe(0);
+    },
+  );
+
+  it('answers 503 for a token whose claims cannot rule it out', async () => {
+    const { calls, keys } = unreachableKeys();
+    const { logger, authenticator } = setup(keys);
+
+    const error = await authenticator
+      .authenticate(bearer(await sign()))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(TransientFailureError);
+    expect(error).toMatchObject({ reason: 'IDENTITY_PROVIDER_UNAVAILABLE', code: 'ECONNREFUSED' });
+    expect(calls.count).toBe(1);
+    expect(logger.lines).toEqual([]);
+  });
+});
+
+describe('remoteKeySet', () => {
+  /** An identity provider that serves the key set, or answers 503, and counts the fetches. */
+  const idp = { up: true, fetches: 0 };
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => {
+      idp.fetches += 1;
+      return idp.up
+        ? Response.json({ keys: [signingJwk] })
+        : new Response('unavailable', { status: 503 });
+    },
+  });
+  // jose fetches again for an unknown kid only 30 s after its last fetch.
+  const PAST_UNKNOWN_KID_COOLDOWN_MS = 31_000;
+  const principal = { subject: SUBJECT, providerId: 'provider-a' };
+  let start = 0;
+
+  beforeEach(() => {
+    start = Date.now();
+    idp.up = true;
+  });
+
+  afterEach(() => {
+    setSystemTime();
+  });
+
+  afterAll(() => {
+    server.stop(true);
+  });
+
+  /** An authenticator on a new key set of this identity provider: nothing fetched yet. */
+  const withRemoteKeys = () =>
+    setup(remoteKeySet(new URL('/certs', server.url).href)).authenticator;
+
+  /** What authenticating a new token gives, with the clock at `atMs` after the start of the test. */
+  async function attemptAt(
+    authenticator: OidcAuthenticator,
+    atMs: number,
+    options?: SignOptions,
+  ): Promise<unknown> {
+    setSystemTime(start + atMs);
+    const token = await sign(claims(), options);
+    return authenticator.authenticate(bearer(token)).catch((caught: unknown) => caught);
+  }
+
+  const unavailable = (code: string) => ({ reason: 'IDENTITY_PROVIDER_UNAVAILABLE', code });
+
+  it('remembers a failed fetch for 1 s: five requests within it make one fetch', async () => {
+    const authenticator = withRemoteKeys();
+    idp.up = false;
+    const before = idp.fetches;
+
+    const outcomes: unknown[] = [];
+    for (const atMs of [0, 250, 500, 750, 999]) {
+      outcomes.push(await attemptAt(authenticator, atMs));
+    }
+
+    expect(idp.fetches - before).toBe(1);
+    for (const outcome of outcomes) {
+      expect(outcome).toBeInstanceOf(TransientFailureError);
+    }
+    expect(outcomes).toMatchObject([
+      unavailable('ERR_JOSE_GENERIC'),
+      ...Array.from({ length: 4 }, () => unavailable('RECENT_FETCH_FAILURE')),
+    ]);
+
+    // The refused fetches did not stretch the memory: the next second fetches again.
+    idp.up = true;
+    expect(await attemptAt(authenticator, 1_000)).toEqual(principal);
+    expect(idp.fetches - before).toBe(2);
+  });
+
+  it('keeps answering a cached kid while a failed fetch is remembered', async () => {
+    const authenticator = withRemoteKeys();
+    const before = idp.fetches;
+    const unknownKid = { key: stranger.privateKey, kid: 'rotated-key' };
+
+    expect(await attemptAt(authenticator, 0)).toEqual(principal);
+    idp.up = false;
+    const failed = await attemptAt(authenticator, PAST_UNKNOWN_KID_COOLDOWN_MS, unknownKid);
+    const cached = await attemptAt(authenticator, PAST_UNKNOWN_KID_COOLDOWN_MS + 500);
+    const refused = await attemptAt(authenticator, PAST_UNKNOWN_KID_COOLDOWN_MS + 999, unknownKid);
+    const fetchedAgain = await attemptAt(
+      authenticator,
+      PAST_UNKNOWN_KID_COOLDOWN_MS + 1_000,
+      unknownKid,
+    );
+
+    expect(failed).toMatchObject(unavailable('ERR_JOSE_GENERIC'));
+    expect(cached).toEqual(principal);
+    expect(refused).toMatchObject(unavailable('RECENT_FETCH_FAILURE'));
+    expect(fetchedAgain).toMatchObject(unavailable('ERR_JOSE_GENERIC'));
+    expect(idp.fetches - before).toBe(3);
   });
 });
 

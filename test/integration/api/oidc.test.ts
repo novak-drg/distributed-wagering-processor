@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { base64url, exportJWK, generateKeyPair, type JWTPayload, SignJWT } from 'jose';
 import type { AppConfig } from '../../../src/config/env.schema.ts';
+import { INTERNAL_PROVIDER_ID } from '../../../src/wagering/domain/wager-transaction.ts';
 import { findClosedPort, LogCapture, type RunningApp, startApp } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
 import { newId } from '../support/fixtures.ts';
 import { markSensitiveText } from '../support/log-hygiene.ts';
+import { pollUntil } from '../support/poll.ts';
 import { parsePrometheusText, sampleValue } from '../support/prometheus-text.ts';
 import {
   ApiClient,
@@ -78,6 +80,7 @@ async function tokenOf(providerId: string, overrides: JWTPayload = {}): Promise<
     sub: `service-account-${providerId}`,
     iat: now,
     exp: now + 300,
+    typ: 'Bearer',
     provider_id: providerId,
     ...overrides,
   };
@@ -176,6 +179,37 @@ describe('the configured authenticator', () => {
   });
 });
 
+describe('the variants of a path', () => {
+  it('keep /health/live and /metrics open with a trailing slash or in another case', async () => {
+    for (const path of ['/health/live/', '/HEALTH/LIVE', '/metrics/', '/Metrics']) {
+      // Plain fetch: /metrics answers text, not JSON.
+      const response = await fetch(`${ctx.app.baseUrl}${path}`);
+      expect([path, response.status]).toEqual([path, 200]);
+      await response.text();
+    }
+  });
+
+  it('keep a wallet guarded with a trailing slash', async () => {
+    const response = await ctx.api.get(`/wallets/${newId()}/`);
+
+    expect(response.status).toBe(401);
+    expect(response.body.code).toBe('UNAUTHENTICATED');
+  });
+
+  it('answer an unknown route 404 ROUTE_NOT_FOUND, the same with or without a token', async () => {
+    const anonymous = await ctx.api.get('/no-such-route');
+    const authenticated = await ctx.api.get('/no-such-route', providerA);
+
+    expect(anonymous.status).toBe(404);
+    expect(anonymous.body.code).toBe('ROUTE_NOT_FOUND');
+    expect(authenticated.status).toBe(404);
+    expect({ ...authenticated.body, correlationId: '' }).toEqual({
+      ...anonymous.body,
+      correlationId: '',
+    });
+  });
+});
+
 describe('a request without a valid token', () => {
   it('is 401 UNAUTHENTICATED on every other route and writes nothing', async () => {
     const wallet = await openWallet('100.00');
@@ -195,6 +229,11 @@ describe('a request without a valid token', () => {
         bearer(await tokenOf(PROVIDER, { iss: 'http://other.test/realms/wagering' })),
       ],
       ['a tampered token', bearer(secretToken(`${header}.${forgedClaims}.${signature}`))],
+      ['an ID token', bearer(await tokenOf(PROVIDER, { typ: 'ID' }))],
+      [
+        'a token of the provider id the domain reserves',
+        bearer(await tokenOf(INTERNAL_PROVIDER_ID)),
+      ],
       ['another scheme', { authorization: `Basic ${valid}` }],
     ];
     const before = await rowCounts(ctx);
@@ -242,8 +281,11 @@ describe('a request without a valid token', () => {
     const codes = new Set(refusals.map((line) => line.code));
     expect([...codes].sort()).toEqual([
       'ERR_JWS_SIGNATURE_VERIFICATION_FAILED',
-      'ERR_JWT_CLAIM_VALIDATION_FAILED',
-      'ERR_JWT_EXPIRED',
+      'INVALID_AUDIENCE_CLAIM',
+      'INVALID_EXPIRY_CLAIM',
+      'INVALID_ISSUER_CLAIM',
+      'INVALID_PROVIDER_CLAIM',
+      'INVALID_TOKEN_TYPE',
       'MALFORMED_HEADER',
       'MISSING_TOKEN',
     ]);
@@ -339,13 +381,23 @@ describe('with the identity provider unreachable', () => {
   let stalled: RunningApp;
   let coldPort: number;
   let hanging: { readonly port: number; stop(closeActiveConnections?: boolean): void };
+  let hangingConnections = 0;
   let backAgain: ReturnType<typeof serveKeySet> | undefined;
 
   beforeAll(async () => {
     // Neither application has fetched the keys yet: one finds nothing listening, the other a
-    // server that accepts the connection and never answers.
+    // server that accepts the connection, counts it and never answers.
     coldPort = await findClosedPort();
-    hanging = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    hanging = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open() {
+          hangingConnections += 1;
+        },
+        data() {},
+      },
+    });
     cold = await startApp(oidcConfig(ctx.db, keySetUrl(coldPort)), { logs: ctx.logs });
     stalled = await startApp(oidcConfig(ctx.db, keySetUrl(hanging.port)), { logs: ctx.logs });
   });
@@ -358,6 +410,31 @@ describe('with the identity provider unreachable', () => {
       hanging?.stop(true);
       backAgain?.stop(true);
     }
+  });
+
+  it('refuses with 401, without fetching the keys, a token its claims already rule out', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const ruledOut: [string, string][] = [
+      ['an expired token', await tokenOf(PROVIDER, { exp: now - 60 })],
+      ['a token of another issuer', await tokenOf(PROVIDER, { iss: 'http://other.test/realms/x' })],
+      ['a token of another audience', await tokenOf(PROVIDER, { aud: 'account' })],
+      ['an ID token', await tokenOf(PROVIDER, { typ: 'ID' })],
+    ];
+
+    for (const app of [cold, stalled]) {
+      for (const [label, token] of ruledOut) {
+        const response = await new ApiClient(app.baseUrl, bearer(token)).get(`/wallets/${newId()}`);
+        expect([label, response.status, response.body.code]).toEqual([
+          label,
+          401,
+          'UNAUTHENTICATED',
+        ]);
+      }
+    }
+    expect(hangingConnections).toBe(0);
+    expect(
+      counter({ ...ctx, app: cold }, 'transient_failures_total', IDENTITY_PROVIDER_UNAVAILABLE),
+    ).toBe(0);
   });
 
   it('answers 503 with Retry-After, counts it, writes nothing, and recovers on the same port', async () => {
@@ -393,12 +470,18 @@ describe('with the identity provider unreachable', () => {
       code: 'ECONNREFUSED',
     });
 
-    // A failed fetch is not remembered: the next request fetches again.
+    // A failed fetch is remembered for 1 s; past it, a request fetches the keys again.
     backAgain = serveKeySet(coldPort);
     const wallet = await openWallet('20.00');
-    const up = await api.get(`/wallets/${wallet.id}`);
+    const up = await pollUntil(
+      'the keys fetched again on the same port',
+      async () => {
+        const response = await api.get(`/wallets/${wallet.id}`);
+        return response.status === 200 ? response : undefined;
+      },
+      { timeoutMs: 10_000, intervalMs: 100 },
+    );
 
-    expect(up.status).toBe(200);
     expect(up.body.id).toBe(wallet.id);
   });
 
@@ -412,6 +495,7 @@ describe('with the identity provider unreachable', () => {
     expect(response.status).toBe(503);
     expect(response.headers.get('retry-after')).toBe('1');
     expect(elapsedMs).toBeLessThan(3_000);
+    expect(hangingConnections).toBe(1);
     const failure = ctx.logs
       .withMessage('request failed with a server error')
       .find((line) => line.correlationId === response.body.correlationId);

@@ -59,7 +59,7 @@ describe('createAuthenticator', () => {
 
   it('fetches the keys from the configured URL on the first token, then keeps them', async () => {
     const authenticator = createAuthenticator(oidcSettings, silent);
-    const token = await new SignJWT({ provider_id: 'provider-a' })
+    const token = await new SignJWT({ provider_id: 'provider-a', typ: 'Bearer' })
       .setProtectedHeader({ alg: 'RS256', kid: 'signing-key' })
       .setIssuer(ISSUER)
       .setAudience(AUDIENCE)

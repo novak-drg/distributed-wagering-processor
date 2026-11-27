@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { base64url } from 'jose';
 import type { AppConfig } from '../../src/config/env.schema.ts';
+import { ACCESS_TOKEN_TYPE } from '../../src/http/auth/oidc-authenticator.ts';
 import {
   ApiClient,
   type ApiContext,
@@ -187,7 +188,7 @@ describe('the tokens of Keycloak', () => {
     expect(providerB.authorization).not.toBe(providerA.authorization);
   });
 
-  it('carry the issuer, audience and provider claim the application relies on', () => {
+  it('carry the issuer, audience, token type and provider claim the application relies on', () => {
     const token = String(providerA.authorization).slice('Bearer '.length);
     const [header, payload] = token.split('.');
     const decodedHeader = JSON.parse(new TextDecoder().decode(base64url.decode(String(header))));
@@ -196,6 +197,7 @@ describe('the tokens of Keycloak', () => {
     expect(decodedHeader.alg).toBe('RS256');
     expect(claims.iss).toBe(ISSUER);
     expect(claims.aud).toBe(AUDIENCE);
+    expect(claims.typ).toBe(ACCESS_TOKEN_TYPE);
     expect(claims.provider_id).toBe(PROVIDER);
   });
 });

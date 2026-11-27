@@ -265,8 +265,13 @@ const LAYERS: Layer[] = [
       join(SRC, 'config'),
       join(SRC, 'observability', 'logging'),
     ],
-    // What PostgreSQL can store and the id format decide what input can exist.
-    allowedFiles: [join(SRC, 'database', 'storable-text.ts'), join(SRC, 'database', 'uuid.ts')],
+    // What PostgreSQL can store and the id format decide what input can exist; the authenticator
+    // refuses the provider id the wagering domain reserves for itself.
+    allowedFiles: [
+      join(SRC, 'database', 'storable-text.ts'),
+      join(SRC, 'database', 'uuid.ts'),
+      join(SRC, 'wagering', 'domain', 'wager-transaction.ts'),
+    ],
     // jose verifies the identity provider's access tokens.
     allowedPackages: ['@nestjs/', 'zod', 'node:', 'jose'],
     anchor: join(SRC, 'http', 'exception.filter.ts'),
@@ -875,7 +880,7 @@ describe('findViolations for application and http', () => {
     ).toHaveLength(8);
   });
 
-  it('lets http import shared, config, logging, two database files, Nest, zod, jose and node built-ins', () => {
+  it('lets http import shared, config, logging, two database files, one domain file, Nest, zod, jose and node built-ins', () => {
     const allowed = [
       `import { Catch } from '@nestjs/common';`,
       `import { APP_FILTER } from '@nestjs/core';`,
@@ -885,19 +890,21 @@ describe('findViolations for application and http', () => {
       `import { APP_CONFIG } from '../config/config.module.ts';`,
       `import { isStorableText } from '../database/storable-text.ts';`,
       `import { isUuid } from '../database/uuid.ts';`,
+      `import { INTERNAL_PROVIDER_ID } from '../wagering/domain/wager-transaction.ts';`,
       `import { LOGGER } from '../observability/logging/logger.ts';`,
       `import { Money } from '../shared/money.ts';`,
     ].join('\n');
     const forbidden = [
       `import { DatabaseModule } from '../database/database.module.ts';`,
       `import { Wallet } from '../wallet/domain/wallet.ts';`,
+      `import { FailureCode } from '../wagering/domain/failure-code.ts';`,
       `import { HealthService } from '../observability/health/health.service.ts';`,
       `import pino from 'pino';`,
       `import { decodeJwt } from 'jose/jwt/decode';`,
     ].join('\n');
 
     expect(findViolations(layer('http'), httpFile, allowed)).toEqual([]);
-    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(5);
+    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(6);
   });
 
   it('keeps jose out of every layer but http', () => {

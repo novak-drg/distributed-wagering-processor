@@ -33,6 +33,25 @@ const AUTH_MODES = ['anonymous', 'oidc'] as const;
 /** The OIDC variables that must hold a URL when AUTH_MODE is oidc. */
 const OIDC_URL_VARIABLES = ['OIDC_ISSUER', 'OIDC_JWKS_URL'] as const;
 
+/** Why an OIDC URL is refused, or undefined when it is fine; never the value itself. */
+function oidcUrlProblem(value: string | undefined): string | undefined {
+  if (value === undefined || value === '') {
+    return 'is required when AUTH_MODE is oidc';
+  }
+  if (!URL.canParse(value)) {
+    return 'must be a valid URL';
+  }
+  const url = new URL(value);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return 'must be an http or https URL';
+  }
+  // The issuer is written in the startup line: a credential has no place in either URL.
+  if (url.username !== '' || url.password !== '') {
+    return 'must not hold credentials';
+  }
+  return undefined;
+}
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(NODE_ENVS, { error: `must be one of: ${NODE_ENVS.join(', ')}` }),
@@ -66,15 +85,9 @@ const envSchema = z
       return;
     }
     for (const name of OIDC_URL_VARIABLES) {
-      const value = env[name];
-      if (value === undefined || value === '') {
-        ctx.addIssue({
-          code: 'custom',
-          path: [name],
-          message: 'is required when AUTH_MODE is oidc',
-        });
-      } else if (!URL.canParse(value)) {
-        ctx.addIssue({ code: 'custom', path: [name], message: 'must be a valid URL' });
+      const problem = oidcUrlProblem(env[name]);
+      if (problem !== undefined) {
+        ctx.addIssue({ code: 'custom', path: [name], message: problem });
       }
     }
     if (env.OIDC_AUDIENCE === undefined || env.OIDC_AUDIENCE === '') {

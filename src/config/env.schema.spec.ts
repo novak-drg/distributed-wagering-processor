@@ -235,6 +235,50 @@ describe('loadConfig authentication', () => {
     expect(error.message).not.toContain('secret-jwks');
   });
 
+  it('accepts https as well as http for both URLs', () => {
+    const https = {
+      ...oidcEnv,
+      OIDC_ISSUER: 'https://login.example.test/realms/wagering',
+      OIDC_JWKS_URL: 'https://login.example.test/realms/wagering/protocol/openid-connect/certs',
+    };
+
+    expect(loadConfig(https).auth).toMatchObject({
+      issuer: https.OIDC_ISSUER,
+      jwksUrl: https.OIDC_JWKS_URL,
+    });
+  });
+
+  it.each(['OIDC_ISSUER', 'OIDC_JWKS_URL'] as const)(
+    'requires %s to be an http or https URL, without printing it',
+    (name) => {
+      for (const value of [
+        'file:///etc/secret-path',
+        'ftp://secret-host.test/certs',
+        'javascript:secret-code',
+      ]) {
+        const error = failureOf({ ...oidcEnv, [name]: value });
+
+        expect(error.problems).toEqual([`${name}: must be an http or https URL`]);
+        expect(error.message).not.toContain('secret');
+      }
+    },
+  );
+
+  it.each(['OIDC_ISSUER', 'OIDC_JWKS_URL'] as const)(
+    'refuses credentials in %s, without printing them',
+    (name) => {
+      for (const credentials of ['secret-user:secret-pass@', 'secret-user@', ':secret-pass@']) {
+        const error = failureOf({
+          ...oidcEnv,
+          [name]: `http://${credentials}keycloak:8080/realms/wagering`,
+        });
+
+        expect(error.problems).toEqual([`${name}: must not hold credentials`]);
+        expect(error.message).not.toContain('secret');
+      }
+    },
+  );
+
   it('lists every missing OIDC variable at once', () => {
     expect(failureOf({ ...validEnv, AUTH_MODE: 'oidc' }).problems).toEqual([
       'OIDC_ISSUER: is required when AUTH_MODE is oidc',
