@@ -18,8 +18,10 @@ import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
 // Restart of the service with final consistency: three instances share the database and the
 // queues while an HTTP load and a queue load run. One instance is killed and started again, then
 // another one is stopped (SIGTERM where signals are delivered, SIGKILL on Windows) and started
-// again. The deaths are triggered by the work the instances logged, never by time. Every wallet
-// ends equal to its ledger, and every message and every HTTP transaction is applied once.
+// again. Each death is triggered by the HTTP answers received so far, never by time, and the test
+// proves it cut work short: HTTP bets still unanswered at each signal, requests sent again,
+// messages received again. Every wallet ends equal to its ledger, and every message and every
+// HTTP transaction is applied once.
 
 setDefaultTimeout(120_000);
 
@@ -28,15 +30,19 @@ const WALLETS = 4;
 const OPENING_BALANCE = '1000.00';
 const STAKE = { amount: '1.00', currency: CURRENCY };
 const HTTP_BETS_PER_WALLET = 15;
+const HTTP_BETS = WALLETS * HTTP_BETS_PER_WALLET;
 /** Two of them are referenced by the refunds and go at the end of the load. */
 const QUEUE_BETS_PER_WALLET = 15;
 const REFUNDS_PER_WALLET = 2;
 /** 1000.00 minus 30 bets of 1.00, plus the 2 refunds that give two of them back. */
 const EXPECTED_BALANCE = '972.00';
 
-/** Deaths fire once the instances logged more than this many handled wager transactions. */
-const FIRST_DEATH_AFTER = 20;
-const SECOND_DEATH_AFTER = 60;
+/**
+ * Deaths fire once more than this many HTTP bets were answered: a quarter and a half of them, so
+ * that at each signal many bets are still unanswered.
+ */
+const FIRST_DEATH_AFTER = HTTP_BETS / 4;
+const SECOND_DEATH_AFTER = HTTP_BETS / 2;
 const TRIGGER_TIMEOUT_MS = 60_000;
 const TRIGGER_INTERVAL_MS = 5;
 /** A SIGTERM waits for the consumer's long poll (up to 5 s) and its drain (up to 10 s). */
@@ -81,10 +87,10 @@ interface WalletLoad {
 }
 
 interface Death {
-  /** Handled wager transactions logged by all the instances when the death was triggered. */
-  readonly at: number;
-  /** HTTP bets already answered at that moment. */
+  /** HTTP bets already answered when the signal went out. */
   readonly httpAnswered: number;
+  /** Handled wager transactions logged by all the instances at that moment. */
+  readonly handled: number;
   readonly instance: Instance;
   readonly code: number;
   /** From the signal to the exit of the process. */
@@ -203,7 +209,8 @@ const stop = new AbortController();
 
 beforeAll(async () => {
   env = await createProcessEnv();
-  await Promise.all(NAMES.map((name) => env.start(name)));
+  // Every start settles before the hook ends, so none is still retrying when afterAll cleans up.
+  await valuesOf(NAMES.map((name) => env.start(name)));
 });
 
 afterAll(async () => {
@@ -232,23 +239,22 @@ function handledCount(): number {
   return linesOfAll('wager transaction handled').length;
 }
 
-/** Resolves with the count once the instances logged more than `limit` handled transactions. */
-async function handledPast(limit: number): Promise<number> {
+/** Resolves once the provider got more than `limit` final answers to its HTTP bets. */
+async function answeredPast(client: ProviderClient, limit: number): Promise<void> {
   try {
-    return await pollUntil(
-      `more than ${limit} wager transactions handled`,
+    await pollUntil(
+      `more than ${limit} HTTP bets answered`,
       async () => {
         if (stop.signal.aborted) {
           throw new Error('the test was left');
         }
-        const count = handledCount();
-        return count > limit ? count : undefined;
+        return client.answered > limit ? true : undefined;
       },
       { timeoutMs: TRIGGER_TIMEOUT_MS, intervalMs: TRIGGER_INTERVAL_MS },
     );
   } catch (error) {
     throw new Error(
-      `${error instanceof Error ? error.message : String(error)}; handled so far: ${handledCount()}`,
+      `${error instanceof Error ? error.message : String(error)}; answered so far: ${client.answered}`,
     );
   }
 }
@@ -347,9 +353,12 @@ describe('restart of the service', () => {
     http.catch(() => {});
     heads.catch(() => {});
 
+    // The counts are read right before the signal, which goes out synchronously: nothing can be
+    // answered in between.
     const killFirst = async (): Promise<Death> => {
-      const at = await handledPast(FIRST_DEATH_AFTER);
+      await answeredPast(client, FIRST_DEATH_AFTER);
       const httpAnswered = client.answered;
+      const handled = handledCount();
       const instance = current('instance-1');
       const signalledAt = performance.now();
       await instance.kill();
@@ -358,11 +367,12 @@ describe('restart of the service', () => {
       if (!stop.signal.aborted) {
         await env.start('instance-1');
       }
-      return { at, httpAnswered, instance, code, exitMs };
+      return { httpAnswered, handled, instance, code, exitMs };
     };
     const stopSecond = async (): Promise<Death> => {
-      const at = await handledPast(SECOND_DEATH_AFTER);
+      await answeredPast(client, SECOND_DEATH_AFTER);
       const httpAnswered = client.answered;
+      const handled = handledCount();
       const instance = current('instance-2');
       const signalledAt = performance.now();
       let code: number;
@@ -376,7 +386,7 @@ describe('restart of the service', () => {
       if (!stop.signal.aborted) {
         await env.start('instance-2');
       }
-      return { at, httpAnswered, instance, code, exitMs };
+      return { httpAnswered, handled, instance, code, exitMs };
     };
     const [first, second] = await valuesOf([killFirst(), stopSecond()]);
     if (first === undefined || second === undefined) {
@@ -408,6 +418,13 @@ describe('restart of the service', () => {
           externalTransactionId: message.data.externalTransactionId,
         })),
       ],
+      // Each refund is ahead of its bet in the wallet's group, so it waits for it.
+      waitedForReference: loads
+        .flatMap((load) => load.refunds)
+        .map((refund) => ({
+          providerId: refund.data.providerId,
+          externalTransactionId: refund.data.externalTransactionId,
+        })),
       balances: Object.fromEntries(wallets.map((wallet) => [wallet.id, EXPECTED_BALANCE])),
     });
     expect(report.wallets).toBe(WALLETS);
@@ -461,10 +478,16 @@ describe('restart of the service', () => {
     ).size;
     const replays = answers.filter((answer) => answer.body.idempotentReplay === true).length;
     console.info(
-      `restart: instance-1 killed at ${first.at} handled (${first.httpAnswered}/${bets.length} HTTP answered), exit in ${Math.round(first.exitMs)} ms; ` +
-        `instance-2 ${SECOND_STOP} at ${second.at} handled (${second.httpAnswered}/${bets.length} HTTP answered), exit in ${Math.round(second.exitMs)} ms; ` +
+      `restart: instance-1 killed at ${first.httpAnswered}/${bets.length} HTTP answered (${first.handled} handled), exit in ${Math.round(first.exitMs)} ms; ` +
+        `instance-2 ${SECOND_STOP} at ${second.httpAnswered}/${bets.length} HTTP answered (${second.handled} handled), exit in ${Math.round(second.exitMs)} ms; ` +
         `${client.resent} HTTP resends, ${replays} replays, at most ${client.limit.peak} in flight per instance; ` +
         `${redelivered} messages received more than once`,
     );
+    // Each death cut work short: bets were still unanswered at each signal, some went out again
+    // to another instance, and some messages came back to be received again.
+    expect(first.httpAnswered).toBeLessThan(bets.length);
+    expect(second.httpAnswered).toBeLessThan(bets.length);
+    expect(client.resent).toBeGreaterThan(0);
+    expect(redelivered).toBeGreaterThan(0);
   });
 });

@@ -75,9 +75,16 @@ function running(name: string): Instance {
 
 /** Starts every one of the three instances that is not running; resolves with the three. */
 async function startMissing(): Promise<Instance[]> {
-  await Promise.all(
+  // Every start settles before this resolves, so none is still retrying when afterAll cleans up.
+  const results = await Promise.allSettled(
     INSTANCES.filter((name) => !env.instances.get(name)?.running).map((name) => env.start(name)),
   );
+  const failure = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  );
+  if (failure !== undefined) {
+    throw failure.reason;
+  }
   return INSTANCES.map(running);
 }
 
