@@ -28,7 +28,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       NODE_ENV: test
       PORT: "3000"
@@ -62,6 +62,15 @@ jobs:
         run: bun run test:integration
       - name: Process tests
         run: bun run test:processes
+      - name: Load test, quick plan
+        run: bun run test:load -- --quick
+      - name: Load test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-report
+          path: load-results/
+          if-no-files-found: ignore
       - name: Full stack from a clean compose up
         run: |
           docker compose up -d --build --wait
