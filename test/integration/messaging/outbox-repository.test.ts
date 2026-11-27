@@ -389,8 +389,8 @@ describe('concurrent publishers', () => {
         const rows = await outbox.claimDue(NOW, 10);
         for (const row of rows) {
           row.markPublished(NOW);
-          await outbox.update(row);
         }
+        await outbox.updateAll(rows);
         claimedByA.resolve();
         await releaseA.promise;
         throw new WorkFailed('publisher died before committing');
@@ -417,7 +417,21 @@ describe('concurrent publishers', () => {
   });
 });
 
-describe('update', () => {
+describe('updateAll', () => {
+  /** A copy of the message as a reader saw it before any of the writes below. */
+  function copyOf(message: OutboxMessage): OutboxMessage {
+    return outboxMessageFromRow({
+      id: message.id,
+      aggregateId: message.aggregateId,
+      eventType: message.eventType,
+      payload: { ...message.payload },
+      occurredAt: message.occurredAt,
+      attempts: message.attempts,
+      nextAttemptAt: message.nextAttemptAt ?? null,
+      publishedAt: message.publishedAt ?? null,
+    });
+  }
+
   it('stores publishedAt after markPublished, and the message leaves claimDue', async () => {
     const message = pending();
     await insertCommitted(message);
@@ -429,7 +443,7 @@ describe('update', () => {
         throw new Error('nothing was claimed');
       }
       claimed.markPublished(publishedAt);
-      await outbox.update(claimed);
+      await outbox.updateAll([claimed]);
     });
 
     const row = await stored(message.id);
@@ -445,7 +459,7 @@ describe('update', () => {
 
     await db.runner.run(async () => {
       message.scheduleRetry(NOW);
-      await outbox.update(message);
+      await outbox.updateAll([message]);
     });
 
     const row = await stored(message.id);
@@ -457,27 +471,61 @@ describe('update', () => {
     expect(idsOf(await claim(nextAttemptAt, 10))).toEqual([message.id]);
   });
 
+  it('stores published and retried messages of one claimed batch, and leaves the other rows alone', async () => {
+    const at = (ms: number) => new Date(Date.parse('2026-11-26T11:00:00.000Z') + ms);
+    const firstPublished = rehydrated({ occurredAt: at(1) });
+    const firstRetried = rehydrated({ occurredAt: at(2) });
+    const retriedAgain = rehydrated({
+      occurredAt: at(3),
+      attempts: 2,
+      nextAttemptAt: new Date(NOW.getTime() - 1),
+    });
+    const secondPublished = rehydrated({ occurredAt: at(4), attempts: 1, nextAttemptAt: NOW });
+    const untouched = rehydrated({ occurredAt: at(5) });
+    await insertCommitted(firstPublished, firstRetried, retriedAgain, secondPublished, untouched);
+    const publishedAt = new Date('2026-11-26T12:00:00.789Z');
+
+    const written = await db.runner.run(async () => {
+      const claimed = await outbox.claimDue(NOW, 4);
+      const [a, b, c, d] = claimed;
+      if (a === undefined || b === undefined || c === undefined || d === undefined) {
+        throw new Error('four messages were expected');
+      }
+      a.markPublished(publishedAt);
+      b.scheduleRetry(publishedAt);
+      c.scheduleRetry(publishedAt);
+      d.markPublished(publishedAt);
+      await outbox.updateAll(claimed);
+      return claimed;
+    });
+
+    expect(idsOf(written)).toEqual(
+      idsOf([firstPublished, firstRetried, retriedAgain, secondPublished]),
+    );
+    expect(written.map((m) => [m.attempts, m.publishedAt !== undefined])).toEqual([
+      [0, true],
+      [1, false],
+      [3, false],
+      [1, true],
+    ]);
+    for (const message of written) {
+      expect(stateOf(await stored(message.id))).toEqual(stateOf(message));
+    }
+    expect(stateOf(await stored(untouched.id))).toEqual(stateOf(untouched));
+  });
+
   it('throws ConcurrentModificationError for a message already published in the database', async () => {
     const message = pending();
     await insertCommitted(message);
     // A copy read before the publish committed.
-    const stale = outboxMessageFromRow({
-      id: message.id,
-      aggregateId: message.aggregateId,
-      eventType: message.eventType,
-      payload: { ...message.payload },
-      occurredAt: message.occurredAt,
-      attempts: 0,
-      nextAttemptAt: null,
-      publishedAt: null,
-    });
+    const stale = copyOf(message);
     const publishedAt = new Date('2026-11-26T12:00:00.789Z');
     message.markPublished(publishedAt);
-    await db.runner.run(() => outbox.update(message));
+    await db.runner.run(() => outbox.updateAll([message]));
     stale.scheduleRetry(NOW);
 
-    const error = await db.runner.run(() => outbox.update(stale)).catch((e: unknown) => e);
-    const again = await db.runner.run(() => outbox.update(message)).catch((e: unknown) => e);
+    const error = await db.runner.run(() => outbox.updateAll([stale])).catch((e: unknown) => e);
+    const again = await db.runner.run(() => outbox.updateAll([message])).catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(ConcurrentModificationError);
     expect(again).toBeInstanceOf(ConcurrentModificationError);
@@ -487,14 +535,78 @@ describe('update', () => {
     expect(row?.nextAttemptAt).toBeUndefined();
   });
 
-  it('throws ConcurrentModificationError for a message that is not stored', async () => {
-    const message = pending();
-    message.markPublished(NOW);
+  it('keeps nothing of the batch when another transaction already published one of its rows', async () => {
+    const [first, middle, last] = [pending(), pending(), pending()];
+    await insertCommitted(first, middle, last);
+    // Copies read before another transaction publishes the middle row and commits.
+    const stale = [first, middle, last].map(copyOf);
+    const publishedAt = new Date('2026-11-26T12:00:00.789Z');
+    middle.markPublished(publishedAt);
+    await db.runner.run(() => outbox.updateAll([middle]));
+    const [staleFirst, staleMiddle, staleLast] = stale;
+    staleFirst?.markPublished(NOW);
+    staleMiddle?.scheduleRetry(NOW);
+    staleLast?.markPublished(NOW);
 
-    const error = await db.runner.run(() => outbox.update(message)).catch((e: unknown) => e);
+    const error = await db.runner.run(() => outbox.updateAll(stale)).catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(ConcurrentModificationError);
-    expect(await stored(message.id)).toBeUndefined();
+    const rows = [await stored(first.id), await stored(middle.id), await stored(last.id)];
+    expect(
+      rows.map((row) => [row?.attempts, row?.nextAttemptAt, row?.publishedAt?.toISOString()]),
+    ).toEqual([
+      [0, undefined, undefined],
+      [0, undefined, publishedAt.toISOString()],
+      [0, undefined, undefined],
+    ]);
+  });
+
+  it('keeps nothing of the batch when one of its rows is not stored', async () => {
+    const [first, missing, last] = [pending(), pending(), pending()];
+    await insertCommitted(first, last);
+    for (const message of [first, missing, last]) {
+      message.markPublished(NOW);
+    }
+
+    const error = await db.runner
+      .run(() => outbox.updateAll([first, missing, last]))
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ConcurrentModificationError);
+    expect((await stored(first.id))?.isPending()).toBe(true);
+    expect((await stored(last.id))?.isPending()).toBe(true);
+    expect(await stored(missing.id)).toBeUndefined();
+  });
+
+  it('throws ConcurrentModificationError for a batch that names a row twice', async () => {
+    const message = pending();
+    await insertCommitted(message);
+    message.scheduleRetry(NOW);
+
+    const error = await db.runner
+      .run(() => outbox.updateAll([message, message]))
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ConcurrentModificationError);
+    const row = await stored(message.id);
+    expect(row?.attempts).toBe(0);
+    expect(row?.nextAttemptAt).toBeUndefined();
+  });
+
+  it('sends no SQL for an empty list', async () => {
+    const error = await db.runner
+      .run(async () => {
+        const tx = db.runner.transactionalEntityManager();
+        // An aborted transaction refuses every statement, so resolving below proves no SQL was sent.
+        await tx.execute('SELECT 1/0').catch(() => undefined);
+        await outbox.updateAll([]);
+        const refused = await tx.execute('SELECT 1').catch((e: unknown) => e);
+        expect((refused as { code?: unknown }).code).toBe('25P02');
+        throw new WorkFailed('roll back the aborted transaction');
+      })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(WorkFailed);
   });
 
   it('reads its own writes inside the same transaction', async () => {
@@ -505,10 +617,10 @@ describe('update', () => {
       await outbox.insertAll([message]);
       const afterInsert = await outbox.claimDue(NOW, 10);
       message.scheduleRetry(NOW);
-      await outbox.update(message);
+      await outbox.updateAll([message]);
       const afterRetry = await outbox.claimDue(FAR_FUTURE, 10);
       message.markPublished(NOW);
-      await outbox.update(message);
+      await outbox.updateAll([message]);
       const afterPublish = await outbox.claimDue(FAR_FUTURE, 10);
       return { afterInsert, afterRetry, afterPublish };
     });
@@ -533,12 +645,16 @@ describe('outside a transaction', () => {
     await expect(outbox.insertAll([])).rejects.toBeInstanceOf(TransactionRequiredError);
   });
 
-  it('update throws TransactionRequiredError and writes nothing', async () => {
+  it('updateAll throws TransactionRequiredError and writes nothing', async () => {
     const message = pending();
     await insertCommitted(message);
     message.markPublished(NOW);
 
-    await expect(outbox.update(message)).rejects.toBeInstanceOf(TransactionRequiredError);
+    await expect(outbox.updateAll([message])).rejects.toBeInstanceOf(TransactionRequiredError);
     expect((await stored(message.id))?.isPending()).toBe(true);
+  });
+
+  it('updateAll throws TransactionRequiredError even for an empty list', async () => {
+    await expect(outbox.updateAll([])).rejects.toBeInstanceOf(TransactionRequiredError);
   });
 });

@@ -114,7 +114,7 @@ export class OutboxPublisher {
     return report;
   }
 
-  /** Inside the transaction: claim, publish with the rows still locked, mark each row. */
+  /** Inside the transaction: claim, publish with the rows still locked, mark the rows at once. */
   private async publishClaimed(): Promise<PassOutcome | undefined> {
     const due = await this.outbox.claimDue(this.clock.now(), this.batchSize);
     if (due.length === 0) {
@@ -133,8 +133,8 @@ export class OutboxPublisher {
         message.scheduleRetry(at);
         failed.push({ message, reason });
       }
-      await this.outbox.update(message);
     }
+    await this.outbox.updateAll(due);
     return { at, published, failed };
   }
 
