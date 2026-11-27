@@ -1,0 +1,342 @@
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { seriesKey } from '../../../src/platform/in-memory-metrics.ts';
+import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
+import type {
+  ReconcileWalletOutcome,
+  ReconciliationReport,
+} from '../../../src/wallet/application/wallet.contract.ts';
+import type { LedgerReader } from '../../../src/wallet/domain/ledger-reader.ts';
+import { WalletLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
+import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import {
+  insertProcessedTransaction,
+  newId,
+  openEmptyWallet,
+  openWallet,
+  sqlOf,
+  transactionRow,
+  walletBalances,
+} from '../support/fixtures.ts';
+import { pollUntil } from '../support/poll.ts';
+import { backendPid, CURRENCY, deferred, intercept, walletApplication } from './support.ts';
+
+// ReconcileWalletUseCase over the real repositories. Divergences cannot be committed while the
+// triggers are on, so they are forged with the user triggers of one table switched off for the
+// statement that breaks the rule.
+
+const RECONCILIATIONS_CONSISTENT = seriesKey('wallet_reconciliations_total', {
+  consistent: 'true',
+});
+const RECONCILIATIONS_DIVERGENT = seriesKey('wallet_reconciliations_total', {
+  consistent: 'false',
+});
+const DIVERGENCES = seriesKey('wallet_reconciliation_divergences_total');
+
+let db: TestDatabase;
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+});
+
+afterAll(async () => {
+  await db?.drop();
+});
+
+/** The report as plain values, money as decimal strings. */
+function reportOf(outcome: ReconcileWalletOutcome) {
+  if (outcome.type !== 'RECONCILED') {
+    throw new Error(`expected RECONCILED, got ${outcome.type}`);
+  }
+  const report: ReconciliationReport = outcome.report;
+  for (const money of [report.storedBalance, report.calculatedBalance, report.difference]) {
+    expect(money.currency).toBe(CURRENCY);
+  }
+  return {
+    walletId: report.walletId,
+    storedBalance: report.storedBalance.toJSON().amount,
+    calculatedBalance: report.calculatedBalance.toJSON().amount,
+    difference: report.difference.toJSON().amount,
+    consistent: report.consistent,
+    checkedEntries: report.checkedEntries,
+  };
+}
+
+/** Commits a new stored balance with no ledger entry: the wallets triggers off for that UPDATE. */
+async function forgeStoredBalance(walletId: string, balance: string): Promise<void> {
+  await db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    await sql('ALTER TABLE wallets DISABLE TRIGGER USER');
+    await sql('UPDATE wallets SET balance = ? WHERE id = ?', [balance, walletId]);
+    await sql('ALTER TABLE wallets ENABLE TRIGGER USER');
+  });
+}
+
+/**
+ * Commits a PROCESSED BET of `amount` and a DEBIT entry from `amount` to 0.00 at version 2 on a
+ * wallet whose balance stays where it is: the ledger triggers off for that INSERT.
+ */
+async function forgeDebitEntry(
+  wallet: { id: string; playerId: string },
+  amount: string,
+): Promise<void> {
+  await db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    const bet = transactionRow({
+      walletId: wallet.id,
+      playerId: wallet.playerId,
+      kind: 'BET',
+      status: 'PROCESSED',
+      amount,
+      observedBalanceAmount: '0.00',
+    });
+    await em.insert(WagerTransactionRecord, bet);
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    await em.insert(WalletLedgerEntryRecord, {
+      id: newId(),
+      walletId: wallet.id,
+      transactionId: bet.id,
+      direction: 'DEBIT',
+      amount,
+      currency: CURRENCY,
+      balanceBefore: amount,
+      balanceAfter: '0.00',
+      walletVersion: 2,
+      createdAt: new Date(),
+    });
+    await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+  });
+}
+
+/** The wallet row and its ledger as they are now, to prove nothing was corrected. */
+async function snapshot(walletId: string) {
+  const [wallet] = await db.sql<{ balance: string; version: number; updated_at: string }>(
+    'SELECT balance::text AS balance, version, updated_at::text AS updated_at FROM wallets WHERE id = ?',
+    [walletId],
+  );
+  return { wallet, ledger: await walletBalances(db, walletId) };
+}
+
+describe('a consistent wallet', () => {
+  it('reports the stored balance equal to the ledger after several movements, and counts it', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    for (const [kind, amount] of [
+      ['BET', '30.00'],
+      ['WIN', '50.00'],
+      ['BET', '20.00'],
+    ] as const) {
+      await insertProcessedTransaction(db, {
+        walletId: wallet.id,
+        playerId: wallet.playerId,
+        kind,
+        amount,
+      });
+    }
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: '100.00',
+      calculatedBalance: '100.00',
+      difference: '0.00',
+      consistent: true,
+      checkedEntries: 4,
+    });
+    expect(app.runner.runs).toBe(1);
+    expect(app.metrics.snapshot().counters).toEqual({ [RECONCILIATIONS_CONSISTENT]: 1 });
+    expect(app.logger.lines).toEqual([]);
+  });
+
+  it('reports a zero-balance wallet without entries as consistent', async () => {
+    const { wallet } = await openEmptyWallet(db);
+    const app = walletApplication(db);
+
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toEqual({
+      walletId: wallet.id,
+      storedBalance: '0.00',
+      calculatedBalance: '0.00',
+      difference: '0.00',
+      consistent: true,
+      checkedEntries: 0,
+    });
+  });
+});
+
+describe('a divergent wallet', () => {
+  it('reports a positive difference when the stored balance is above the ledger, and corrects nothing', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await forgeStoredBalance(wallet.id, '105.00');
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: '105.00',
+      calculatedBalance: '100.00',
+      difference: '5.00',
+      consistent: false,
+      checkedEntries: 1,
+    });
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(before.ledger).toEqual({ stored: '105.00', reconstructed: '100.00', entryCount: 1 });
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.lines).toEqual([
+      {
+        level: 'warn',
+        fields: { walletId: wallet.id, checkedEntries: 1, consistent: false },
+        message: 'wallet reconciliation found a divergence',
+      },
+    ]);
+    const logged = app.logger.serialized();
+    for (const value of ['105.00', '100.00', '5.00', wallet.playerId]) {
+      expect(logged).not.toContain(value);
+    }
+
+    // Reconciling again finds the same divergence: the first run changed nothing.
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toEqual(report);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 2,
+      [RECONCILIATIONS_DIVERGENT]: 2,
+    });
+  });
+
+  it('reports a negative difference when the stored balance is below the ledger', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await insertProcessedTransaction(db, {
+      walletId: wallet.id,
+      playerId: wallet.playerId,
+      kind: 'BET',
+      amount: '40.00',
+    });
+    await forgeStoredBalance(wallet.id, '55.00');
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: '55.00',
+      calculatedBalance: '60.00',
+      difference: '-5.00',
+      consistent: false,
+      checkedEntries: 2,
+    });
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.lines.map((line) => [line.level, line.fields])).toEqual([
+      ['warn', { walletId: wallet.id, checkedEntries: 2, consistent: false }],
+    ]);
+    const logged = app.logger.serialized();
+    for (const value of ['55.00', '60.00', '5.00']) {
+      expect(logged).not.toContain(value);
+    }
+  });
+
+  it('reports a negative calculated balance when the ledger debits more than it credits', async () => {
+    const { wallet } = await openEmptyWallet(db);
+    await forgeDebitEntry(wallet, '50.00');
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: '0.00',
+      calculatedBalance: '-50.00',
+      difference: '50.00',
+      consistent: false,
+      checkedEntries: 1,
+    });
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+  });
+});
+
+describe('a wallet that does not exist', () => {
+  it('answers WALLET_NOT_FOUND for an unknown id and for an id that is not a UUID, with no metric or log', async () => {
+    const app = walletApplication(db);
+
+    expect(await app.reconcile.execute(newId())).toEqual({ type: 'WALLET_NOT_FOUND' });
+    expect(await app.reconcile.execute('not-a-uuid')).toEqual({ type: 'WALLET_NOT_FOUND' });
+    expect(app.runner.runs).toBe(2);
+    expect(app.metrics.snapshot().counters).toEqual({});
+    expect(app.logger.lines).toEqual([]);
+  });
+});
+
+describe('the wallet lock', () => {
+  it('holds the wallet while it sums the ledger: a movement waits for it, and the report sees one state', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    const app = walletApplication(db);
+    const real = app.ledger;
+    const summing = deferred<number>();
+    const release = deferred();
+    // Stops the reconciliation inside its run, after the lock and before the sum.
+    const gatedLedger = intercept<LedgerReader>(real, {
+      summarize: async (walletId, currency) => {
+        summing.resolve(await backendPid(db));
+        await release.promise;
+        return real.summarize(walletId, currency);
+      },
+    });
+    const gated = walletApplication(db, { ledger: gatedLedger });
+
+    const reconciliation = gated.reconcile.execute(wallet.id);
+    const holder = await summing.promise;
+    // Its own transaction on another connection: it locks the wallet row before moving it.
+    const movement = insertProcessedTransaction(db, {
+      walletId: wallet.id,
+      playerId: wallet.playerId,
+      kind: 'BET',
+      amount: '30.00',
+    });
+    try {
+      await pollUntil(
+        'the movement to wait for the lock the reconciliation holds',
+        async () => {
+          const [row] = await db.sql<{ waiting: number }>(
+            `SELECT count(*)::integer AS waiting
+               FROM pg_stat_activity
+              WHERE ?::integer = ANY(pg_blocking_pids(pid))`,
+            [holder],
+          );
+          return (row?.waiting ?? 0) > 0 ? true : undefined;
+        },
+        { timeoutMs: 5_000, intervalMs: 10 },
+      );
+    } finally {
+      release.resolve();
+    }
+
+    // Balance and ledger were both read before the waiting movement.
+    expect(reportOf(await reconciliation)).toEqual({
+      walletId: wallet.id,
+      storedBalance: '100.00',
+      calculatedBalance: '100.00',
+      difference: '0.00',
+      consistent: true,
+      checkedEntries: 1,
+    });
+    await movement;
+    expect(reportOf(await app.reconcile.execute(wallet.id))).toMatchObject({
+      storedBalance: '70.00',
+      calculatedBalance: '70.00',
+      consistent: true,
+      checkedEntries: 2,
+    });
+  }, 15_000);
+});
