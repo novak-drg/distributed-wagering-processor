@@ -4,9 +4,10 @@ import type { TransactionRunnerOptions } from '../../../src/database/mikro-orm-t
 import type { Authenticator } from '../../../src/http/auth/authenticator.ts';
 import { seriesKey } from '../../../src/platform/in-memory-metrics.ts';
 import type { CounterName, MetricLabels } from '../../../src/shared/metrics.ts';
-import { LogCapture, type LogRecord, type RunningApp, startApp } from '../support/app-factory.ts';
+import { LogCapture, type RunningApp, startApp } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
-import { newId } from '../support/fixtures.ts';
+import { markGeneratedAmounts, markGeneratedTexts, newId } from '../support/fixtures.ts';
+import { findLeaks } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { expectWalletIntact } from '../wagering-application/support.ts';
 
@@ -125,6 +126,7 @@ export async function startApi(options: ApiContextOptions = {}): Promise<ApiCont
 export function newPlayerId(ctx: ApiContext): string {
   const playerId = `player-${newId()}`;
   ctx.secretTexts.add(playerId);
+  markGeneratedTexts(playerId);
   return playerId;
 }
 
@@ -133,6 +135,7 @@ export function secretAmounts(ctx: ApiContext, ...amounts: string[]): void {
   for (const amount of amounts) {
     ctx.secretAmounts.add(amount);
   }
+  markGeneratedAmounts(...amounts);
 }
 
 export function money(amount: string, currency = CURRENCY): { amount: string; currency: string } {
@@ -178,6 +181,7 @@ export function bet(
   overrides: JsonBody = {},
 ): Submission {
   secretAmounts(ctx, amount);
+  markGeneratedTexts(wallet.playerId);
   const body: JsonBody = {
     providerId: PROVIDER,
     externalTransactionId: `ext-${newId()}`,
@@ -191,6 +195,7 @@ export function bet(
   };
   const key = `${String(body.providerId)}:${String(body.externalTransactionId)}`;
   ctx.secretTexts.add(key);
+  markGeneratedTexts(key);
   return { key, body };
 }
 
@@ -275,68 +280,17 @@ export async function expectEveryWalletConsistent(ctx: ApiContext): Promise<numb
 
 // ---- logs ----------------------------------------------------------------------------------
 
-/** Fields that would carry a player, an amount, a balance or a key if they ever were logged. */
-const FORBIDDEN_LOG_FIELDS = new Set([
-  'playerId',
-  'money',
-  'amount',
-  'balance',
-  'initialBalance',
-  'storedBalance',
-  'calculatedBalance',
-  'difference',
-  'balanceBefore',
-  'balanceAfter',
-  'idempotencyKey',
-  'payloadHash',
-]);
-
-/** Every string value and every key of a log record, `time` left out (it is not input). */
-function stringsOf(value: unknown, keys: string[], strings: string[]): void {
-  if (typeof value === 'string') {
-    strings.push(value);
-  } else if (Array.isArray(value)) {
-    for (const item of value) {
-      stringsOf(item, keys, strings);
-    }
-  } else if (typeof value === 'object' && value !== null) {
-    for (const [key, item] of Object.entries(value)) {
-      keys.push(key);
-      if (key !== 'time') {
-        stringsOf(item, keys, strings);
-      }
-    }
-  }
-}
-
 /**
  * No captured line holds a player id or key of this file anywhere, no string in it holds an amount
  * or balance used (numbers such as durationMs are not amounts: money never leaves as a number),
  * and no line has a field that carries such data.
  */
 export function expectNoSensitiveLogs(ctx: ApiContext): number {
-  const leaks: string[] = [];
-  for (const line of ctx.logs.raw) {
-    for (const secret of ctx.secretTexts) {
-      if (line.includes(secret)) {
-        leaks.push(`text in: ${line}`);
-      }
-    }
-    const keys: string[] = [];
-    const strings: string[] = [];
-    stringsOf(JSON.parse(line) as LogRecord, keys, strings);
-    for (const key of keys) {
-      if (FORBIDDEN_LOG_FIELDS.has(key)) {
-        leaks.push(`field ${key} in: ${line}`);
-      }
-    }
-    for (const amount of ctx.secretAmounts) {
-      if (strings.some((text) => text.includes(amount))) {
-        leaks.push(`amount in: ${line}`);
-      }
-    }
-  }
-  expect(leaks).toEqual([]);
+  const leaks = findLeaks(
+    ctx.logs.raw.map((line) => ({ source: 'app', line })),
+    { texts: ctx.secretTexts, amounts: ctx.secretAmounts },
+  );
+  expect(leaks.map((leak) => `${leak.reason} in: ${leak.line}`)).toEqual([]);
   return ctx.logs.raw.length;
 }
 

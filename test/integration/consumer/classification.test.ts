@@ -3,6 +3,7 @@ import type { Message } from '@aws-sdk/client-sqs';
 import type { SqsQueueConsumer } from '../../../src/messaging/sqs/sqs-queue-consumer.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { createTestQueues, type TestQueues } from '../support/queues.ts';
 import { type WagerMessage, wagerMessage } from '../support/wager-messages.ts';
@@ -21,6 +22,9 @@ import {
   receiveAll,
   waitUntilEmpty,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('30.00', '500.00');
 
 // Section 10 ("distinguish business, transient and permanent errors") and section 13 ("retry and
 // DLQ"): every outcome the consumer acks or dead-letters at once, against real queues. One batch
@@ -152,7 +156,9 @@ beforeAll(async () => {
     }),
   );
 
-  await send('invalidJson', '{"messageId": "msg-1", "type": not json', 'invalid-json');
+  const invalidJson = '{"messageId": "msg-1", "type": not json';
+  markSensitiveText(invalidJson);
+  await send('invalidJson', invalidJson, 'invalid-json');
   await send(
     'invalidEnvelope',
     JSON.stringify({ ...wagerMessage(walletOf('envelope')), type: 'WagerTransactionProcessed' }),

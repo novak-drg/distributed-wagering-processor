@@ -17,8 +17,23 @@ import {
   transactionRow,
   walletBalances,
 } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { backendPid, CURRENCY, deferred, intercept, walletApplication } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount(
+  '0.00',
+  '5.00',
+  '20.00',
+  '30.00',
+  '40.00',
+  '50.00',
+  '55.00',
+  '60.00',
+  '70.00',
+  '105.00',
+);
 
 // ReconcileWalletUseCase over the real repositories. Divergences cannot be committed while the
 // triggers are on, so they are forged with the user triggers of one table switched off for the

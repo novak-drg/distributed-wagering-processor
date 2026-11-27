@@ -11,6 +11,7 @@ import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transac
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   brl,
   command,
@@ -21,6 +22,7 @@ import {
   FixedClock,
   type Harness,
   ledgerOf,
+  newKey,
   newWallet,
   ROUND,
   storedTransaction,
@@ -28,6 +30,18 @@ import {
   type WalletRef,
   walletState,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount(
+  '5.00',
+  '15.00',
+  '75.00',
+  '130.00',
+  '135.00',
+  '150.00',
+  '975.00',
+  '99999999999999999.99',
+);
 
 // Section 7 through the use case, one rule at a time, with what the database holds afterwards.
 
@@ -727,7 +741,7 @@ describe('wallet checks', () => {
 
     const outcome = await execute({
       ...original,
-      idempotencyKey: `other-${newId()}`,
+      idempotencyKey: newKey('other'),
       walletId: 'not-a-uuid',
     });
 

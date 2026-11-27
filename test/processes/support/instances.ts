@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { Subprocess } from 'bun';
 import { findClosedPort, type LogRecord } from '../../integration/support/app-factory.ts';
 import { integrationEnv } from '../../integration/support/env.ts';
+import { recordLogLine } from '../../integration/support/log-hygiene.ts';
 import { pollUntil } from '../../integration/support/poll.ts';
 
 // Real application processes for the tests: spawned through instance-main.ts, observed through
@@ -124,6 +125,7 @@ function logRecordOf(line: string): LogRecord | undefined {
 
 /** Every stdout line of every instance passes here, once, in the order written. */
 function recordLine(instance: SpawnedInstance, line: string): void {
+  recordLogLine(instance.name, line);
   const record = logRecordOf(line);
   if (record === undefined) {
     instance.rawStdout.push(line);

@@ -29,7 +29,7 @@ import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/per
 import type { TestDatabase } from '../support/database.ts';
 import { pollUntil } from '../support/poll.ts';
 import type { TestQueueRole, TestQueues } from '../support/queues.ts';
-import { expectWalletIntact } from '../wagering-application/support.ts';
+import { expectWalletIntact, recordHarnessLine } from '../wagering-application/support.ts';
 
 // The consumer of the wager queue built straight from its classes (no Nest module): the real use
 // case over a test database, the real handler, and SqsQueueConsumer over the test queues.
@@ -42,7 +42,7 @@ export interface LogLine {
   readonly correlationId: string | undefined;
 }
 
-/** Keeps every line in memory with the correlation id in context. */
+/** Keeps every line in memory with the correlation id in context, and for the log sweep. */
 export class CorrelatedLogger implements ApplicationLogger {
   readonly lines: LogLine[] = [];
 
@@ -68,6 +68,7 @@ export class CorrelatedLogger implements ApplicationLogger {
 
   private keep(level: LogLine['level'], fields: LogFields, message: string): void {
     this.lines.push({ level, fields, message, correlationId: getCorrelationId() });
+    recordHarnessLine(level, message, fields);
   }
 }
 

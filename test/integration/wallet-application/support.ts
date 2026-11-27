@@ -16,6 +16,8 @@ import type { WalletRepository } from '../../../src/wallet/domain/wallet-reposit
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import type { TestDatabase } from '../support/database.ts';
+import { markGeneratedAmounts } from '../support/fixtures.ts';
+import { recordHarnessLine } from '../wagering-application/support.ts';
 
 // The wallet use cases built by hand over the real repositories, as the module wiring does, with
 // a recording logger, in-memory metrics and a fixed clock.
@@ -23,6 +25,7 @@ import type { TestDatabase } from '../support/database.ts';
 export const CURRENCY = 'BRL';
 
 export function brl(amount: string): Money {
+  markGeneratedAmounts(amount);
   return Money.from({ amount, currency: CURRENCY });
 }
 
@@ -32,7 +35,7 @@ export interface LogLine {
   message: string;
 }
 
-/** Keeps every line in memory, fields copied as they were when logged. */
+/** Keeps every line in memory, fields copied as they were when logged, and for the log sweep. */
 export class RecordingLogger implements ApplicationLogger {
   readonly lines: LogLine[] = [];
 
@@ -59,6 +62,7 @@ export class RecordingLogger implements ApplicationLogger {
 
   private record(level: LogLine['level'], fields: LogFields, message: string): void {
     this.lines.push({ level, fields: structuredClone({ ...fields }), message });
+    recordHarnessLine(level, message, fields);
   }
 }
 

@@ -11,6 +11,7 @@ import {
 import { waitUntilEmpty } from '../consumer/support.ts';
 import { drainEvents, outboxRows } from '../outbox/support.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   createWorld,
   linesWith,
@@ -20,6 +21,9 @@ import {
   waitForStatus,
   waitUntilOutboxPublished,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('75.00');
 
 // The application as it runs in the Compose file, workers included: a wallet opened over HTTP, a
 // message on the wager queue, the transaction read back over HTTP and its events on the events queue.

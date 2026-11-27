@@ -7,6 +7,7 @@ import type { AuthenticationRequest, Authenticator } from '../../../src/http/aut
 import type { Principal } from '../../../src/http/auth/principal.ts';
 import { type RunningApp, startApp } from '../support/app-factory.ts';
 import { newId } from '../support/fixtures.ts';
+import { newKey } from '../wagering-application/support.ts';
 import {
   ApiClient,
   type ApiContext,
@@ -92,7 +93,7 @@ describe('with an authenticator that refuses everything', () => {
         refusing.api.post(
           '/wagering/transactions',
           bet(refusing, { id: walletId, playerId: newPlayerId(refusing) }, '1.00').body,
-          { [IDEMPOTENCY_KEY]: `key-${newId()}` },
+          { [IDEMPOTENCY_KEY]: newKey('key') },
         ),
       // The guard runs before validation: an invalid request is refused as unauthenticated too.
       () => refusing.api.post('/wagering/transactions', { nonsense: true }),
@@ -163,7 +164,7 @@ describe('with a caller bound to one provider', () => {
     const response = await boundApi.post(
       '/wagering/transactions',
       { providerId: 'provider-b' },
-      { [IDEMPOTENCY_KEY]: `key-${newId()}`, ...asProvider(PROVIDER) },
+      { [IDEMPOTENCY_KEY]: newKey('key'), ...asProvider(PROVIDER) },
     );
 
     expect(response.status).toBe(400);

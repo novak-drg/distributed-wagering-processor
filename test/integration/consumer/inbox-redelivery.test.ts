@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { createTestQueues } from '../support/queues.ts';
 import { wagerMessage } from '../support/wager-messages.ts';
@@ -16,6 +17,9 @@ import {
   queueMessageOf,
   waitUntilEmpty,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('25.00');
 
 // Section 13: "inbox and redelivery" and concurrency item 5 (the worker dies after the commit and
 // before the ack, simulated in the process), through SqsQueueConsumer over real queues.

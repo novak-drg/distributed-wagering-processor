@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { type EntityManager, MikroORM } from '@mikro-orm/postgresql';
+import { Global, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { ConfigModule } from '../../../src/config/config.module.ts';
 import {
@@ -19,7 +20,9 @@ import { OUTBOX_REPOSITORY } from '../../../src/messaging/domain/outbox-reposito
 import { MessagingPersistenceModule } from '../../../src/messaging/infrastructure/persistence/messaging-persistence.module.ts';
 import { MikroOrmInboxRepository } from '../../../src/messaging/infrastructure/persistence/mikro-orm-inbox.repository.ts';
 import { MikroOrmOutboxRepository } from '../../../src/messaging/infrastructure/persistence/mikro-orm-outbox.repository.ts';
+import { PrometheusMetrics } from '../../../src/platform/prometheus-metrics.ts';
 import { TransientFailureError } from '../../../src/shared/errors.ts';
+import { METRICS } from '../../../src/shared/metrics.ts';
 import {
   TRANSACTION_RUNNER,
   type TransactionRunner,
@@ -35,6 +38,7 @@ import {
   WALLET_REPOSITORY,
   type WalletRepository,
 } from '../../../src/wallet/domain/wallet-repository.ts';
+import { LockTimingWalletRepository } from '../../../src/wallet/infrastructure/persistence/lock-timing-wallet.repository.ts';
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import { WalletPersistenceModule } from '../../../src/wallet/infrastructure/persistence/wallet-persistence.module.ts';
@@ -299,19 +303,28 @@ describe('MikroOrmTransactionRunner connection failures', () => {
   });
 });
 
+const metrics = new PrometheusMetrics();
+
+/** Stands in for PlatformModule, which provides METRICS globally in the application. */
+@Global()
+@Module({ providers: [{ provide: METRICS, useValue: metrics }], exports: [METRICS] })
+class MetricsModule {}
+
 describe('persistence modules', () => {
   it('provide every repository under its token, over the one runner of DatabaseModule', async () => {
     const { wallet } = await openWallet(db, { balance: '100.00' });
     const moduleRef = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot(db.config),
+        MetricsModule,
         WalletPersistenceModule,
         WageringPersistenceModule,
         MessagingPersistenceModule,
       ],
     }).compile();
     try {
-      const wallets = moduleRef.get<WalletRepository>(WALLET_REPOSITORY);
+      const lockTimed = moduleRef.get<WalletRepository>(WALLET_REPOSITORY);
+      const wallets = moduleRef.get(MikroOrmWalletRepository);
       const transactions = moduleRef.get<WagerTransactionRepository>(WAGER_TRANSACTION_REPOSITORY);
       const repositories = [
         wallets,
@@ -322,26 +335,28 @@ describe('persistence modules', () => {
       ];
       const runner = moduleRef.get<TransactionRunner>(TRANSACTION_RUNNER);
 
-      expect(wallets).toBeInstanceOf(MikroOrmWalletRepository);
+      // The wallet token is the class provider with its row locks timed; the others are aliases.
+      expect(lockTimed).toBeInstanceOf(LockTimingWalletRepository);
+      expect(Reflect.get(lockTimed as object, 'inner') === wallets).toBe(true);
+      expect(Reflect.get(lockTimed as object, 'metrics')).toBe(metrics);
       expect(repositories[1]).toBeInstanceOf(MikroOrmLedgerReader);
       expect(transactions).toBeInstanceOf(MikroOrmWagerTransactionRepository);
       expect(repositories[3]).toBeInstanceOf(MikroOrmInboxRepository);
       expect(repositories[4]).toBeInstanceOf(MikroOrmOutboxRepository);
-      // Each token is an alias of the class provider, not a second instance.
-      expect(moduleRef.get(MikroOrmWalletRepository) === wallets).toBe(true);
       for (const repository of repositories) {
         expect(Reflect.get(repository as object, 'runner')).toBe(runner);
       }
       expect(moduleRef.get(TRANSACTION_RUNNER_OPTIONS)).toEqual(DEFAULT_TRANSACTION_RUNNER_OPTIONS);
 
       const read = await runner.run(async () => ({
-        wallet: await wallets.lockById(wallet.id),
+        wallet: await lockTimed.lockById(wallet.id),
         timeouts: await sessionTimeouts(
           moduleRef.get(MikroOrmTransactionRunner).transactionalEntityManager(),
         ),
       }));
 
       expect(read.wallet?.id).toBe(wallet.id);
+      expect(metrics.snapshot().histograms.wallet_lock_wait_seconds?.count).toBe(1);
       expect(read.timeouts).toMatchObject({
         lockTimeout: '5s',
         statementTimeout: '15s',

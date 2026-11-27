@@ -14,6 +14,7 @@ import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transac
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId, openWallet } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   backendPid,
   bound,
@@ -28,6 +29,7 @@ import {
   FixedClock,
   inboxRow,
   ledgerOf,
+  newKey,
   newWallet,
   tablesSnapshot,
   transactionsOf,
@@ -35,6 +37,9 @@ import {
   waitForLockWaiters,
   walletState,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('75.00');
 
 // Section 11: inbox, transaction, balance, ledger entry and outbox are one SQL transaction. And the
 // queue entry of section 10: the inbox row comes first and stops a redelivery.
@@ -212,7 +217,7 @@ describe('inbox', () => {
     ],
     [
       'EXTERNAL_TRANSACTION_CONFLICT',
-      (cmd: SubmitWagerTransactionCommand) => ({ ...cmd, idempotencyKey: `other-${newId()}` }),
+      (cmd: SubmitWagerTransactionCommand) => ({ ...cmd, idempotencyKey: newKey('other') }),
     ],
   ])(
     '%s through the queue leaves its inbox row unprocessed and writes nothing else, on every delivery',
@@ -311,7 +316,7 @@ describe('inbox', () => {
     const before = await tablesSnapshot(db);
 
     const outcome = await harness.useCase.execute(
-      { ...cmd, idempotencyKey: `other-${newId()}` },
+      { ...cmd, idempotencyKey: newKey('other') },
       queueContext(messageId),
     );
 

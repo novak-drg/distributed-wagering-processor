@@ -16,6 +16,7 @@ import type { WalletRepository } from '../../../src/wallet/domain/wallet-reposit
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   bound,
   brl,
@@ -27,11 +28,15 @@ import {
   expectWalletIntact,
   gate,
   inboxRow,
+  newKey,
   newWallet,
   tablesSnapshot,
   transactionsOf,
   walletState,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('65.00', '75.00');
 
 // Section 9 idempotency and section 7 rule 7 through the use case, including the path where the
 // unique index decides between two requests the wallet lock does not serialize.
@@ -159,7 +164,7 @@ describe('conflicts', () => {
     const before = await tablesSnapshot(db);
 
     const outcome = await harness.useCase.execute(
-      { ...original, idempotencyKey: `other-${newId()}` },
+      { ...original, idempotencyKey: newKey('other') },
       CONTEXT,
     );
 
@@ -209,7 +214,7 @@ describe('two requests the wallet lock does not serialize (different wallets)', 
         const { transactions, insertErrors } = gatedInserts(2);
         const harness = createHarness(db, { transactions });
         const wallets = [await newWallet(db, '100.00'), await newWallet(db, '100.00')];
-        const idempotencyKey = `key-${newId()}`;
+        const idempotencyKey = newKey('key');
         const commands = wallets.map((wallet) => command(wallet, { idempotencyKey }));
 
         const outcomes = await Promise.all(
@@ -253,7 +258,7 @@ describe('two requests the wallet lock does not serialize (different wallets)', 
         const wallets = [await newWallet(db, '100.00'), await newWallet(db, '100.00')];
         const externalTransactionId = `ext-${newId()}`;
         const commands = wallets.map((wallet) =>
-          command(wallet, { externalTransactionId, idempotencyKey: `key-${newId()}` }),
+          command(wallet, { externalTransactionId, idempotencyKey: newKey('key') }),
         );
 
         const outcomes = await Promise.all(

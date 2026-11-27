@@ -8,6 +8,7 @@ import type {
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId } from '../support/fixtures.ts';
+import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
   brl,
   CONSUMER,
@@ -15,10 +16,14 @@ import {
   createHarness,
   type Harness,
   type LogLine,
+  newKey,
   newWallet,
   PROVIDER,
   type WalletRef,
 } from './support.ts';
+
+// Balances and amounts these tests expect: no log line may hold them.
+markSensitiveAmount('37.19', '475.15', '512.34');
 
 // Section 12 for the use case: one log line per outcome with the identifiers and nothing
 // sensitive, and the counters and the latency histogram of each outcome.
@@ -40,7 +45,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   harness = createHarness(db);
   wallet = await newWallet(db, OPENING_BALANCE);
-  secretKey = `secret-key-${newId()}`;
+  secretKey = newKey('secret-key');
   messageId = `msg-${newId()}`;
   const http: ApplyContext = { correlationId: CORRELATION_ID };
   const queue: ApplyContext = {
@@ -62,7 +67,7 @@ beforeAll(async () => {
       http,
     ],
     [{ ...bet, money: brl('1.00') }, http],
-    [{ ...bet, idempotencyKey: `secret-other-${newId()}` }, http],
+    [{ ...bet, idempotencyKey: newKey('secret-other') }, http],
     [command({ id: newId(), playerId: wallet.playerId }), http],
     [command(wallet, { money: brl('1.00') }), queue],
   ];

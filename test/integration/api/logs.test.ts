@@ -279,8 +279,19 @@ describe('request completed', () => {
 });
 
 describe('the sensitive-data check', () => {
+  /** Writes without recording: these lines are planted on purpose, not output of the run. */
+  class UnrecordedCapture extends LogCapture {
+    override write(chunk: string): void {
+      for (const line of chunk.split('\n')) {
+        if (line !== '') {
+          this.raw.push(line);
+        }
+      }
+    }
+  }
+
   function scan(...lines: object[]): () => number {
-    const logs = new LogCapture();
+    const logs = new UnrecordedCapture();
     for (const line of lines) {
       logs.write(`${JSON.stringify(line)}\n`);
     }
