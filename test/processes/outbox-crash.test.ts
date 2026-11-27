@@ -97,9 +97,16 @@ function proxyOf(name: string): SqsProxy {
 
 /** Starts every one of the three instances that is not running. */
 async function startMissing(): Promise<void> {
-  await Promise.all(
+  // Every start settles before this resolves, so none is still retrying when afterAll cleans up.
+  const results = await Promise.allSettled(
     INSTANCES.filter((name) => !env.instances.get(name)?.running).map((name) => env.start(name)),
   );
+  const failure = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  );
+  if (failure !== undefined) {
+    throw failure.reason;
+  }
 }
 
 function batchRule(when: HoldRule['when']): HoldRule {
@@ -235,6 +242,25 @@ async function expectCommitted(transactionId: string, walletId: string): Promise
     published: [],
   });
   return rows;
+}
+
+/**
+ * The rows among `ids` that no transaction holds locked, read as a claim reads them (FOR UPDATE
+ * SKIP LOCKED) in a short transaction of the test that is rolled back at once.
+ */
+async function unlockedRows(ids: readonly string[]): Promise<string[]> {
+  const em = env.db.orm.em.fork();
+  await em.begin();
+  try {
+    const rows = await em.execute<{ id: string }[]>(
+      `SELECT id FROM outbox_messages WHERE id IN (${ids.map(() => '?').join(', ')})
+          FOR UPDATE SKIP LOCKED`,
+      [...ids],
+    );
+    return rows.map((row) => row.id);
+  } finally {
+    await em.rollback();
+  }
 }
 
 async function expectNothingToPublish(): Promise<void> {
@@ -389,9 +415,17 @@ describe('commit, the publisher dies, another instance takes over, the event is 
       const ids = rows.map((row) => row.id);
       expect(sorted(sent)).toEqual(sorted(ids));
       expect(await env.queues.counts('events')).toEqual({ visible: ids.length, notVisible: 0 });
+      // The open claim keeps every other publisher out: its rows are locked, so a claim skips them.
+      expect(await unlockedRows(ids)).toEqual([]);
       await killAtOnce(holder, taken);
 
-      // Steps 3 and 4: PostgreSQL rolled the dead claim back; another instance claims the rows.
+      // Steps 3 and 4: PostgreSQL rolled the dead claim back and unlocked its rows (the publisher
+      // that takes them over may lock them again for a moment); another instance claims them.
+      await pollUntil(
+        'every row of the dead claim unlocked',
+        async () => ((await unlockedRows(ids)).length === ids.length ? true : undefined),
+        { timeoutMs: PUBLISHED_TIMEOUT_MS, intervalMs: PUBLISHED_INTERVAL_MS },
+      );
       await waitForPublished(ids);
 
       // Step 5: the duplicate happened. The same ids went out again through another instance's

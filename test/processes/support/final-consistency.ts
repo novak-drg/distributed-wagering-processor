@@ -5,14 +5,21 @@ import { walletBalances } from '../../integration/support/fixtures.ts';
 import { pollUntil } from '../../integration/support/poll.ts';
 import type { ProcessEnv } from './process-env.ts';
 
+export interface ProviderTransaction {
+  readonly providerId: string;
+  readonly externalTransactionId: string;
+}
+
 export interface FinalExpectations {
   /** messageIds sent to the wager queue that must end applied exactly once (inbox processed). */
   readonly appliedMessageIds: readonly string[];
   /** Provider transactions that must exist exactly once. */
-  readonly transactions: readonly {
-    readonly providerId: string;
-    readonly externalTransactionId: string;
-  }[];
+  readonly transactions: readonly ProviderTransaction[];
+  /**
+   * Those of `transactions` that waited for their reference before they were settled: each one
+   * has its WagerTransactionPendingReference event, and the others of `transactions` have none.
+   */
+  readonly waitedForReference?: readonly ProviderTransaction[];
   /** Expected balance by wallet id, as a decimal string with 2 places. */
   readonly balances: Readonly<Record<string, string>>;
   /** Messages expected in the dead-letter queue at the end; 0 unless given. */
@@ -71,12 +78,190 @@ async function waitForQuiet(env: ProcessEnv): Promise<void> {
   }
 }
 
+// ---- the events of each transaction ----------------------------------------------------------
+
+/** The events whose aggregate is the transaction itself: one of each at most. */
+const TRANSACTION_EVENTS = [
+  'WagerTransactionProcessed',
+  'WagerTransactionRejected',
+  'WagerTransactionPendingReference',
+] as const;
+type TransactionEventType = (typeof TRANSACTION_EVENTS)[number];
+
+/** The outbox events of one transaction. */
+type TransactionEvents = Record<TransactionEventType, number> & {
+  /** WalletBalanceChanged events of each ledger entry of the transaction, in version order. */
+  WalletBalanceChanged: number[];
+};
+
+/** A transaction whose events differ from those its state demands. Ids only, nothing sensitive. */
+interface WrongEvents {
+  transactionId: string;
+  kind: string;
+  status: string;
+  required: TransactionEvents;
+  found: TransactionEvents;
+}
+
+interface TransactionRow {
+  id: string;
+  kind: string;
+  status: string;
+  attempts: number;
+  providerId: string;
+  externalTransactionId: string;
+  hasReference: boolean;
+}
+
+interface EntryRow {
+  walletId: string;
+  transactionId: string;
+  walletVersion: number;
+}
+
+interface EventRow {
+  eventType: string;
+  aggregateId: string;
+  /** data.transactionId and data.walletVersion of the payload; null where the event has none. */
+  transactionId: string | null;
+  walletVersion: number | null;
+}
+
+const keyOf = (tx: ProviderTransaction): string =>
+  JSON.stringify([tx.providerId, tx.externalTransactionId]);
+
+const entryKeyOf = (walletId: string, transactionId: string, walletVersion: number): string =>
+  JSON.stringify([walletId, transactionId, walletVersion]);
+
+function isTransactionEvent(eventType: string): eventType is TransactionEventType {
+  return (TRANSACTION_EVENTS as readonly string[]).includes(eventType);
+}
+
+/**
+ * WagerTransactionPendingReference events a transaction must have: one if it waited for its
+ * reference, none if it did not. `waited` is what the test knows; without it, the row tells a
+ * wait only while it lasts or once it was retried, so a transaction with a reference settled
+ * after a single wait may have one or none.
+ */
+function pendingReferenceEvents(
+  tx: TransactionRow,
+  found: number,
+  waited: boolean | undefined,
+): number {
+  if (waited !== undefined) {
+    return waited ? 1 : 0;
+  }
+  if (tx.status === 'PENDING_REFERENCE' || tx.status === 'FAILED' || tx.attempts > 0) {
+    return 1;
+  }
+  return tx.hasReference ? Math.min(found, 1) : 0;
+}
+
+/**
+ * Every transaction of the database has in the outbox the events its state demands, once each:
+ * WagerTransactionProcessed when PROCESSED, plus one WalletBalanceChanged per ledger entry;
+ * WagerTransactionRejected when REJECTED; WagerTransactionPendingReference when it waited for its
+ * reference (FAILED has no event of its own). Every outbox event belongs to a transaction or to
+ * a ledger entry. An OPENING may have no event at all: a wallet opened by SQL writes no outbox row.
+ */
+async function expectEventsOfEveryTransaction(
+  env: ProcessEnv,
+  expectations: FinalExpectations,
+): Promise<void> {
+  const transactions = await env.db.sql<TransactionRow>(
+    `SELECT id, kind, status, attempts, provider_id AS "providerId",
+            external_transaction_id AS "externalTransactionId",
+            reference_external_transaction_id IS NOT NULL AS "hasReference"
+       FROM wager_transactions`,
+  );
+  const entries = await env.db.sql<EntryRow>(
+    `SELECT wallet_id AS "walletId", transaction_id AS "transactionId",
+            wallet_version AS "walletVersion"
+       FROM wallet_ledger_entries
+      ORDER BY wallet_id, wallet_version`,
+  );
+  const events = await env.db.sql<EventRow>(
+    `SELECT event_type AS "eventType", aggregate_id AS "aggregateId",
+            payload->'data'->>'transactionId' AS "transactionId",
+            (payload->'data'->>'walletVersion')::integer AS "walletVersion"
+       FROM outbox_messages`,
+  );
+
+  const transactionIds = new Set(transactions.map((tx) => tx.id));
+  const entryKeys = new Set(
+    entries.map((entry) => entryKeyOf(entry.walletId, entry.transactionId, entry.walletVersion)),
+  );
+  const counted = new Map<string, number>();
+  const count = (key: string): void => {
+    counted.set(key, (counted.get(key) ?? 0) + 1);
+  };
+  const unmatched: { eventType: string; aggregateId: string }[] = [];
+  for (const event of events) {
+    if (event.eventType === 'WalletBalanceChanged') {
+      // Its aggregate is the wallet: it belongs to the entry of that wallet version.
+      const key = entryKeyOf(
+        event.aggregateId,
+        event.transactionId ?? '',
+        event.walletVersion ?? -1,
+      );
+      if (entryKeys.has(key)) {
+        count(key);
+        continue;
+      }
+    } else if (isTransactionEvent(event.eventType) && transactionIds.has(event.aggregateId)) {
+      count(JSON.stringify([event.eventType, event.aggregateId]));
+      continue;
+    }
+    unmatched.push({ eventType: event.eventType, aggregateId: event.aggregateId });
+  }
+
+  const expected = new Set(expectations.transactions.map(keyOf));
+  const waited = new Set((expectations.waitedForReference ?? []).map(keyOf));
+  const wrong: WrongEvents[] = [];
+  for (const tx of transactions) {
+    const own = entries.filter((entry) => entry.transactionId === tx.id);
+    const of = (eventType: TransactionEventType): number =>
+      counted.get(JSON.stringify([eventType, tx.id])) ?? 0;
+    const found: TransactionEvents = {
+      WagerTransactionProcessed: of('WagerTransactionProcessed'),
+      WagerTransactionRejected: of('WagerTransactionRejected'),
+      WagerTransactionPendingReference: of('WagerTransactionPendingReference'),
+      WalletBalanceChanged: own.map(
+        (entry) =>
+          counted.get(entryKeyOf(entry.walletId, entry.transactionId, entry.walletVersion)) ?? 0,
+      ),
+    };
+    const none =
+      TRANSACTION_EVENTS.every((eventType) => found[eventType] === 0) &&
+      found.WalletBalanceChanged.every((events) => events === 0);
+    if (tx.kind === 'OPENING' && none) {
+      continue;
+    }
+    const key = keyOf(tx);
+    const required: TransactionEvents = {
+      WagerTransactionProcessed: tx.status === 'PROCESSED' ? 1 : 0,
+      WagerTransactionRejected: tx.status === 'REJECTED' ? 1 : 0,
+      WagerTransactionPendingReference: pendingReferenceEvents(
+        tx,
+        found.WagerTransactionPendingReference,
+        waited.has(key) ? true : expected.has(key) ? false : undefined,
+      ),
+      WalletBalanceChanged: own.map(() => 1),
+    };
+    if (!Bun.deepEquals(found, required)) {
+      wrong.push({ transactionId: tx.id, kind: tx.kind, status: tx.status, required, found });
+    }
+  }
+  expect({ wrong, unmatched }).toEqual({ wrong: [], unmatched: [] });
+}
+
 /**
  * Waits until the outbox is published, no transaction is PENDING or PENDING_REFERENCE and the wager
  * queue has nothing visible or in flight; then checks every wallet's balance against its ledger
  * (SQL and the reconciliation endpoint of a running instance) and the expected balances, each
  * message applied once, each transaction stored once, the dead-letter queue, the events queue
- * holding exactly one message per outbox event id, and that every instance wrote only JSON lines.
+ * holding exactly one message per outbox event id, the outbox holding the events each transaction's
+ * state demands, once each, and that every instance wrote only JSON lines.
  *
  * The events queue is drained (received and deleted) on every call, and the events of the earlier
  * calls on the same env count too, so each scenario of a file can end with it.
@@ -165,6 +350,8 @@ export async function expectFinalConsistency(
     (row) => row.id,
   );
   expect(events.map((event) => event.body.eventId).sort()).toEqual(outboxIds.sort());
+  // And the outbox holds the events of every transaction, none missing, none twice.
+  await expectEventsOfEveryTransaction(env, expectations);
 
   for (const instance of env.started) {
     expect({ instance: instance.name, rawStdout: instance.rawStdout }).toEqual({

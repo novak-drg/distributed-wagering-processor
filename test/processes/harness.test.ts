@@ -1,8 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
-import { openWallet } from '../integration/support/fixtures.ts';
+import {
+  CURRENCY,
+  GAME,
+  holdWalletLocks,
+  IDEMPOTENCY_KEY,
+  PROVIDER,
+  ROUND,
+} from '../integration/api/support.ts';
+import { newId, openWallet } from '../integration/support/fixtures.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import { holdFirst, type SqsProxy } from '../integration/support/proxies.ts';
 import { wagerMessage } from '../integration/support/wager-messages.ts';
+import { waitForWaitersFrom } from './support/database-sessions.ts';
 import { expectFinalConsistency } from './support/final-consistency.ts';
 import { type Instance, killAllInstances, SIGNALS_ARE_DELIVERED } from './support/instances.ts';
 import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
@@ -15,6 +24,10 @@ setDefaultTimeout(120_000);
 
 /** Half the 10 s deadline of an SQS call: past it, the caller may give up the held call alive. */
 const KILL_WITHIN_MS = 5_000;
+/** How long a session of an instance waits for a row lock before it fails. */
+const LOCK_TIMEOUT_MS = 5_000;
+/** Sends of one request, the first one included, when the answer is a 503. */
+const MAX_ATTEMPTS = 3;
 
 let env: ProcessEnv;
 
@@ -215,5 +228,73 @@ describe('a held call', () => {
     // The instance that never died in the middle of a write wrote nothing else.
     expect(next.stderr()).toBe('');
     expect(next.rawStdout).toEqual([]);
+  });
+});
+
+describe('the wait for lock waiters', () => {
+  it('with a bet sent to instance-1 alone, resolves for instance-1 and fails within its deadline for instance-1 and instance-2', async () => {
+    await running('instance-1');
+    await running('instance-2');
+    const { wallet } = await openWallet(env.db, { balance: '100.00' });
+    const externalTransactionId = `ext-${newId()}`;
+    const body = {
+      providerId: PROVIDER,
+      externalTransactionId,
+      playerId: wallet.playerId,
+      walletId: wallet.id,
+      roundId: ROUND,
+      gameId: GAME,
+      kind: 'BET',
+      money: { amount: '10.00', currency: CURRENCY },
+    };
+
+    const holder = await holdWalletLocks(env.db.orm, [wallet.id]);
+    const send = () =>
+      env.api('instance-1').post('/wagering/transactions', body, {
+        [IDEMPOTENCY_KEY]: `${PROVIDER}:${externalTransactionId}`,
+      });
+    const answer = send();
+    // Awaited below; a failure that comes first is not an unhandled rejection.
+    answer.catch(() => {});
+    let tookMs = 0;
+    try {
+      expect(await waitForWaitersFrom(env.db, holder.pid, ['instance-1'])).toEqual({
+        'instance-1': 1,
+      });
+
+      const startedAt = performance.now();
+      const both = waitForWaitersFrom(env.db, holder.pid, ['instance-1', 'instance-2']);
+      await expect(both).rejects.toThrow('last seen: instance-1: 1');
+      tookMs = performance.now() - startedAt;
+      // The bet still waits: what failed the wait is instance-2, not the waiter going away.
+      expect(await waitForWaitersFrom(env.db, holder.pid, ['instance-1'])).toEqual({
+        'instance-1': 1,
+      });
+    } finally {
+      await holder.release();
+    }
+
+    // The wait gives up before a waiting session would reach its own lock timeout.
+    expect(tookMs).toBeLessThan(LOCK_TIMEOUT_MS);
+    // On a slow machine the bet may wait out the lock timeout before the lock is released and
+    // answer 503: that means no outcome, and resending with the same key is safe and immediate.
+    let response = await answer;
+    for (let attempt = 1; response.status === 503 && attempt < MAX_ATTEMPTS; attempt += 1) {
+      response = await send();
+    }
+    expect({
+      status: response.status,
+      outcome: response.body.status,
+      balance: response.body.balance,
+    }).toEqual({
+      status: 200,
+      outcome: 'PROCESSED',
+      balance: { amount: '90.00', currency: CURRENCY },
+    });
+    await expectFinalConsistency(env, {
+      appliedMessageIds: [],
+      transactions: [{ providerId: PROVIDER, externalTransactionId }],
+      balances: { [wallet.id]: '90.00' },
+    });
   });
 });
