@@ -1,9 +1,10 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
-import { ConfigError, loadConfig } from './config/env.schema.ts';
+import { loadConfig } from './config/env.schema.ts';
 import { createLogger } from './observability/logging/logger.ts';
 import { NestLogger } from './observability/logging/nest-logger.ts';
+import { logStartupFailure } from './observability/logging/startup-failure.ts';
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig(process.env);
@@ -18,8 +19,7 @@ async function bootstrap(): Promise<void> {
 }
 
 bootstrap().catch((error: unknown) => {
-  // ConfigError lists variable names only, so printing its message cannot leak a value.
-  const message = error instanceof ConfigError ? error.message : String(error);
-  console.error(message);
+  // One JSON line on stderr, written before the exit: names and codes only, never a value.
+  logStartupFailure(error);
   process.exit(1);
 });

@@ -78,7 +78,7 @@ describe('a wallet lock held past lock_timeout', () => {
       .withMessage('request failed with a server error')
       .filter((record) => record.correlationId === 'lock-timeout-1');
     expect(line).toMatchObject({
-      level: 'error',
+      level: 'warn',
       errorName: 'TransientFailureError',
       code: '55P03',
       reason: 'LOCK_TIMEOUT',

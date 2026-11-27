@@ -228,6 +228,7 @@ function postJson(path: string, raw: string, headers: Record<string, string> = {
 }
 
 const errorLines = () => lines.filter((line) => line.level === 'error');
+const warnLines = () => lines.filter((line) => line.level === 'warn');
 
 describe('ApiExceptionFilter in a running application', () => {
   it('answers malformed JSON with 400 MALFORMED_JSON and no part of the body', async () => {
@@ -246,6 +247,17 @@ describe('ApiExceptionFilter in a running application', () => {
     expect(text).not.toContain(SECRET);
     expect(text).not.toContain('oops');
     expect(errorLines()).toHaveLength(0);
+  });
+
+  it('writes the completion line of a request the middleware never saw at the level of its path', async () => {
+    expect((await postJson('/metrics?x=1', '{oops')).status).toBe(400);
+    expect((await postJson('/probe/echo', '{oops')).status).toBe(400);
+    // This logger keeps info and above, so the line of /metrics, at debug, is not here.
+    expect(
+      lines
+        .filter((line) => line.msg === 'request completed')
+        .map((line) => [line.level, line.path, line.statusCode]),
+    ).toEqual([['info', '/probe/echo', 400]]);
   });
 
   it('answers a body over 100 KB with 413 PAYLOAD_TOO_LARGE', async () => {
@@ -332,17 +344,33 @@ describe('ApiExceptionFilter in a running application', () => {
     expect(metrics.counters).toEqual([
       { name: 'transient_failures_total', labels: { reason: 'LOCK_TIMEOUT' } },
     ]);
-    expect(errorLines()[0]).toMatchObject({
+    // Expected under contention: a warning, with the same fields an error line would carry.
+    expect(errorLines()).toHaveLength(0);
+    const [line, ...others] = warnLines();
+    expect(others).toEqual([]);
+    expect(line).toMatchObject({
+      msg: 'request failed with a server error',
       errorName: 'TransientFailureError',
       code: '55P03',
       reason: 'LOCK_TIMEOUT',
     });
+    expect(typeof line?.stack).toBe('string');
+  });
+
+  it('logs an unexpected error at error and nothing at warn', async () => {
+    const { status } = await call('/probe/unknown');
+    expect(status).toBe(500);
+    expect(warnLines()).toHaveLength(0);
+    expect(errorLines()).toEqual([
+      expect.objectContaining({ msg: 'request failed with a server error', errorName: 'Error' }),
+    ]);
   });
 
   it('logs a persistence error with its code and constraint, not its message', async () => {
     const { status, body } = await call('/probe/persistence');
     expect(status).toBe(500);
     expect(body.code).toBe('INTERNAL_ERROR');
+    expect(warnLines()).toHaveLength(0);
     const [line] = errorLines();
     expect(line).toMatchObject({
       errorName: 'PersistenceError',
@@ -456,6 +484,21 @@ describe('toErrorResponse', () => {
     expect(toErrorResponse(new Error(SECRET)).log).toBeDefined();
   });
 
+  it.each([
+    ['a transient failure', new TransientFailureError('LOCK_TIMEOUT', '55P03'), 'warn'],
+    [
+      'a transient failure of the pool',
+      new TransientFailureError('POOL_EXHAUSTED', 'POOL_TIMEOUT'),
+      'warn',
+    ],
+    ['an unknown error', new Error(SECRET), 'error'],
+    ['a persistence error', new PersistenceError({ code: '23514' }), 'error'],
+    ['a domain error that escaped', new InsufficientFundsError(SECRET), 'error'],
+    ['a framework exception it does not know', new BadRequestException(SECRET), 'error'],
+  ] as const)('logs %s at %s', (_label, error, level) => {
+    expect(toErrorResponse(error).log?.level).toBe(level);
+  });
+
   it('maps a raw ZodError to 400 INVALID_REQUEST with rebuilt details', () => {
     const result = z.strictObject({ kind: z.enum(['BET']) }).safeParse({ kind: SECRET });
     if (result.success) {
@@ -473,12 +516,18 @@ describe('toErrorResponse', () => {
   it('logs the code of a domain error that escaped a use case', () => {
     const { result, log } = toErrorResponse(new InsufficientFundsError(SECRET));
     expect(result.status).toBe(500);
-    expect(log).toMatchObject({ errorName: 'InsufficientFundsError', code: 'INSUFFICIENT_FUNDS' });
+    expect(log?.fields).toMatchObject({
+      errorName: 'InsufficientFundsError',
+      code: 'INSUFFICIENT_FUNDS',
+    });
     expect(JSON.stringify(log)).not.toContain(SECRET);
   });
 
   it('names a thrown value that is not an Error by its type', () => {
-    expect(toErrorResponse(SECRET).log).toEqual({ errorName: 'string' });
+    expect(toErrorResponse(SECRET).log).toEqual({
+      level: 'error',
+      fields: { errorName: 'string' },
+    });
   });
 
   it.each([
@@ -503,7 +552,7 @@ describe('toErrorResponse', () => {
     ],
     ['an unknown error', new Error(SECRET), { errorName: 'Error' }],
   ])('logs exactly the safe fields of %s, with its stack frames', (_label, error, expected) => {
-    const { stack, ...fields } = toErrorResponse(error).log ?? {};
+    const { stack, ...fields } = toErrorResponse(error).log?.fields ?? {};
 
     expect(fields).toEqual(expected);
     expect(typeof stack).toBe('string');
@@ -545,7 +594,7 @@ describe('toErrorResponse', () => {
   it('keeps only the stack frames, not a message of several lines', () => {
     const error = new Error(`first line\n${SECRET}\n   ${SECRET} again\nleak at 5pm ${SECRET}`);
     const { log } = toErrorResponse(error);
-    const stack = String(log?.stack);
+    const stack = String(log?.fields.stack);
     expect(stack).not.toContain(SECRET);
     expect(stack).not.toContain('first line');
     expect(stack).not.toContain('leak at');
@@ -559,7 +608,7 @@ describe('toErrorResponse', () => {
     const error = new Error(SECRET);
     error.stack = `Error: ${SECRET}\n${SECRET}`;
     const { log } = toErrorResponse(error);
-    expect(log).toEqual({ errorName: 'Error' });
+    expect(log).toEqual({ level: 'error', fields: { errorName: 'Error' } });
   });
 
   it('never logs a cause, of an unknown error or of a framework exception', () => {

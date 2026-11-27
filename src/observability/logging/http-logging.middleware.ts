@@ -19,6 +19,14 @@ export function resolveCorrelationId(header: string | string[] | undefined): str
   return randomUUID();
 }
 
+/**
+ * Level of the "request completed" line for a path without its query string: debug for what is
+ * polled every few seconds (health checks and the metrics scrape), info for everything else.
+ */
+export function requestLogLevel(path: string): 'debug' | 'info' {
+  return path.startsWith('/health') || path === '/metrics' ? 'debug' : 'info';
+}
+
 @Injectable()
 export class HttpLoggingMiddleware implements NestMiddleware {
   constructor(@Inject(LOGGER) private readonly logger: AppLogger) {}
@@ -31,8 +39,8 @@ export class HttpLoggingMiddleware implements NestMiddleware {
     res.on('finish', () => {
       const durationMs = Math.round(Number(process.hrtime.bigint() - startedAt) / 1e4) / 100;
       // Path only: the query string may carry sensitive values.
-      const path = (req.originalUrl ?? req.url ?? '').split('?')[0];
-      const level = path?.startsWith('/health') ? 'debug' : 'info';
+      const path = (req.originalUrl ?? req.url ?? '').split('?')[0] ?? '';
+      const level = requestLogLevel(path);
       // The 'finish' event may fire outside the request's async context, so re-enter it explicitly.
       runWithCorrelationId(correlationId, () => {
         this.logger[level](
