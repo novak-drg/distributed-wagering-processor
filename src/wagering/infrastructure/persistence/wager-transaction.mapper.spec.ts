@@ -170,6 +170,20 @@ describe('wager transaction mapper', () => {
     expect(snapshot(read)).toStrictEqual(snapshot(transaction));
   });
 
+  it.each(Object.values(FailureCode))('round-trips the failure code %s', (code) => {
+    const transaction = create(WagerTransactionKind.Win);
+    if (code === FailureCode.InfrastructureFailure) {
+      transaction.fail(code, DECIDED_AT);
+    } else {
+      transaction.reject(code, brl('99999999999999999.99'), DECIDED_AT);
+    }
+
+    const row = wagerTransactionToRow(transaction);
+
+    expect(row.failureCode).toBe(code);
+    expect(roundTrip(transaction).failureCode).toBe(code);
+  });
+
   it('writes every optional field of a PENDING transaction as NULL', () => {
     expect(wagerTransactionToRow(create(WagerTransactionKind.Bet))).toStrictEqual({
       id: TRANSACTION_ID,

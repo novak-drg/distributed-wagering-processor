@@ -1,5 +1,6 @@
 import { isBlank } from '../../shared/blank.ts';
 import {
+  BalanceLimitExceededError,
   CurrencyMismatchError,
   InsufficientFundsError,
   InvalidWalletError,
@@ -136,8 +137,12 @@ export class Wallet {
     return this.apply(LedgerDirection.Debit, this._balance.subtract(movement.money), movement);
   }
 
+  /** Throws BalanceLimitExceededError, leaving the wallet unchanged, past the Money maximum. */
   credit(movement: WalletMovementProps): WalletLedgerEntry {
     this.assertMovementAmount(movement.money);
+    if (Money.max(this.currency).subtract(this._balance).isLessThan(movement.money)) {
+      throw new BalanceLimitExceededError('balance would exceed the largest supported amount');
+    }
     return this.apply(LedgerDirection.Credit, this._balance.add(movement.money), movement);
   }
 
