@@ -68,6 +68,8 @@ services:
 
   sqs:
     image: ministackorg/ministack:1.5.44
+    # State is saved only on graceful shutdown; an open long poll makes the default 10s stop end in SIGKILL.
+    stop_grace_period: 45s
     environment:
       # Without persistence a restart of the emulator drops every queue and readiness stays 503.
       PERSIST_STATE: "1"

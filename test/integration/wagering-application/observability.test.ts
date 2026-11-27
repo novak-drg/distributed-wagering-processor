@@ -19,6 +19,7 @@ import {
   CONSUMER,
   command,
   createHarness,
+  expectWalletIntact,
   type Harness,
   type LogLine,
   newKey,
@@ -278,5 +279,12 @@ describe('the processing time of a run that ends in a lock timeout', () => {
     );
     // No outcome: nothing counted by status.
     expect(after.find((family) => family.name === 'wager_transactions_total')?.samples).toEqual([]);
+    await expectWalletIntact(db, target.id);
+  });
+});
+
+describe('the wallet the outcomes touched', () => {
+  it('has a stored balance that matches its ledger', async () => {
+    await expectWalletIntact(db, wallet.id);
   });
 });

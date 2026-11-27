@@ -26,7 +26,6 @@ bun run infra:up
 bun run test:load                    # plano padrão, cerca de 9 minutos
 bun run test:load -- --quick         # 1 repetição de 4 s, cerca de 1,5 a 2 minutos
 bun run test:load -- --scenarios distinct,hot --instances 3 --concurrency 64
-bun run test:load -- --help          # todas as opções
 ```
 
 - O comando sobe as próprias instâncias da aplicação (o `src/main.ts` real, como processos no host), cria um banco só para a execução e filas só para a execução, e apaga tudo no fim. O banco `wagering` e as filas `wager-*.fifo` do Compose não recebem nenhuma linha. Uma execução interrompida à força pode deixar um banco `wagering_test_*` e filas `it-*`, que podem ser apagados.
