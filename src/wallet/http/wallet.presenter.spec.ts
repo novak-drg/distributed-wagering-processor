@@ -147,6 +147,7 @@ describe('presentReconciliation', () => {
         difference: brl('0.00'),
         consistent: true,
         checkedEntries: 42,
+        unbalancedEntries: 0,
       },
     });
     expect(result).toEqual({
@@ -158,8 +159,18 @@ describe('presentReconciliation', () => {
         difference: { amount: '0.00', currency: 'BRL' },
         consistent: true,
         checkedEntries: 42,
+        unbalancedEntries: 0,
       },
     });
+    expect(Object.keys(result.body as object)).toEqual([
+      'walletId',
+      'storedBalance',
+      'calculatedBalance',
+      'difference',
+      'consistent',
+      'checkedEntries',
+      'unbalancedEntries',
+    ]);
   });
 
   it('answers a divergent report with 200 too, negative values as signed strings', () => {
@@ -172,12 +183,41 @@ describe('presentReconciliation', () => {
         difference: brl('10.00').subtract(brl('15.00')),
         consistent: false,
         checkedEntries: 3,
+        unbalancedEntries: 0,
       },
     });
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({
       difference: { amount: '-5.00', currency: 'BRL' },
       consistent: false,
+      unbalancedEntries: 0,
+    });
+  });
+
+  it('answers a report with unbalanced entries and a zero difference as it is', () => {
+    const result = presentReconciliation({
+      type: 'RECONCILED',
+      report: {
+        walletId: WALLET_ID,
+        storedBalance: brl('975.00'),
+        calculatedBalance: brl('975.00'),
+        difference: brl('0.00'),
+        consistent: false,
+        checkedEntries: 42,
+        unbalancedEntries: 2,
+      },
+    });
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        walletId: WALLET_ID,
+        storedBalance: { amount: '975.00', currency: 'BRL' },
+        calculatedBalance: { amount: '975.00', currency: 'BRL' },
+        difference: { amount: '0.00', currency: 'BRL' },
+        consistent: false,
+        checkedEntries: 42,
+        unbalancedEntries: 2,
+      },
     });
   });
 

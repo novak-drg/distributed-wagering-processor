@@ -37,8 +37,11 @@ export interface ReconciliationReport {
   calculatedBalance: Money;
   /** Stored minus calculated; may be negative. */
   difference: Money;
+  /** Zero difference and zero unbalanced entries. */
   consistent: boolean;
   checkedEntries: number;
+  /** Entries whose house counterpart is missing or does not cancel them. */
+  unbalancedEntries: number;
 }
 
 export type ReconcileWalletOutcome =

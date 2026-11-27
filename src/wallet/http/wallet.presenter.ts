@@ -43,6 +43,7 @@ export interface ReconciliationBody {
   difference: MoneyProps;
   consistent: boolean;
   checkedEntries: number;
+  unbalancedEntries: number;
 }
 
 const walletNotFound = (): HttpResult =>
@@ -125,6 +126,7 @@ export function presentReconciliation(outcome: ReconcileWalletOutcome): HttpResu
     difference: report.difference.toJSON(),
     consistent: report.consistent,
     checkedEntries: report.checkedEntries,
+    unbalancedEntries: report.unbalancedEntries,
   };
   return { status: 200, body };
 }

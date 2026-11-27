@@ -8,16 +8,24 @@ import type { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import {
+  SystemLedgerEntryRecord,
+  type SystemLedgerEntryRow,
+} from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
+import {
   ledgerEntryFromRow,
   ledgerEntryToRow,
 } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.mapper.ts';
+import type { WalletLedgerEntryRow } from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.record.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
+  counterpartRow,
+  insertProcessedTransaction,
   insertTransaction,
   newId,
   type OpenedWalletFixture,
   openEmptyWallet,
   openWallet,
+  sqlOf,
   walletBalances,
 } from '../support/fixtures.ts';
 
@@ -113,8 +121,57 @@ function summaryOf(summary: LedgerSummary) {
     entryCount: summary.entryCount,
     totalCredits: summary.totalCredits.toJSON(),
     totalDebits: summary.totalDebits.toJSON(),
+    unbalancedEntries: summary.unbalancedEntries,
   };
 }
+
+/**
+ * Commits a PROCESSED BET of `amount` with the right wallet movement and entry, and
+ * `counterpart(entry)` as its house side (none for undefined). The triggers of both ledgers are
+ * off for those INSERTs, so neither the mirror check nor the counterpart check at COMMIT runs.
+ */
+async function forgeBet(
+  wallet: { id: string; playerId: string },
+  amount: string,
+  counterpart: (entry: WalletLedgerEntryRow) => SystemLedgerEntryRow | undefined,
+): Promise<WalletLedgerEntryRow> {
+  return db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    const { entry } = await insertProcessedTransaction(
+      db,
+      {
+        walletId: wallet.id,
+        playerId: wallet.playerId,
+        kind: 'BET',
+        amount,
+        withoutCounterpart: true,
+      },
+      em,
+    );
+    await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+    if (entry === undefined) {
+      throw new Error('the forged BET wrote no ledger entry');
+    }
+    const row = counterpart(entry);
+    if (row !== undefined) {
+      await sql('ALTER TABLE system_ledger_entries DISABLE TRIGGER USER');
+      await em.insert(SystemLedgerEntryRecord, row);
+      await sql('ALTER TABLE system_ledger_entries ENABLE TRIGGER USER');
+    }
+    return entry;
+  });
+}
+
+/** One rule of a cancelling counterpart broken each, for a BET DEBIT of 30.00 BRL. */
+const BROKEN_COUNTERPARTS: ReadonlyArray<
+  [string, (otherTransactionId: string) => Partial<SystemLedgerEntryRow>]
+> = [
+  ['another transaction', (otherTransactionId) => ({ transactionId: otherTransactionId })],
+  ['another amount', () => ({ amount: '30.01' })],
+  ['another currency', () => ({ currency: 'USD' })],
+  ['the same direction', () => ({ direction: 'DEBIT' })],
+];
 
 async function expectConsistent(walletId: string): Promise<void> {
   const balances = await walletBalances(db, walletId);
@@ -227,6 +284,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
       entryCount: 0,
       totalCredits: { amount: '0.00', currency: 'BRL' },
       totalDebits: { amount: '0.00', currency: 'BRL' },
+      unbalancedEntries: 0,
     });
   });
 
@@ -241,6 +299,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
       entryCount: 3,
       totalCredits: { amount: '125.51', currency: 'BRL' },
       totalDebits: { amount: '0.00', currency: 'BRL' },
+      unbalancedEntries: 0,
     });
     await expectConsistent(wallet.id);
   });
@@ -259,6 +318,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
       entryCount: 4,
       totalCredits: { amount: '112.34', currency: 'BRL' },
       totalDebits: { amount: '30.34', currency: 'BRL' },
+      unbalancedEntries: 0,
     });
     const { stored } = await walletBalances(db, wallet.id);
     expect(summary.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(stored);
@@ -288,17 +348,79 @@ describe('MikroOrmLedgerReader.summarize', () => {
         entryCount: 0,
         totalCredits: { amount: '0.00', currency: 'BRL' },
         totalDebits: { amount: '0.00', currency: 'BRL' },
+        unbalancedEntries: 0,
       });
     },
   );
 
   it('reports zero for an unknown id', async () => {
-    expect((await ledger.summarize(newId(), 'BRL')).entryCount).toBe(0);
+    expect(summaryOf(await ledger.summarize(newId(), 'BRL'))).toEqual({
+      entryCount: 0,
+      totalCredits: { amount: '0.00', currency: 'BRL' },
+      totalDebits: { amount: '0.00', currency: 'BRL' },
+      unbalancedEntries: 0,
+    });
+  });
+});
+
+describe('MikroOrmLedgerReader.summarize, unbalanced entries', () => {
+  it('counts an entry without its counterpart, and still sums every entry once', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await applyAll(wallet.id, [['WIN', '5.00']]);
+    await forgeBet(wallet, '30.00', () => undefined);
+    await forgeBet(wallet, '0.01', () => undefined);
+
+    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+      entryCount: 4,
+      totalCredits: { amount: '105.00', currency: 'BRL' },
+      totalDebits: { amount: '30.01', currency: 'BRL' },
+      unbalancedEntries: 2,
+    });
+    await expectConsistent(wallet.id);
+  });
+
+  it.each(BROKEN_COUNTERPARTS)('counts a counterpart with %s', async (_, broken) => {
+    const { wallet, openingTransaction } = await openWallet(db, { balance: '100.00' });
+    if (openingTransaction === undefined) {
+      throw new Error('the fixture wallet has no opening transaction');
+    }
+    await forgeBet(wallet, '30.00', (entry) =>
+      counterpartRow(entry, 'STAKES', broken(openingTransaction.id)),
+    );
+
+    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+      entryCount: 2,
+      totalCredits: { amount: '100.00', currency: 'BRL' },
+      totalDebits: { amount: '30.00', currency: 'BRL' },
+      unbalancedEntries: 1,
+    });
+  });
+
+  it('does not count a counterpart on another account: the account classifies, it does not balance', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await forgeBet(wallet, '30.00', (entry) => counterpartRow(entry, 'PAYOUTS'));
+
+    expect((await ledger.summarize(wallet.id, 'BRL')).unbalancedEntries).toBe(0);
+  });
+
+  it("counts only the wallet's own entries", async () => {
+    const { wallet: broken } = await openWallet(db, { balance: '100.00' });
+    await forgeBet(broken, '30.00', () => undefined);
+    const { wallet: intact } = await openWallet(db, { balance: '100.00' });
+    await applyAll(intact.id, [['BET', '30.00']]);
+
+    expect((await ledger.summarize(broken.id, 'BRL')).unbalancedEntries).toBe(1);
+    expect(summaryOf(await ledger.summarize(intact.id, 'BRL'))).toEqual({
+      entryCount: 2,
+      totalCredits: { amount: '100.00', currency: 'BRL' },
+      totalDebits: { amount: '30.00', currency: 'BRL' },
+      unbalancedEntries: 0,
+    });
   });
 });
 
 describe('MikroOrmLedgerReader inside a run', () => {
-  it('sees the entries written earlier in the same transaction', async () => {
+  it('sees the entries and counterparts written earlier in the same transaction', async () => {
     const { wallet: opened } = await openWallet(db, { balance: '50.00' });
 
     const seen = await db.runner.run(async () => {
@@ -315,6 +437,7 @@ describe('MikroOrmLedgerReader inside a run', () => {
         entryCount: 2,
         totalCredits: { amount: '50.00', currency: 'BRL' },
         totalDebits: { amount: '20.00', currency: 'BRL' },
+        unbalancedEntries: 0,
       },
     });
     await expectConsistent(opened.id);

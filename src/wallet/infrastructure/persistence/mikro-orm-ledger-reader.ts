@@ -12,15 +12,26 @@ interface SummaryRow {
   entry_count: number;
   total_credits: string;
   total_debits: string;
+  unbalanced_entries: number;
 }
 
 // Casts in SQL: raw queries hand count(*) and numeric back unparsed. The sums leave as text with
-// 2 places, zero included, so they never pass through a JS number.
+// 2 places, zero included, so they never pass through a JS number. The counterpart is joined by
+// its primary key, so each entry stays one row; an entry is unbalanced when its counterpart is
+// missing or does not cancel it. The account is not checked: it classifies, it does not balance.
 const SUMMARY_SQL = `SELECT count(*)::integer AS entry_count,
-       COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)::numeric(38,2)::text AS total_credits,
-       COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'), 0)::numeric(38,2)::text AS total_debits
-  FROM wallet_ledger_entries
- WHERE wallet_id = ?`;
+       COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'CREDIT'), 0)::numeric(38,2)::text AS total_credits,
+       COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'DEBIT'), 0)::numeric(38,2)::text AS total_debits,
+       count(*) FILTER (
+         WHERE s.wallet_entry_id IS NULL
+            OR s.transaction_id <> e.transaction_id
+            OR s.amount <> e.amount
+            OR s.currency <> e.currency
+            OR s.direction = e.direction
+       )::integer AS unbalanced_entries
+  FROM wallet_ledger_entries e
+  LEFT JOIN system_ledger_entries s ON s.wallet_entry_id = e.id
+ WHERE e.wallet_id = ?`;
 
 @Injectable()
 export class MikroOrmLedgerReader implements LedgerReader {
@@ -54,7 +65,7 @@ export class MikroOrmLedgerReader implements LedgerReader {
   async summarize(walletId: string, currency: string): Promise<LedgerSummary> {
     if (!isUuid(walletId)) {
       const zero = Money.zero(currency);
-      return { entryCount: 0, totalCredits: zero, totalDebits: zero };
+      return { entryCount: 0, totalCredits: zero, totalDebits: zero, unbalancedEntries: 0 };
     }
     const em = this.runner.entityManager();
     const [row] = await em.execute<SummaryRow[]>(SUMMARY_SQL, [walletId]);
@@ -65,6 +76,7 @@ export class MikroOrmLedgerReader implements LedgerReader {
       entryCount: row.entry_count,
       totalCredits: moneyFromColumns(row.total_credits, currency),
       totalDebits: moneyFromColumns(row.total_debits, currency),
+      unbalancedEntries: row.unbalanced_entries,
     };
   }
 }
