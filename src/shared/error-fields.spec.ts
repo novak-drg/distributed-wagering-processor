@@ -114,6 +114,51 @@ describe('safeErrorFields', () => {
     }
   });
 
+  it('drops the lines of a message that look like frames, keeping the real frames', () => {
+    const error = new Error(
+      'boom SECRET\n    at balance 13.37 (leak:1:1)\nat idempotency SECRETKEY',
+    );
+
+    const stack = String(safeErrorFields(error).stack);
+
+    for (const leaked of ['SECRET', '13.37', 'SECRETKEY', 'balance', 'idempotency']) {
+      expect(stack).not.toContain(leaked);
+    }
+    expect(stack.split('\n').length).toBeGreaterThan(0);
+    expect(stack).toContain('error-fields.spec.ts');
+  });
+
+  it('drops the header of a renamed error and of one without a message or a name', () => {
+    const renamed = Object.assign(new Error(`one\nat ${SECRET} (x:1:1)`), { name: 'TimeoutError' });
+    const readBeforeRename = new Error(`two\nat ${SECRET} (x:1:1)`);
+    void readBeforeRename.stack;
+    readBeforeRename.name = 'LaterName';
+    const nameless = Object.assign(new Error(`three\nat ${SECRET} (x:1:1)`), { name: '' });
+
+    for (const error of [renamed, readBeforeRename, nameless]) {
+      const stack = String(safeErrorFields(error).stack);
+
+      expect(stack).not.toContain(SECRET);
+      expect(stack).toContain('error-fields.spec.ts');
+    }
+    expect(String(safeErrorFields(new Error('')).stack)).toContain('error-fields.spec.ts');
+  });
+
+  it('keeps every frame of a common error', () => {
+    const error = new TypeError('cannot read properties of undefined');
+    const frames = (error.stack ?? '').split('\n').slice(1);
+
+    expect(frames.length).toBeGreaterThan(0);
+    expect(safeErrorFields(error).stack).toBe(frames.join('\n'));
+  });
+
+  it('keeps the frames of a stack that does not start with its header', () => {
+    const error = new Error(SECRET);
+    error.stack = `Something else\n    at first (a.ts:1:1)\n    at second (b.ts:2:2)`;
+
+    expect(safeErrorFields(error).stack).toBe('    at first (a.ts:1:1)\n    at second (b.ts:2:2)');
+  });
+
   it('leaves the stack out when there are no frames', () => {
     const error = new Error(SECRET);
     error.stack = `Error: ${SECRET}\n${SECRET}`;

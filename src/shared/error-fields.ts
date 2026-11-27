@@ -11,14 +11,37 @@ function loggableCode(error: Error): string | undefined {
 }
 
 /**
- * The frames of the stack only: the lines that start with "at " once indented. The message comes
- * first in the stack and may span several lines, so no other line is kept.
+ * The stack without the header the runtime writes first: `${name}: ${message}`, or just the name
+ * or the message when the other is empty. The name may have changed after the stack was written,
+ * so a header that ends with the message on the first line counts too. Unchanged when the stack
+ * starts otherwise.
+ */
+function withoutHeader(error: Error, stack: string): string {
+  for (const header of [String(error), `${error.name}: ${error.message}`]) {
+    if (header !== '' && stack.startsWith(header)) {
+      return stack.slice(header.length);
+    }
+  }
+  const at = error.message === '' ? -1 : stack.indexOf(error.message);
+  const prefix = at < 0 ? '' : stack.slice(0, at);
+  if (at >= 0 && !prefix.includes('\n') && (at === 0 || prefix.endsWith(': '))) {
+    return stack.slice(at + error.message.length);
+  }
+  return stack;
+}
+
+/**
+ * The frames of the stack only: once the header is gone, the lines that start with "at " once
+ * indented. The message comes first in the stack and may span several lines, some of which may
+ * start with "at " themselves, so no other line is kept.
  */
 function stackFrames(error: Error): string | undefined {
   if (typeof error.stack !== 'string') {
     return undefined;
   }
-  const frames = error.stack.split('\n').filter((line) => line.trimStart().startsWith('at '));
+  const frames = withoutHeader(error, error.stack)
+    .split('\n')
+    .filter((line) => line.trimStart().startsWith('at '));
   return frames.length === 0 ? undefined : frames.join('\n');
 }
 
