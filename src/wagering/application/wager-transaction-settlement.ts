@@ -1,0 +1,135 @@
+import { BalanceLimitExceededError, InsufficientFundsError } from '../../shared/errors.ts';
+import type { IdGenerator } from '../../shared/id-generator.ts';
+import type { EventContext, IntegrationEvent } from '../../shared/integration-event.ts';
+import { WalletBalanceChanged } from '../../wallet/domain/events/wallet-balance-changed.ts';
+import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';
+import type { Wallet, WalletMovementProps } from '../../wallet/domain/wallet.ts';
+import type { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
+import { WagerTransactionPendingReference } from '../domain/events/wager-transaction-pending-reference.ts';
+import { WagerTransactionProcessed } from '../domain/events/wager-transaction-processed.ts';
+import { WagerTransactionRejected } from '../domain/events/wager-transaction-rejected.ts';
+import { FailureCode } from '../domain/failure-code.ts';
+import { evaluateReference } from '../domain/reference-policy.ts';
+import type { WagerTransaction } from '../domain/wager-transaction.ts';
+import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
+import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
+
+export type Settlement =
+  /** tx is now PROCESSED or REJECTED; entry is the ledger entry to write when the balance moved. */
+  | { readonly type: 'DECIDED'; readonly entry?: WalletLedgerEntry }
+  /** The reference is missing or not resolved yet; tx is unchanged. */
+  | { readonly type: 'WAIT' };
+
+export interface SettlementContext {
+  readonly correlationId: string;
+  readonly causationId?: string;
+}
+
+const DECIDED: Settlement = { type: 'DECIDED' };
+const WAIT: Settlement = { type: 'WAIT' };
+
+/**
+ * The decision of a transaction against its locked wallet (player, currency, reference, movement)
+ * and the events of the result. Shared by the apply use case and the pending reference worker.
+ */
+export class WagerTransactionSettlement {
+  constructor(
+    private readonly transactions: WagerTransactionRepository,
+    private readonly ids: IdGenerator,
+  ) {}
+
+  /** Moves tx to PROCESSED or REJECTED, or answers WAIT; the entry is returned, not written. */
+  async settle(tx: WagerTransaction, wallet: Wallet, now: Date): Promise<Settlement> {
+    if (wallet.playerId !== tx.playerId) {
+      // The balance belongs to someone else: it is neither recorded nor answered.
+      tx.reject(FailureCode.PlayerMismatch, undefined, now);
+      return DECIDED;
+    }
+    if (tx.money.currency !== wallet.currency) {
+      tx.reject(FailureCode.CurrencyMismatch, wallet.balance, now);
+      return DECIDED;
+    }
+
+    let reference: WagerTransaction | undefined;
+    if (tx.referenceExternalTransactionId !== undefined) {
+      reference = await this.transactions.findByProviderAndExternalId(
+        tx.providerId,
+        tx.referenceExternalTransactionId,
+      );
+      // For every transaction with a reference: a reversed bet can no longer be settled either.
+      const alreadyReversed =
+        reference === undefined
+          ? false
+          : await this.transactions.hasProcessedReversal(reference.id);
+      const decision = evaluateReference(tx, reference, alreadyReversed);
+      if (decision.outcome === 'REJECT') {
+        tx.reject(decision.failureCode, wallet.balance, now);
+        return DECIDED;
+      }
+      if (decision.outcome === 'WAIT') {
+        return WAIT;
+      }
+    }
+
+    if (!tx.affectsBalance()) {
+      tx.markProcessed(reference?.id, wallet.balance, now);
+      return DECIDED;
+    }
+
+    const movement: WalletMovementProps = {
+      money: tx.money,
+      transactionId: tx.id,
+      entryId: this.ids.next(),
+      at: now,
+    };
+    const debit = tx.ledgerDirectionFor(reference) === LedgerDirection.Debit;
+    let entry: WalletLedgerEntry;
+    try {
+      entry = debit ? wallet.debit(movement) : wallet.credit(movement);
+    } catch (error) {
+      // Both leave the wallet unchanged; the attempt is recorded as a rejection for audit.
+      if (error instanceof InsufficientFundsError) {
+        tx.reject(tx.insufficientFundsFailureCode(), wallet.balance, now);
+        return DECIDED;
+      }
+      if (error instanceof BalanceLimitExceededError) {
+        tx.reject(FailureCode.BalanceLimitExceeded, wallet.balance, now);
+        return DECIDED;
+      }
+      throw error;
+    }
+    // The balance after the movement: section 9 answers 975.00 to a 25.00 bet over 1000.00.
+    tx.markProcessed(reference?.id, wallet.balance, now);
+    return { type: 'DECIDED', entry };
+  }
+
+  /** The events of tx in its current status, in the order they are published. */
+  eventsOf(
+    tx: WagerTransaction,
+    wallet: Wallet,
+    entry: WalletLedgerEntry | undefined,
+    context: SettlementContext,
+    now: Date,
+  ): IntegrationEvent<unknown>[] {
+    const eventContext = (): EventContext => ({
+      eventId: this.ids.next(),
+      correlationId: context.correlationId,
+      causationId: context.causationId,
+      occurredAt: now,
+    });
+    switch (tx.status) {
+      case WagerTransactionStatus.Processed: {
+        const processed = WagerTransactionProcessed.from(tx, eventContext());
+        return entry === undefined
+          ? [processed]
+          : [processed, WalletBalanceChanged.from(wallet, entry, eventContext())];
+      }
+      case WagerTransactionStatus.Rejected:
+        return [WagerTransactionRejected.from(tx, eventContext())];
+      case WagerTransactionStatus.PendingReference:
+        return [WagerTransactionPendingReference.from(tx, eventContext())];
+      default:
+        throw new Error(`a ${tx.status} transaction has no event to publish`);
+    }
+  }
+}

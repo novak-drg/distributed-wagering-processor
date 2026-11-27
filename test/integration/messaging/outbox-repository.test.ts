@@ -245,6 +245,30 @@ describe('claimDue', () => {
     );
   });
 
+  it('orders by occurredAt then id in the statement itself, whatever the plan reads first', async () => {
+    // The pending index already hands rows out in (occurred_at, id) order; with index scans off,
+    // the heap order below (the order of insertion) is what a claim without ORDER BY would return.
+    const at = (ms: number) => new Date(Date.parse('2026-11-26T11:00:00.000Z') + ms);
+    const [lowId, highId] = [newId(), newId()].sort();
+    const latest = rehydrated({ occurredAt: at(30) });
+    const tieHigh = rehydrated({ id: highId, occurredAt: at(20) });
+    const earliest = rehydrated({ occurredAt: at(10) });
+    const tieLow = rehydrated({ id: lowId, occurredAt: at(20) });
+    for (const message of [latest, tieHigh, earliest, tieLow]) {
+      await insertCommitted(message);
+    }
+
+    const claimed = await db.runner.run(async () => {
+      const em = db.runner.transactionalEntityManager();
+      await em.execute('SET LOCAL enable_indexscan = off');
+      await em.execute('SET LOCAL enable_bitmapscan = off');
+      await em.execute('SET LOCAL enable_indexonlyscan = off');
+      return outbox.claimDue(NOW, 100);
+    });
+
+    expect(idsOf(claimed)).toEqual(idsOf([earliest, tieLow, tieHigh, latest]));
+  });
+
   it('returns at most `limit` messages, the oldest first', async () => {
     const messages = [0, 1, 2, 3, 4].map((n) =>
       pending(new Date(Date.parse('2026-11-26T11:00:00.000Z') + n)),

@@ -1,0 +1,441 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import type { MikroORM } from '@mikro-orm/postgresql';
+import { TransientFailureError } from '../../../src/shared/errors.ts';
+import { FailureCode } from '../../../src/wagering/domain/failure-code.ts';
+import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
+import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
+import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import {
+  brl,
+  command,
+  createHarness,
+  createObserver,
+  eventsOf,
+  expectEveryWalletIntact,
+  FixedClock,
+  ledgerOf,
+  newWallet,
+  storedTransaction,
+  type WalletRef,
+} from '../wagering-application/support.ts';
+import {
+  ARRIVAL,
+  arrive,
+  at,
+  counter,
+  createWorker,
+  EMPTY_REPORT,
+  expectNothingSensitive,
+  expectReconciled,
+  holdWalletLock,
+  linesOf,
+  report,
+  runnerOver,
+  waitingCount,
+} from './support.ts';
+
+// The worker over the real repositories, with a fixed clock moved by hand to each nextAttemptAt:
+// nothing waits for the backoff to pass. Every test leaves no transaction waiting, because a pass
+// reads every due transaction of the database.
+
+const T0 = new Date('2026-11-27T12:00:00.000Z');
+const TIMEOUT_MS = 30_000;
+
+let db: TestDatabase;
+let observer: MikroORM;
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+  observer = await createObserver(db);
+});
+
+afterEach(async () => {
+  expect(await waitingCount(db)).toBe(0);
+});
+
+afterAll(async () => {
+  await observer?.close(true);
+  await db?.drop();
+});
+
+function scenario(options: { batchSize?: number } = {}) {
+  const clock = new FixedClock(T0);
+  return {
+    clock,
+    arrivals: createHarness(db, { clock }),
+    ...createWorker(db, { clock, ...options }),
+  };
+}
+
+function bet(wallet: WalletRef, externalTransactionId: string, amount = '25.00') {
+  return command(wallet, { externalTransactionId, money: brl(amount) });
+}
+
+function reversal(
+  wallet: WalletRef,
+  kind: WagerTransactionKind,
+  referenceExternalTransactionId: string,
+  amount = '25.00',
+) {
+  return command(wallet, { kind, referenceExternalTransactionId, money: brl(amount) });
+}
+
+describe('a transaction waiting for its reference', () => {
+  it(
+    'is processed on its retry once the reference arrived, with events of its own',
+    async () => {
+      const { clock, arrivals, worker, metrics, logger } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refund = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Refund, 'ext-bet-1'),
+      );
+      expect(refund.status).toBe(WagerTransactionStatus.PendingReference);
+      clock.set(at(T0, 500));
+      const placed = await arrive(arrivals, bet(wallet, 'ext-bet-1'));
+      expect(placed.status).toBe(WagerTransactionStatus.Processed);
+
+      // The arrival of the reference does not bring the retry forward.
+      clock.set(at(T0, 999));
+      expect(await worker.runOnce()).toEqual(EMPTY_REPORT);
+      expect((await storedTransaction(db, refund.id))?.status).toBe('PENDING_REFERENCE');
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'PROCESSED',
+        referenceTransactionId: placed.id,
+        observedBalance: '100.00',
+        failureCode: null,
+        attempts: 0,
+        nextAttemptAt: null,
+        processedAt: at(T0, 1_000).toISOString(),
+      });
+      expect((await ledgerOf(db, wallet.id)).at(-1)).toMatchObject({
+        transactionId: refund.id,
+        direction: 'CREDIT',
+        amount: '25.00',
+        balanceBefore: '75.00',
+        balanceAfter: '100.00',
+      });
+
+      const events = await eventsOf(db, refund.id);
+      expect(events.map((event) => event.eventType)).toEqual([
+        'WagerTransactionPendingReference',
+        'WagerTransactionProcessed',
+        'WalletBalanceChanged',
+      ]);
+      const [waiting, processed, changed] = events.map((event) => event.payload);
+      expect(waiting?.correlationId).toBe(ARRIVAL.correlationId);
+      // A correlation id of the resolution, shared by its events, and no causation.
+      const correlationId = processed?.correlationId;
+      expect(correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(changed?.correlationId).toBe(correlationId);
+      for (const event of [processed, changed]) {
+        expect(event).not.toHaveProperty('causationId');
+        expect(event?.occurredAt).toBe(at(T0, 1_000).toISOString());
+      }
+      expect(processed?.aggregateId).toBe(refund.id);
+      expect(changed?.aggregateId).toBe(wallet.id);
+
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'PROCESSED' })).toBe(
+        1,
+      );
+      expect(linesOf(logger, 'pending reference handled')).toEqual([
+        {
+          level: 'info',
+          message: 'pending reference handled',
+          fields: {
+            correlationId,
+            transactionId: refund.id,
+            walletId: wallet.id,
+            providerId: refund.providerId,
+            externalTransactionId: refund.externalTransactionId,
+            kind: 'REFUND',
+            outcome: 'PROCESSED',
+            status: 'PROCESSED',
+            attempts: 0,
+            durationMs: expect.any(Number),
+          },
+        },
+      ]);
+      expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00', '75.00']);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'waits one backoff step at a time without an event, then is rejected at the limit',
+    async () => {
+      const { clock, arrivals, worker, metrics, logger } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refund = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Refund, 'ext-never-sent'),
+      );
+      const outboxBefore = (await eventsOf(db, refund.id)).length;
+
+      // First retry 1 s after the wait started, then 2 s, then 4 s (the limit is 2 retries).
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, rescheduled: 1 }));
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'PENDING_REFERENCE',
+        attempts: 1,
+        nextAttemptAt: at(T0, 3_000).toISOString(),
+      });
+      expect((await eventsOf(db, refund.id)).length).toBe(outboxBefore);
+
+      clock.set(at(T0, 2_999));
+      expect(await worker.runOnce()).toEqual(EMPTY_REPORT);
+
+      clock.set(at(T0, 3_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, rescheduled: 1 }));
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'PENDING_REFERENCE',
+        attempts: 2,
+        nextAttemptAt: at(T0, 7_000).toISOString(),
+      });
+      expect((await eventsOf(db, refund.id)).length).toBe(outboxBefore);
+
+      clock.set(at(T0, 7_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, rejected: 1 }));
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'REJECTED',
+        failureCode: FailureCode.ReferenceNotFound,
+        observedBalance: '100.00',
+        attempts: 2,
+        nextAttemptAt: null,
+        processedAt: at(T0, 7_000).toISOString(),
+      });
+      const events = await eventsOf(db, refund.id);
+      expect(events.map((event) => event.eventType)).toEqual([
+        'WagerTransactionPendingReference',
+        'WagerTransactionRejected',
+      ]);
+      expect(events[1]?.payload.data).toMatchObject({
+        transactionId: refund.id,
+        failureCode: 'REFERENCE_NOT_FOUND',
+        rejectedAt: at(T0, 7_000).toISOString(),
+      });
+      expect(events[1]?.payload.correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(await ledgerOf(db, wallet.id)).toHaveLength(1);
+
+      clock.set(at(T0, 3_600_000));
+      expect(await worker.runOnce()).toEqual(EMPTY_REPORT);
+
+      expect(counter(metrics, 'pending_reference_retries_total')).toBe(2);
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'REJECTED' })).toBe(1);
+      expect(
+        linesOf(logger, 'pending reference handled').map((line) => [
+          line.level,
+          line.fields.outcome,
+          line.fields.attempts,
+          line.fields.failureCode,
+        ]),
+      ).toEqual([
+        ['info', 'RESCHEDULED', 1, undefined],
+        ['info', 'RESCHEDULED', 2, undefined],
+        ['info', 'REJECTED', 2, 'REFERENCE_NOT_FOUND'],
+      ]);
+      // Three resolutions, three correlation ids.
+      expect(
+        new Set(linesOf(logger, 'pending reference handled').map((l) => l.fields.correlationId))
+          .size,
+      ).toBe(3);
+      expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00']);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'resolves a ROLLBACK delivered before the BET it reverses',
+    async () => {
+      const { clock, arrivals, worker } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const rollback = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Rollback, 'ext-bet-2'),
+      );
+      expect(rollback.status).toBe(WagerTransactionStatus.PendingReference);
+      clock.set(at(T0, 200));
+      const placed = await arrive(arrivals, bet(wallet, 'ext-bet-2'));
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PROCESSED',
+        referenceTransactionId: placed.id,
+        observedBalance: '100.00',
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [placed.id, 'DEBIT'],
+        [rollback.id, 'CREDIT'],
+      ]);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'keeps a ROLLBACK waiting while the REFUND it reverses still waits for the BET',
+    async () => {
+      const { clock, arrivals, worker } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refundId = 'ext-refund-3';
+      const rollback = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Rollback, refundId),
+      );
+      clock.set(at(T0, 100));
+      const refund = await arrive(
+        arrivals,
+        command(wallet, {
+          externalTransactionId: refundId,
+          kind: WagerTransactionKind.Refund,
+          referenceExternalTransactionId: 'ext-bet-3',
+          money: brl('25.00'),
+        }),
+      );
+      clock.set(at(T0, 200));
+      const placed = await arrive(arrivals, bet(wallet, 'ext-bet-3'));
+
+      // Both due; the ROLLBACK is the oldest, so it is evaluated while its REFUND still waits.
+      clock.set(at(T0, 1_100));
+      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 1, rescheduled: 1 }));
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PENDING_REFERENCE',
+        attempts: 1,
+        nextAttemptAt: at(T0, 3_100).toISOString(),
+      });
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'PROCESSED',
+        referenceTransactionId: placed.id,
+      });
+
+      clock.set(at(T0, 3_100));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PROCESSED',
+        referenceTransactionId: refund.id,
+        observedBalance: '75.00',
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [placed.id, 'DEBIT'],
+        [refund.id, 'CREDIT'],
+        [rollback.id, 'DEBIT'],
+      ]);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+});
+
+describe('one pass', () => {
+  it(
+    'takes at most batchSize transactions, the oldest first',
+    async () => {
+      const { clock, arrivals, worker } = scenario({ batchSize: 2 });
+      const wallet = await newWallet(db, '100.00');
+      const refunds: WagerTransaction[] = [];
+      for (const index of [1, 2, 3]) {
+        clock.set(at(T0, index * 10));
+        refunds.push(
+          await arrive(
+            arrivals,
+            reversal(wallet, WagerTransactionKind.Refund, `ext-bet-4-${index}`, '10.00'),
+          ),
+        );
+      }
+      clock.set(at(T0, 100));
+      for (const index of [1, 2, 3]) {
+        await arrive(arrivals, bet(wallet, `ext-bet-4-${index}`, '10.00'));
+      }
+      const [first, second, third] = refunds;
+
+      clock.set(at(T0, 2_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 2 }));
+      expect((await storedTransaction(db, first?.id ?? ''))?.status).toBe('PROCESSED');
+      expect((await storedTransaction(db, second?.id ?? ''))?.status).toBe('PROCESSED');
+      expect((await storedTransaction(db, third?.id ?? ''))?.status).toBe('PENDING_REFERENCE');
+
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+      expect((await storedTransaction(db, third?.id ?? ''))?.status).toBe('PROCESSED');
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'stops at a transient failure, with nothing written and no attempt counted',
+    async () => {
+      const clock = new FixedClock(T0);
+      const arrivals = createHarness(db, { clock });
+      // A lock wait of 200 ms ends in LOCK_TIMEOUT instead of waiting 5 s.
+      const { worker, metrics, logger } = createWorker(db, {
+        clock,
+        runner: runnerOver(db.orm, 200),
+      });
+      const locked = await newWallet(db, '100.00');
+      const free = await newWallet(db, '100.00');
+      const blocked = await arrive(
+        arrivals,
+        reversal(locked, WagerTransactionKind.Refund, 'ext-bet-5a'),
+      );
+      clock.set(at(T0, 10));
+      const behind = await arrive(
+        arrivals,
+        reversal(free, WagerTransactionKind.Refund, 'ext-bet-5b'),
+      );
+      clock.set(at(T0, 20));
+      await arrive(arrivals, bet(locked, 'ext-bet-5a'));
+      await arrive(arrivals, bet(free, 'ext-bet-5b'));
+
+      clock.set(at(T0, 1_010));
+      const holder = await holdWalletLock(observer, locked.id);
+      let failure: unknown;
+      try {
+        failure = await worker.runOnce().then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      } finally {
+        await holder.release();
+      }
+
+      expect(failure).toBeInstanceOf(TransientFailureError);
+      expect((failure as TransientFailureError).reason).toBe('LOCK_TIMEOUT');
+      expect(counter(metrics, 'transient_failures_total', { reason: 'LOCK_TIMEOUT' })).toBe(1);
+      // The pass stopped at the first one: the one behind it, on a free wallet, was not touched.
+      for (const waiting of [blocked, behind]) {
+        expect(await storedTransaction(db, waiting.id)).toMatchObject({
+          status: 'PENDING_REFERENCE',
+          attempts: 0,
+          nextAttemptAt: at(T0, waiting === blocked ? 1_000 : 1_010).toISOString(),
+        });
+      }
+      expect(logger.lines).toEqual([]);
+
+      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 2 }));
+      await expectReconciled(db, locked.id);
+      await expectReconciled(db, free.id);
+    },
+    TIMEOUT_MS,
+  );
+});
+
+describe('every wallet this file touched', () => {
+  it('keeps balance equal to the sum of its ledger, with no gap in the chain', async () => {
+    expect(await expectEveryWalletIntact(db)).toBeGreaterThan(0);
+  });
+});

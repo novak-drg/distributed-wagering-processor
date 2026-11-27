@@ -379,7 +379,8 @@ export class WagerTransaction {
   }
 }
 
-function kindRequiresReference(kind: WagerTransactionKind): boolean {
+/** REFUND and ROLLBACK always name the transaction they reverse. */
+export function kindRequiresReference(kind: WagerTransactionKind): boolean {
   return kind === WagerTransactionKind.Refund || kind === WagerTransactionKind.Rollback;
 }
 

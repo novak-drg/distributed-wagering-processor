@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { safeErrorFields } from '../../shared/error-fields.ts';
 import { type AppLogger, LOGGER } from '../logging/logger.ts';
 
 /** Resolves when the dependency is reachable and rejects otherwise. */
@@ -23,22 +24,14 @@ class CheckTimeoutError extends Error {
   override readonly name = 'CheckTimeoutError';
 }
 
-// A code worth logging is a short token: a SQLSTATE, a Node code or an AWS SDK error code.
-const LOGGABLE_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
-
 /**
  * Stable fields of a check failure: the error's name and, when it has one, its code. Never the
- * message: a driver puts connection details there.
+ * message: a driver puts connection details there. The stack is left out too: it says nothing
+ * about a dependency and would repeat on every probe.
  */
-function failureFields(error: unknown): { errorName: string; code?: string } {
-  if (!(error instanceof Error)) {
-    return { errorName: typeof error };
-  }
-  const { code, Code } = error as { code?: unknown; Code?: unknown };
-  const candidate = code ?? Code;
-  return typeof candidate === 'string' && LOGGABLE_CODE.test(candidate)
-    ? { errorName: error.name, code: candidate }
-    : { errorName: error.name };
+function failureFields(error: unknown): Record<string, unknown> {
+  const { stack: _stack, ...fields } = safeErrorFields(error);
+  return fields;
 }
 
 @Injectable()

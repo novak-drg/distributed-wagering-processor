@@ -12,7 +12,7 @@ import { createSqsClient } from './sqs.client.ts';
 
 const VISIBILITY_TIMEOUT_SECONDS = 30;
 
-interface EnsuredQueue {
+export interface EnsuredQueue {
   readonly url: string;
   readonly arn: string;
 }
@@ -69,28 +69,37 @@ async function ensureFifoQueue(
   return { url, arn };
 }
 
+export interface BootstrappedQueues {
+  /** The wager transactions queue, redriving to the DLQ after maxReceiveCount receives. */
+  readonly queue: EnsuredQueue;
+  readonly dlq: EnsuredQueue;
+  /** Where the outbox publisher sends the events; no redrive, its consumer is outside. */
+  readonly events: EnsuredQueue;
+}
+
 export async function bootstrapQueues(
   client: SQSClient,
   config: Pick<AppConfig, 'sqs'>,
   logger: AppLogger,
-): Promise<{ queue: EnsuredQueue; dlq: EnsuredQueue }> {
-  const { wagerQueueName, wagerDlqName, maxReceiveCount } = config.sqs;
-  for (const name of [wagerQueueName, wagerDlqName]) {
+): Promise<BootstrappedQueues> {
+  const { wagerQueueName, wagerDlqName, eventsQueueName, maxReceiveCount } = config.sqs;
+  for (const name of [wagerQueueName, wagerDlqName, eventsQueueName]) {
     if (!name.endsWith('.fifo')) {
       throw new Error(`FIFO queue names must end with ".fifo": ${name}`);
     }
   }
 
-  const dlq = await ensureFifoQueue(client, logger, wagerDlqName, {
+  const attributes = {
     ContentBasedDeduplication: 'false',
     VisibilityTimeout: String(VISIBILITY_TIMEOUT_SECONDS),
-  });
+  };
+  const dlq = await ensureFifoQueue(client, logger, wagerDlqName, attributes);
   const queue = await ensureFifoQueue(client, logger, wagerQueueName, {
-    ContentBasedDeduplication: 'false',
-    VisibilityTimeout: String(VISIBILITY_TIMEOUT_SECONDS),
+    ...attributes,
     RedrivePolicy: JSON.stringify({ deadLetterTargetArn: dlq.arn, maxReceiveCount }),
   });
-  return { queue, dlq };
+  const events = await ensureFifoQueue(client, logger, eventsQueueName, attributes);
+  return { queue, dlq, events };
 }
 
 async function main(): Promise<void> {

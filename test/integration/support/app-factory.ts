@@ -11,6 +11,11 @@ import {
 import { AUTHENTICATOR, type Authenticator } from '../../../src/http/auth/authenticator.ts';
 import { createLogger, LOGGER } from '../../../src/observability/logging/logger.ts';
 import { InMemoryMetrics } from '../../../src/platform/in-memory-metrics.ts';
+import {
+  DEFAULT_WORKERS_OPTIONS,
+  WORKERS_OPTIONS,
+  type WorkersOptions,
+} from '../../../src/workers/workers.options.ts';
 
 /** One log line as the application wrote it: a JSON object. */
 export type LogRecord = Readonly<Record<string, unknown>>;
@@ -37,6 +42,38 @@ export class LogCapture {
   }
 }
 
+/** The default worker options with every worker disabled: what startApp uses without `workers`. */
+export const DISABLED_WORKERS_OPTIONS: WorkersOptions = {
+  ...DEFAULT_WORKERS_OPTIONS,
+  consumer: { ...DEFAULT_WORKERS_OPTIONS.consumer, enabled: false },
+  outboxPublisher: { ...DEFAULT_WORKERS_OPTIONS.outboxPublisher, enabled: false },
+  pendingReferences: { ...DEFAULT_WORKERS_OPTIONS.pendingReferences, enabled: false },
+};
+
+/** Changes to DISABLED_WORKERS_OPTIONS, role by role. */
+export interface WorkersOverrides {
+  readonly consumer?: Partial<WorkersOptions['consumer']>;
+  readonly outboxPublisher?: Partial<WorkersOptions['outboxPublisher']>;
+  readonly pendingReferences?: Partial<WorkersOptions['pendingReferences']>;
+  readonly stopTimeoutMs?: number;
+  readonly maxFailureDelayMs?: number;
+}
+
+/**
+ * Worker options for startApp: every worker disabled except what `overrides` changes, as in
+ * `workersOptions({ consumer: { enabled: true, drainTimeoutMs: 300 } })`.
+ */
+export function workersOptions(overrides: WorkersOverrides = {}): WorkersOptions {
+  const base = DISABLED_WORKERS_OPTIONS;
+  return {
+    consumer: { ...base.consumer, ...overrides.consumer },
+    outboxPublisher: { ...base.outboxPublisher, ...overrides.outboxPublisher },
+    pendingReferences: { ...base.pendingReferences, ...overrides.pendingReferences },
+    stopTimeoutMs: overrides.stopTimeoutMs ?? base.stopTimeoutMs,
+    maxFailureDelayMs: overrides.maxFailureDelayMs ?? base.maxFailureDelayMs,
+  };
+}
+
 export interface StartAppOptions {
   /** Replaces LOGGER with a logger at level debug that writes every line here. */
   readonly logs?: LogCapture;
@@ -44,6 +81,11 @@ export interface StartAppOptions {
   readonly transactionRunnerOptions?: TransactionRunnerOptions;
   /** Replaces the anonymous authenticator. */
   readonly authenticator?: Authenticator;
+  /**
+   * Replaces WORKERS_OPTIONS. Without it every worker is disabled, so a test never reads or writes
+   * the project's queues by accident.
+   */
+  readonly workers?: WorkersOptions;
 }
 
 export interface RunningApp {
@@ -72,6 +114,10 @@ export async function startApp(
   if (options.authenticator !== undefined) {
     builder = builder.overrideProvider(AUTHENTICATOR).useValue(options.authenticator);
   }
+  // Always overridden: the application's own default starts every worker.
+  builder = builder
+    .overrideProvider(WORKERS_OPTIONS)
+    .useValue(options.workers ?? DISABLED_WORKERS_OPTIONS);
   const moduleRef = await builder.compile();
   const app: INestApplication = moduleRef.createNestApplication({ logger: false });
   app.enableShutdownHooks();

@@ -198,9 +198,14 @@ describe('presentApplyOutcome', () => {
     });
   });
 
-  it('treats DUPLICATE_DELIVERY as a programming error', () => {
-    expect(() => presentApplyOutcome({ type: 'DUPLICATE_DELIVERY' })).toThrow(Error);
-  });
+  it.each(['DUPLICATE_DELIVERY', 'MESSAGE_ID_CONFLICT'] as const)(
+    'treats %s, a queue-only outcome, as a programming error',
+    (type) => {
+      expect(() => presentApplyOutcome({ type })).toThrow(
+        `${type} only happens on queue delivery, never over HTTP`,
+      );
+    },
+  );
 });
 
 describe('presentTransaction', () => {

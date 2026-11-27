@@ -27,7 +27,7 @@ export function brl(amount: string): Money {
 }
 
 export interface LogLine {
-  level: 'info' | 'warn' | 'error';
+  level: 'debug' | 'info' | 'warn' | 'error';
   fields: Record<string, unknown>;
   message: string;
 }
@@ -35,6 +35,10 @@ export interface LogLine {
 /** Keeps every line in memory, fields copied as they were when logged. */
 export class RecordingLogger implements ApplicationLogger {
   readonly lines: LogLine[] = [];
+
+  debug(fields: LogFields, message: string): void {
+    this.record('debug', fields, message);
+  }
 
   info(fields: LogFields, message: string): void {
     this.record('info', fields, message);

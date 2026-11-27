@@ -4,10 +4,20 @@ export type CounterName =
   | 'idempotency_conflicts_total'
   | 'transient_failures_total'
   | 'wallet_reconciliations_total'
-  | 'wallet_reconciliation_divergences_total';
+  | 'wallet_reconciliation_divergences_total'
+  | 'duplicate_deliveries_total'
+  | 'queue_message_retries_total'
+  | 'queue_messages_dead_lettered_total'
+  | 'outbox_events_published_total'
+  | 'outbox_publish_retries_total'
+  | 'pending_reference_retries_total'
+  | 'pending_references_resolved_total';
 
-/** Histograms the application observes into. */
-export type HistogramName = 'wager_transaction_processing_ms';
+/** Histograms the application observes into. The `_seconds` ones take seconds, as a float. */
+export type HistogramName =
+  | 'wager_transaction_processing_ms'
+  | 'outbox_publish_lag_seconds'
+  | 'queue_message_handling_seconds';
 
 export type MetricLabels = Readonly<Record<string, string>>;
 

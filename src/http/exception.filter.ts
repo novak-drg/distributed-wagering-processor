@@ -16,10 +16,9 @@ import {
   getCorrelationId,
   runWithCorrelationId,
 } from '../observability/logging/request-context.ts';
+import { safeErrorFields } from '../shared/error-fields.ts';
 import {
-  DomainError,
   InvalidCommandError,
-  PersistenceError,
   TransientFailureError,
   type TransientFailureReason,
 } from '../shared/errors.ts';
@@ -67,37 +66,10 @@ function bodyParserType(cause: unknown): string | undefined {
   return typeof type === 'string' ? type : undefined;
 }
 
-/**
- * The frames of the stack only: the lines that start with "at " once indented. The message comes
- * first in the stack and may span several lines, so no other line is kept.
- */
-function stackFrames(error: unknown): string | undefined {
-  if (!(error instanceof Error) || typeof error.stack !== 'string') {
-    return undefined;
-  }
-  const frames = error.stack.split('\n').filter((line) => line.trimStart().startsWith('at '));
-  return frames.length === 0 ? undefined : frames.join('\n');
-}
-
-function serverErrorLog(
-  error: unknown,
-  fields: Record<string, unknown> = {},
-): Record<string, unknown> {
-  const log: Record<string, unknown> = {
-    errorName: error instanceof Error ? error.name : typeof error,
-    ...fields,
-  };
-  const stack = stackFrames(error);
-  if (stack !== undefined) {
-    log.stack = stack;
-  }
-  return log;
-}
-
-function internalError(error: unknown, fields?: Record<string, unknown>): ErrorResponse {
+function internalError(error: unknown): ErrorResponse {
   return {
     result: errorResult(500, 'INTERNAL_ERROR', 'an unexpected error occurred'),
-    log: serverErrorLog(error, fields),
+    log: safeErrorFields(error),
   };
 }
 
@@ -144,7 +116,7 @@ export function toErrorResponse(error: unknown): ErrorResponse {
         ),
         headers: { 'Retry-After': '1' },
       },
-      log: serverErrorLog(error, { code: error.code, reason: error.reason }),
+      log: safeErrorFields(error),
       transientReason: error.reason,
     };
   }
@@ -179,16 +151,8 @@ export function toErrorResponse(error: unknown): ErrorResponse {
   if (error instanceof HttpException) {
     return fromHttpException(error);
   }
-  if (error instanceof PersistenceError) {
-    const fields: Record<string, unknown> = { code: error.code };
-    if (error.constraint !== undefined) {
-      fields.constraint = error.constraint;
-    }
-    return internalError(error, fields);
-  }
-  if (error instanceof DomainError) {
-    return internalError(error, { code: error.code });
-  }
+  // A PersistenceError and a DomainError that escaped a use case are logged with their code (and
+  // constraint), which safeErrorFields keeps.
   return internalError(error);
 }
 

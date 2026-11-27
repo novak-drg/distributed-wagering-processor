@@ -13,7 +13,7 @@ import type {
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
-import { newId } from '../support/fixtures.ts';
+import { newId, openWallet } from '../support/fixtures.ts';
 import {
   backendPid,
   bound,
@@ -184,6 +184,7 @@ describe('inbox', () => {
 
     expect(outcome).toEqual({ type: 'DUPLICATE_DELIVERY' });
     expect(await tablesSnapshot(db)).toEqual(before);
+    expect(harness.metrics.snapshot().counters.duplicate_deliveries_total).toBe(1);
   });
 
   it('a new message replaying a key already applied marks its inbox row processed', async () => {
@@ -214,39 +215,108 @@ describe('inbox', () => {
       (cmd: SubmitWagerTransactionCommand) => ({ ...cmd, idempotencyKey: `other-${newId()}` }),
     ],
   ])(
-    '%s through the queue marks its inbox row processed and writes nothing else',
+    '%s through the queue leaves its inbox row unprocessed and writes nothing else, on every delivery',
     async (type, change) => {
       const wallet = await newWallet(db, '100.00');
       const cmd = command(wallet);
       const harness = createHarness(db, { clock: new FixedClock(T0) });
       await harness.useCase.execute(cmd, { correlationId: 'over-http' });
       const messageId = `msg-${newId()}`;
+      const changed = change(cmd);
       const before = await tablesSnapshot(db);
 
-      const outcome = await harness.useCase.execute(change(cmd), queueContext(messageId));
+      const outcome = await harness.useCase.execute(changed, queueContext(messageId));
 
       expect(outcome).toEqual({ type } as ApplyWagerTransactionOutcome);
-      expect((await inboxRow(db, messageId))?.processedAt).toBe(T0.toISOString());
+      expect(await inboxRow(db, messageId)).toEqual({
+        payloadHash: expect.any(String),
+        processedAt: null,
+      });
       const after = await tablesSnapshot(db);
       expect({ ...after, inbox_messages: undefined }).toEqual({
         ...before,
         inbox_messages: undefined,
       });
       expect(after.inbox_messages?.count).toBe((before.inbox_messages?.count ?? 0) + 1);
+
+      // A redelivery is evaluated again, not taken for a duplicate, and changes nothing.
+      const redelivery = await harness.useCase.execute(changed, queueContext(messageId));
+
+      expect(redelivery).toEqual({ type } as ApplyWagerTransactionOutcome);
+      expect(await tablesSnapshot(db)).toEqual(after);
+      expect(harness.metrics.snapshot().counters).not.toContainKey('duplicate_deliveries_total');
     },
   );
 
-  it('WALLET_NOT_FOUND through the queue marks its inbox row processed', async () => {
+  it('WALLET_NOT_FOUND through the queue leaves its inbox row unprocessed; a redelivery evaluates again', async () => {
     const messageId = `msg-${newId()}`;
+    const missing = { id: newId(), playerId: `player-${newId()}` };
+    const cmd = command(missing);
     const harness = createHarness(db, { clock: new FixedClock(T0) });
 
+    const outcome = await harness.useCase.execute(cmd, queueContext(messageId));
+
+    expect(outcome).toEqual({ type: 'WALLET_NOT_FOUND' });
+    expect((await inboxRow(db, messageId))?.processedAt).toBeNull();
+    expect(await transactionsOf(db, missing.id)).toEqual([]);
+
+    // Proof that the redelivery decides again instead of replaying a stored outcome: once the
+    // wallet exists, the same message applies and only then is its inbox row processed.
+    await openWallet(db, { id: missing.id, playerId: missing.playerId, balance: '100.00' });
+    const redelivery = await harness.useCase.execute(cmd, queueContext(messageId));
+
+    expect(typeOf(redelivery)).toBe('RESULT:PROCESSED:false');
+    expect((await inboxRow(db, messageId))?.processedAt).toBe(T0.toISOString());
+    expect(await transactionsOf(db, missing.id)).toHaveLength(1);
+    await expectWalletIntact(db, missing.id);
+  });
+
+  it.each([
+    ['processed', (wallet: WalletRef) => command(wallet)],
+    [
+      'unprocessed (its first delivery found no wallet)',
+      (_wallet: WalletRef) => command({ id: newId(), playerId: `player-${newId()}` }),
+    ],
+  ])(
+    'the same messageId with another payload is MESSAGE_ID_CONFLICT when the stored row is %s',
+    async (_label, first) => {
+      const wallet = await newWallet(db, '100.00');
+      const messageId = `msg-${newId()}`;
+      const harness = createHarness(db, { clock: new FixedClock(T0) });
+      await harness.useCase.execute(first(wallet), queueContext(messageId));
+      const stored = await inboxRow(db, messageId);
+      const before = await tablesSnapshot(db);
+
+      const outcome = await harness.useCase.execute(
+        command(wallet, { money: brl('1.00') }),
+        queueContext(messageId),
+      );
+
+      expect(outcome).toEqual({ type: 'MESSAGE_ID_CONFLICT' });
+      expect(await tablesSnapshot(db)).toEqual(before);
+      expect(await inboxRow(db, messageId)).toEqual(stored);
+      expect(harness.logger.lines.at(-1)?.fields).toMatchObject({
+        outcome: 'MESSAGE_ID_CONFLICT',
+        messageId,
+      });
+    },
+  );
+
+  it('the same messageId and business fields under another key is the same message', async () => {
+    const wallet = await newWallet(db, '100.00');
+    const messageId = `msg-${newId()}`;
+    const cmd = command(wallet);
+    const harness = createHarness(db);
+    await harness.useCase.execute(cmd, queueContext(messageId));
+    const before = await tablesSnapshot(db);
+
     const outcome = await harness.useCase.execute(
-      command({ id: newId(), playerId: 'player-1' }),
+      { ...cmd, idempotencyKey: `other-${newId()}` },
       queueContext(messageId),
     );
 
-    expect(outcome).toEqual({ type: 'WALLET_NOT_FOUND' });
-    expect((await inboxRow(db, messageId))?.processedAt).toBe(T0.toISOString());
+    expect(outcome).toEqual({ type: 'DUPLICATE_DELIVERY' });
+    expect(await tablesSnapshot(db)).toEqual(before);
   });
 
   it(

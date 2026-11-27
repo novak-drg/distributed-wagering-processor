@@ -33,6 +33,9 @@ const CONNECTION_NODE_CODES: ReadonlySet<string> = new Set([
   'ENETUNREACH',
 ]);
 
+/** The message of the error `pg` (8.23) fails a query with when query_timeout runs out. */
+export const QUERY_READ_TIMEOUT_MESSAGE = 'Query read timeout';
+
 /**
  * Errors that `pg` (8.23) and `pg-pool` (3.14) raise without a code, known only by their exact
  * message. They arrive as a plain Error, or as a DriverException with the same message when
@@ -53,6 +56,9 @@ const FAILURE_BY_MESSAGE: ReadonlyMap<string, TransientFailure> = new Map([
     'Client has encountered a connection error and is not queryable',
     { reason: 'CONNECTION', code: 'CONNECTION_LOST' },
   ],
+  // pg: no answer within query_timeout, with the connection still open (the server or the network
+  // went silent). A plain Error, or a DriverException when it failed a statement of a transaction.
+  [QUERY_READ_TIMEOUT_MESSAGE, { reason: 'CONNECTION', code: 'QUERY_TIMEOUT' }],
 ]);
 
 function codeOf(error: Error): string | undefined {
