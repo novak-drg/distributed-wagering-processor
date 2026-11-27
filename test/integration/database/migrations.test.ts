@@ -6,6 +6,7 @@ import { Migration20261126190100_create_wager_transactions } from '../../../migr
 import { Migration20261126190200_create_wallet_ledger_entries } from '../../../migrations/Migration20261126190200_create_wallet_ledger_entries.ts';
 import { Migration20261126190300_create_messaging_tables } from '../../../migrations/Migration20261126190300_create_messaging_tables.ts';
 import { Migration20261127084945_create_system_ledger_entries } from '../../../migrations/Migration20261127084945_create_system_ledger_entries.ts';
+import { Migration20261127101345_pin_trigger_function_search_path } from '../../../migrations/Migration20261127101345_pin_trigger_function_search_path.ts';
 import { InboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
@@ -21,6 +22,7 @@ const MIGRATIONS = [
   Migration20261126190200_create_wallet_ledger_entries,
   Migration20261126190300_create_messaging_tables,
   Migration20261127084945_create_system_ledger_entries,
+  Migration20261127101345_pin_trigger_function_search_path,
 ] as const;
 
 const MIGRATION_NAMES = MIGRATIONS.map((migration) => migration.name);
@@ -260,6 +262,8 @@ const MIGRATION_OBJECTS: Catalog[] = [
       'wallet_ledger_entries.wallet_ledger_entries_has_counterpart',
     ],
   },
+  // Only settings of functions that already exist.
+  { tables: [], columns: [], functions: [], triggers: [], indexes: [], constraints: [] },
 ];
 
 /** The catalog expected once the first `count` migrations are applied. */
@@ -353,7 +357,7 @@ describe('migrations', () => {
     expect(await db.orm.migrator.getPending()).toHaveLength(MIGRATIONS.length);
   });
 
-  it('up applies the five migrations in order and creates every table, function, trigger, index and constraint', async () => {
+  it('up applies the six migrations in order and creates every table, function, trigger, index and constraint', async () => {
     const applied = await db.orm.migrator.up();
 
     expect(applied.map((migration) => migration.name)).toEqual(MIGRATION_NAMES);
@@ -376,7 +380,7 @@ describe('migrations', () => {
     const bodies = new Map<string, string>();
     for (const statement of await upStatements(db)) {
       const match =
-        /^CREATE FUNCTION (\w+)\(\) RETURNS trigger LANGUAGE plpgsql AS \$\$([\s\S]*)\$\$;$/.exec(
+        /^CREATE FUNCTION (\w+)\(\) RETURNS trigger LANGUAGE plpgsql(?:\s+SET search_path = public, pg_temp)? AS \$\$([\s\S]*)\$\$;$/.exec(
           statement,
         );
       if (match?.[1] !== undefined && match[2] !== undefined) {

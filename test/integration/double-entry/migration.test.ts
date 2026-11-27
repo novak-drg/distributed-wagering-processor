@@ -198,7 +198,7 @@ describe('the house ledger migrated over a database that already holds entries',
   });
 
   it('up gives every old entry one counterpart on the account of the rule and closes the books', async () => {
-    const applied = await db.orm.migrator.up();
+    const applied = await db.orm.migrator.up({ to: HOUSE_LEDGER });
 
     expect(applied.map((migration) => migration.name)).toEqual([HOUSE_LEDGER]);
     expect(await houseLedgerObjects(db)).toEqual(HOUSE_LEDGER_PRESENT);
@@ -268,7 +268,7 @@ describe('the house ledger migrated over a database that already holds entries',
   });
 
   it('up again rebuilds the same counterparts and gives one to the entry written in between', async () => {
-    const applied = await db.orm.migrator.up();
+    const applied = await db.orm.migrator.up({ to: HOUSE_LEDGER });
 
     expect(applied.map((migration) => migration.name)).toEqual([HOUSE_LEDGER]);
     const rebuilt = await counterpartRows(db);
@@ -336,7 +336,7 @@ describe('an old entry the rule cannot place', () => {
   });
 
   it('makes the mirror trigger refuse its backfilled counterpart and the whole migration roll back', async () => {
-    const error = await failureOf(db.orm.migrator.up());
+    const error = await failureOf(db.orm.migrator.up({ to: HOUSE_LEDGER }));
 
     expect(violatedConstraint(error)).toBe('system_ledger_entries_account_matches_kind');
     expect(await houseLedgerObjects(db)).toEqual(HOUSE_LEDGER_ABSENT);
