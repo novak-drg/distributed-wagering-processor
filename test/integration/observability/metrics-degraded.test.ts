@@ -8,6 +8,7 @@ import {
   type ApiContext,
   type ApiResponse,
   bet,
+  expectEveryWalletConsistent,
   holdWalletLocks,
   openWalletViaApi,
   submit,
@@ -413,6 +414,8 @@ describe('with every connection of the request pool waiting for a wallet lock', 
     expect(responses.map((response) => response.status)).toEqual(
       Array.from({ length: 30 }, () => 200),
     );
+    // Section 13: the wallet's balance equals the one the ledger rebuilds.
+    expect(await expectEveryWalletConsistent(ctx)).toBe(1);
   });
 });
 
