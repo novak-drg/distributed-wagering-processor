@@ -9,6 +9,7 @@ import {
 } from '../api/support.ts';
 import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
+import { expectEveryWalletIntact } from '../wagering-application/support.ts';
 import {
   ALL_WORKERS,
   createWorld,
@@ -134,6 +135,7 @@ describe('readiness during shutdown', () => {
       expect(record).toMatchObject({ level: 'debug', statusCode: 503 });
     }
     expect(app.logs.records.filter((record) => record.level === 'error')).toEqual([]);
+    expect(await expectEveryWalletIntact(world.db)).toBe(1);
     expect(expectNoSensitiveLogs(app)).toBeGreaterThan(0);
   });
 });
