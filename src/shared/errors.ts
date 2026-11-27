@@ -139,13 +139,15 @@ export type TransientFailureReason =
   | 'CONNECTION'
   | 'DATABASE_UNAVAILABLE'
   | 'TOO_MANY_CONNECTIONS'
-  | 'POOL_EXHAUSTED';
+  | 'POOL_EXHAUSTED'
+  /** The identity provider's keys could not be fetched to verify an access token. */
+  | 'IDENTITY_PROVIDER_UNAVAILABLE';
 
 /**
  * A failure that a retry with the same request can overcome. When it happened during the commit,
  * the outcome may be unknown; resending the same request with the same key is still safe, because
- * a committed one comes back as a replay. `code` is the SQLSTATE or the driver's own code; the
- * driver's message is never kept.
+ * a committed one comes back as a replay. `code` is the SQLSTATE, the driver's own code or the code
+ * of the failed key fetch; the original message is never kept.
  */
 export class TransientFailureError extends Error {
   override readonly name = 'TransientFailureError';

@@ -19,6 +19,15 @@ const validEnv = {
   SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
   SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
   SQS_MAX_RECEIVE_COUNT: '5',
+  AUTH_MODE: 'anonymous',
+};
+
+const oidcEnv = {
+  ...validEnv,
+  AUTH_MODE: 'oidc',
+  OIDC_ISSUER: 'http://localhost:8080/realms/wagering',
+  OIDC_AUDIENCE: 'wagering-api',
+  OIDC_JWKS_URL: 'http://keycloak:8080/realms/wagering/protocol/openid-connect/certs',
 };
 
 function failureOf(env: Record<string, string | undefined>): ConfigError {
@@ -163,5 +172,83 @@ describe('loadConfig', () => {
     const error = failureOf({ ...validEnv, SERVICE_NAME: '', DATABASE_PORT: '70000' });
     expect(error.message).toContain('SERVICE_NAME: must not be empty');
     expect(error.message).toContain('DATABASE_PORT: must be <= 65535');
+  });
+});
+
+describe('loadConfig authentication', () => {
+  it('requires AUTH_MODE, with no default', () => {
+    const { AUTH_MODE: _removed, ...rest } = validEnv;
+
+    expect(failureOf(rest).problems).toEqual(['AUTH_MODE: must be one of: anonymous, oidc']);
+    expect(failureOf({ ...validEnv, AUTH_MODE: '' }).problems).toEqual([
+      'AUTH_MODE: must be one of: anonymous, oidc',
+    ]);
+  });
+
+  it('refuses an unknown mode without printing it', () => {
+    const error = failureOf({ ...validEnv, AUTH_MODE: 'leaked-mode-value' });
+
+    expect(error.problems).toEqual(['AUTH_MODE: must be one of: anonymous, oidc']);
+    expect(error.message).not.toContain('leaked-mode-value');
+  });
+
+  it('is anonymous without any OIDC variable, and ignores them when they are set', () => {
+    expect(loadConfig(validEnv).auth).toEqual({ mode: 'anonymous' });
+    expect(loadConfig({ ...oidcEnv, AUTH_MODE: 'anonymous', OIDC_ISSUER: 'junk' }).auth).toEqual({
+      mode: 'anonymous',
+    });
+  });
+
+  it('reads the issuer, the audience and the key set URL in oidc mode', () => {
+    expect(loadConfig(oidcEnv).auth).toEqual({
+      mode: 'oidc',
+      issuer: 'http://localhost:8080/realms/wagering',
+      audience: 'wagering-api',
+      jwksUrl: 'http://keycloak:8080/realms/wagering/protocol/openid-connect/certs',
+    });
+  });
+
+  it.each(['OIDC_ISSUER', 'OIDC_AUDIENCE', 'OIDC_JWKS_URL'] as const)(
+    'requires %s in oidc mode, missing or empty',
+    (name) => {
+      const { [name]: _removed, ...rest } = oidcEnv;
+
+      expect(failureOf(rest).problems).toEqual([`${name}: is required when AUTH_MODE is oidc`]);
+      expect(failureOf({ ...oidcEnv, [name]: '' }).problems).toEqual([
+        `${name}: is required when AUTH_MODE is oidc`,
+      ]);
+    },
+  );
+
+  it('requires the issuer and the key set location to be URLs, without printing them', () => {
+    const error = failureOf({
+      ...oidcEnv,
+      OIDC_ISSUER: 'not a url secret-issuer',
+      OIDC_JWKS_URL: 'not a url secret-jwks',
+    });
+
+    expect(error.problems).toEqual([
+      'OIDC_ISSUER: must be a valid URL',
+      'OIDC_JWKS_URL: must be a valid URL',
+    ]);
+    expect(error.message).not.toContain('secret-issuer');
+    expect(error.message).not.toContain('secret-jwks');
+  });
+
+  it('lists every missing OIDC variable at once', () => {
+    expect(failureOf({ ...validEnv, AUTH_MODE: 'oidc' }).problems).toEqual([
+      'OIDC_ISSUER: is required when AUTH_MODE is oidc',
+      'OIDC_JWKS_URL: is required when AUTH_MODE is oidc',
+      'OIDC_AUDIENCE: is required when AUTH_MODE is oidc',
+    ]);
+  });
+
+  it('reports an OIDC problem together with another invalid variable', () => {
+    const { OIDC_ISSUER: _removed, ...rest } = oidcEnv;
+
+    expect(failureOf({ ...rest, PORT: 'not-a-number' }).problems).toEqual([
+      'PORT: must be an integer',
+      'OIDC_ISSUER: is required when AUTH_MODE is oidc',
+    ]);
   });
 });

@@ -1,6 +1,10 @@
 import { Body, Controller, Get, Inject, Param, Post, Req, Res } from '@nestjs/common';
 import { principalOf } from '../../http/auth/auth.guard.ts';
-import { assertProviderAccess, canAccessProvider } from '../../http/auth/provider-access.ts';
+import {
+  assertIdempotencyKeyNamespace,
+  assertProviderAccess,
+  canAccessProvider,
+} from '../../http/auth/provider-access.ts';
 import type { HttpResult } from '../../http/http-result.ts';
 import { getCorrelationId } from '../../observability/logging/request-context.ts';
 import {
@@ -50,8 +54,8 @@ function requestCorrelationId(): string {
 }
 
 /**
- * Submission and lookup of wager transactions. A caller bound to a provider may only submit and
- * look up that provider's transactions.
+ * Submission and lookup of wager transactions. A caller bound to a provider may only submit (with
+ * keys of its own namespace) and look up that provider's transactions.
  */
 @Controller()
 export class WagerTransactionsController {
@@ -60,7 +64,7 @@ export class WagerTransactionsController {
     @Inject(WAGER_TRANSACTION_QUERIES) private readonly queries: WagerTransactionQueries,
   ) {}
 
-  /** The Idempotency-Key header is checked first, then the body, then the caller's provider. */
+  /** Checked in order: header, body, the caller's provider, then the caller's key namespace. */
   @Post('wagering/transactions')
   async submit(
     @Body() body: unknown,
@@ -71,7 +75,9 @@ export class WagerTransactionsController {
       request.headersDistinct[IDEMPOTENCY_KEY_HEADER.toLowerCase()],
     );
     const fields = parseSubmitWagerTransactionBody(body);
-    assertProviderAccess(principalOf(request), fields.providerId);
+    const principal = principalOf(request);
+    assertProviderAccess(principal, fields.providerId);
+    assertIdempotencyKeyNamespace(principal, idempotencyKey);
     const outcome = await this.applyTransaction.execute(
       { idempotencyKey, ...fields },
       { correlationId: requestCorrelationId() },
