@@ -21,6 +21,12 @@ export class InsufficientFundsError extends DomainError {
   readonly code = 'INSUFFICIENT_FUNDS';
 }
 
+/** A credit would take the balance above the largest amount Money holds (NUMERIC(19,2)). */
+export class BalanceLimitExceededError extends DomainError {
+  override readonly name = 'BalanceLimitExceededError';
+  readonly code = 'BALANCE_LIMIT_EXCEEDED';
+}
+
 export class InvalidTransactionStateError extends DomainError {
   override readonly name = 'InvalidTransactionStateError';
   readonly code = 'INVALID_TRANSACTION_STATE';
@@ -112,4 +118,42 @@ function persistenceErrorMessage({ code, constraint, table }: PersistenceErrorFi
   const onConstraint = constraint === undefined ? '' : ` on constraint ${constraint}`;
   const inTable = table === undefined ? '' : ` in table ${table}`;
   return `database error ${code}${onConstraint}${inTable}`;
+}
+
+/** Input that fails a domain factory before any I/O. Mapped to 400. */
+export class InvalidCommandError extends Error {
+  override readonly name = 'InvalidCommandError';
+
+  /** Takes the domain error's message only, which never repeats input values. */
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export type TransientFailureReason =
+  | 'DEADLOCK'
+  | 'SERIALIZATION_FAILURE'
+  | 'LOCK_TIMEOUT'
+  | 'STATEMENT_TIMEOUT'
+  | 'IDLE_IN_TRANSACTION_TIMEOUT'
+  | 'CONNECTION'
+  | 'DATABASE_UNAVAILABLE'
+  | 'TOO_MANY_CONNECTIONS'
+  | 'POOL_EXHAUSTED';
+
+/**
+ * A failure that a retry with the same request can overcome. When it happened during the commit,
+ * the outcome may be unknown; resending the same request with the same key is still safe, because
+ * a committed one comes back as a replay. `code` is the SQLSTATE or the driver's own code; the
+ * driver's message is never kept.
+ */
+export class TransientFailureError extends Error {
+  override readonly name = 'TransientFailureError';
+
+  constructor(
+    readonly reason: TransientFailureReason,
+    readonly code: string,
+  ) {
+    super(`transient failure ${reason} (code ${code})`);
+  }
 }

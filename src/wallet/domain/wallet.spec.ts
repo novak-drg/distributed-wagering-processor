@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  BalanceLimitExceededError,
   CurrencyMismatchError,
   InsufficientFundsError,
   InvalidLedgerEntryError,
-  InvalidMoneyError,
   InvalidWalletError,
 } from '../../shared/errors.ts';
 import { Money } from '../../shared/money.ts';
@@ -399,12 +399,40 @@ describe('invariant: movement amount is strictly positive', () => {
 });
 
 describe('invariant: a failed operation leaves the wallet exactly as it was', () => {
-  it('a credit that would overflow the Money range throws InvalidMoneyError and changes nothing', () => {
+  it('a credit past the Money maximum throws BalanceLimitExceededError and changes nothing', () => {
     const wallet = openWallet(brl(MAX));
     const before = snapshot(wallet);
 
-    expect(() => wallet.credit(movement(brl('0.01')))).toThrow(InvalidMoneyError);
+    expect(() => wallet.credit(movement(brl('0.01')))).toThrow(BalanceLimitExceededError);
+    expect(() => wallet.credit(movement(brl(MAX)))).toThrow(BalanceLimitExceededError);
     expect(snapshot(wallet)).toEqual(before);
+  });
+
+  it('a credit that lands exactly on the Money maximum is applied', () => {
+    const wallet = openWallet(brl('99999999999999999.98'));
+
+    const entry = wallet.credit(movement(brl('0.01')));
+
+    expect(entry.balanceAfter.toJSON().amount).toBe(MAX);
+    expect(snapshot(wallet)).toMatchObject({ balance: brl(MAX).toJSON(), version: 2 });
+    expect(() => wallet.credit(movement(brl('0.01'), 2))).toThrow(BalanceLimitExceededError);
+    expect(wallet.version).toBe(2);
+  });
+
+  it('the limit error repeats no amount', () => {
+    const wallet = openWallet(brl(MAX));
+
+    let caught: unknown;
+    try {
+      wallet.credit(movement(brl('12.34')));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(BalanceLimitExceededError);
+    expect((caught as BalanceLimitExceededError).code).toBe('BALANCE_LIMIT_EXCEEDED');
+    expect((caught as Error).message).not.toContain('12.34');
+    expect((caught as Error).message).not.toContain('99999');
   });
 
   it.each([

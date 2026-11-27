@@ -18,7 +18,7 @@ import { DEFAULT_PROVIDER_ID, newId, openEmptyWallet, payloadHash } from '../sup
 
 /** Section 13, concurrency scenario 1: the same bet 50 times in parallel. */
 const PARALLEL = 50;
-/** Below the pool size (pg's default of 10), so every run can hold a connection at the gate. */
+/** Below the configured pool size (20 connections), so every run can hold one at the gate. */
 const GATED = 8;
 const TIMEOUT_MS = 30_000;
 

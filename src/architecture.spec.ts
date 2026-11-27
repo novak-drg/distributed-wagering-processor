@@ -13,6 +13,8 @@ interface Layer {
   allowedFiles: string[];
   /** External packages this layer may import; an entry ending in `/` or `:` matches by prefix. */
   allowedPackages: string[];
+  /** Packages that only the layer's spec files may import, besides the test runner. */
+  specPackages?: string[];
   /** A file that must exist in the layer, so a moved or emptied layer cannot pass unnoticed. */
   anchor: string;
 }
@@ -41,6 +43,31 @@ function persistenceLayer(area: string, anchorFile: string): Layer {
     allowedDirs: [dir, join(SRC, area, 'domain'), join(SRC, 'shared'), join(SRC, 'database')],
     allowedFiles: [],
     allowedPackages: ['@mikro-orm/', '@nestjs/common'],
+    anchor: join(dir, anchorFile),
+  };
+}
+
+/**
+ * An area's endpoints: the domain and application of both areas, the common HTTP layer and logging.
+ * Never persistence or the database: the area module binds implementations to the ports.
+ */
+function areaHttpLayer(area: string, anchorFile: string): Layer {
+  const dir = join(SRC, area, 'http');
+  return {
+    name: `${area}/http`,
+    dir,
+    allowedDirs: [
+      dir,
+      join(SRC, 'shared'),
+      join(SRC, 'wallet', 'domain'),
+      join(SRC, 'wallet', 'application'),
+      join(SRC, 'wagering', 'domain'),
+      join(SRC, 'wagering', 'application'),
+      join(SRC, 'http'),
+      join(SRC, 'observability', 'logging'),
+    ],
+    allowedFiles: [],
+    allowedPackages: ['@nestjs/', 'zod'],
     anchor: join(dir, anchorFile),
   };
 }
@@ -95,6 +122,62 @@ const LAYERS: Layer[] = [
     allowedPackages: ['@mikro-orm/', '@nestjs/', 'node:'],
     anchor: join(SRC, 'database', 'mikro-orm.config.ts'),
   },
+  {
+    name: 'platform',
+    dir: join(SRC, 'platform'),
+    // Logging for the LOGGER token the module aliases; uuid.ts for the id generator's spec.
+    allowedDirs: [
+      join(SRC, 'platform'),
+      join(SRC, 'shared'),
+      join(SRC, 'observability', 'logging'),
+    ],
+    allowedFiles: [join(SRC, 'database', 'uuid.ts')],
+    allowedPackages: ['@nestjs/common'],
+    // The module's spec resolves its providers in a Nest testing container.
+    specPackages: ['@nestjs/testing'],
+    anchor: join(SRC, 'platform', 'uuid-v7-id-generator.ts'),
+  },
+  {
+    name: 'wagering/application',
+    dir: join(SRC, 'wagering', 'application'),
+    allowedDirs: [
+      join(SRC, 'wagering', 'application'),
+      join(SRC, 'shared'),
+      join(SRC, 'wagering', 'domain'),
+      join(SRC, 'wallet', 'domain'),
+      join(SRC, 'messaging', 'domain'),
+    ],
+    allowedFiles: [],
+    // The payload hash is SHA-256.
+    allowedPackages: ['node:crypto'],
+    anchor: join(SRC, 'wagering', 'application', 'apply-wager-transaction.use-case.ts'),
+  },
+  {
+    name: 'wallet/application',
+    dir: join(SRC, 'wallet', 'application'),
+    allowedDirs: [
+      join(SRC, 'wallet', 'application'),
+      join(SRC, 'shared'),
+      join(SRC, 'wallet', 'domain'),
+      join(SRC, 'wagering', 'domain'),
+      join(SRC, 'messaging', 'domain'),
+    ],
+    // The OPENING transaction carries a payload hash like any other.
+    allowedFiles: [join(SRC, 'wagering', 'application', 'payload-hash.ts')],
+    allowedPackages: [],
+    anchor: join(SRC, 'wallet', 'application', 'open-wallet.use-case.ts'),
+  },
+  {
+    name: 'http',
+    dir: join(SRC, 'http'),
+    allowedDirs: [join(SRC, 'http'), join(SRC, 'shared'), join(SRC, 'observability', 'logging')],
+    // What PostgreSQL can store and the id format decide what input can exist.
+    allowedFiles: [join(SRC, 'database', 'storable-text.ts'), join(SRC, 'database', 'uuid.ts')],
+    allowedPackages: ['@nestjs/', 'zod', 'node:'],
+    anchor: join(SRC, 'http', 'exception.filter.ts'),
+  },
+  areaHttpLayer('wallet', 'wallets.controller.ts'),
+  areaHttpLayer('wagering', 'wager-transactions.controller.ts'),
 ];
 
 // Every way a module can be named: `import ... from`, `export ... from` (the clause may span
@@ -151,9 +234,11 @@ function findViolations(layer: Layer, file: string, source: string): string[] {
         violations.push(`${shown}: "${specifier}" is outside what ${layer.name} may import`);
       }
     } else {
+      const isSpec = file.endsWith('.spec.ts');
       const allowed =
         layer.allowedPackages.some((entry) => matchesPackage(entry, specifier)) ||
-        (specifier === TEST_PACKAGE && file.endsWith('.spec.ts'));
+        (isSpec && specifier === TEST_PACKAGE) ||
+        (isSpec && (layer.specPackages ?? []).some((entry) => matchesPackage(entry, specifier)));
       if (!allowed) {
         violations.push(`${shown}: "${specifier}" is not allowed in ${layer.name}`);
       }
@@ -426,6 +511,152 @@ describe('findViolations for persistence and database', () => {
 
     expect(findViolations(wallet, real, original)).toEqual([]);
     expect(findViolations(wallet, real, tampered)).toHaveLength(1);
+  });
+});
+
+describe('findViolations for platform', () => {
+  const platform = LAYERS.find((candidate) => candidate.name === 'platform') as Layer;
+  const platformFile = join(SRC, 'platform', 'x.ts');
+
+  it('lets platform import shared, logging, the uuid check and @nestjs/common', () => {
+    const source = [
+      `import { Global, Module } from '@nestjs/common';`,
+      `import type { Clock } from '../shared/clock.ts';`,
+      `import { LOGGER } from '../observability/logging/logger.ts';`,
+      `import { isUuid } from '../database/uuid.ts';`,
+      `import { SystemClock } from './system-clock.ts';`,
+    ].join('\n');
+
+    expect(findViolations(platform, platformFile, source)).toEqual([]);
+  });
+
+  it('rejects other packages and the rest of database', () => {
+    const source = [
+      `import { NestFactory } from '@nestjs/core';`,
+      `import { MikroORM } from '@mikro-orm/postgresql';`,
+      `import { randomUUID } from 'node:crypto';`,
+      `import { DatabaseModule } from '../database/database.module.ts';`,
+      `import { Wallet } from '../wallet/domain/wallet.ts';`,
+    ].join('\n');
+
+    expect(findViolations(platform, platformFile, source)).toHaveLength(5);
+  });
+
+  it('lets only platform spec files import @nestjs/testing', () => {
+    const source = `import { Test } from '@nestjs/testing';`;
+
+    expect(findViolations(platform, join(SRC, 'platform', 'x.spec.ts'), source)).toEqual([]);
+    expect(findViolations(platform, platformFile, source)).toHaveLength(1);
+  });
+});
+
+describe('findViolations for application and http', () => {
+  const layer = (name: string): Layer => {
+    const found = LAYERS.find((candidate) => candidate.name === name);
+    if (found === undefined) {
+      throw new Error(`unknown layer ${name}`);
+    }
+    return found;
+  };
+  const wageringApplicationFile = join(SRC, 'wagering', 'application', 'x.ts');
+  const walletApplicationFile = join(SRC, 'wallet', 'application', 'x.ts');
+  const httpFile = join(SRC, 'http', 'x.ts');
+  const walletHttpFile = join(SRC, 'wallet', 'http', 'x.ts');
+  const wageringHttpFile = join(SRC, 'wagering', 'http', 'x.ts');
+
+  it('lets wagering/application import the domains, shared and node:crypto only', () => {
+    const allowed = [
+      `import { createHash } from 'node:crypto';`,
+      `import { Money } from '../../shared/money.ts';`,
+      `import { Wallet } from '../../wallet/domain/wallet.ts';`,
+      `import { OutboxMessage } from '../../messaging/domain/outbox-message.ts';`,
+      `import { WagerTransaction } from '../domain/wager-transaction.ts';`,
+      `import { computePayloadHash } from './payload-hash.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { Injectable } from '@nestjs/common';`,
+      `import { MikroORM } from '@mikro-orm/postgresql';`,
+      `import { isUuid } from '../../database/uuid.ts';`,
+      `import { R } from '../infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';`,
+      `import { errorBody } from '../../http/error-body.ts';`,
+    ].join('\n');
+
+    expect(findViolations(layer('wagering/application'), wageringApplicationFile, allowed)).toEqual(
+      [],
+    );
+    expect(
+      findViolations(layer('wagering/application'), wageringApplicationFile, forbidden),
+    ).toHaveLength(5);
+  });
+
+  it('lets wallet/application import exactly the payload hash of wagering/application', () => {
+    const allowed = [
+      `import { computePayloadHash } from '../../wagering/application/payload-hash.ts';`,
+      `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
+      `import { Wallet } from '../domain/wallet.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { X } from '../../wagering/application/apply-wager-transaction.use-case.ts';`,
+      `import { createHash } from 'node:crypto';`,
+      `import { R } from '../infrastructure/persistence/mikro-orm-wallet.repository.ts';`,
+    ].join('\n');
+
+    expect(findViolations(layer('wallet/application'), walletApplicationFile, allowed)).toEqual([]);
+    expect(
+      findViolations(layer('wallet/application'), walletApplicationFile, forbidden),
+    ).toHaveLength(3);
+  });
+
+  it('lets http import shared, logging, two database files, Nest, zod and node built-ins', () => {
+    const allowed = [
+      `import { Catch } from '@nestjs/common';`,
+      `import { APP_FILTER } from '@nestjs/core';`,
+      `import { z } from 'zod';`,
+      `import type { AddressInfo } from 'node:net';`,
+      `import { isStorableText } from '../database/storable-text.ts';`,
+      `import { isUuid } from '../database/uuid.ts';`,
+      `import { LOGGER } from '../observability/logging/logger.ts';`,
+      `import { Money } from '../shared/money.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { DatabaseModule } from '../database/database.module.ts';`,
+      `import { Wallet } from '../wallet/domain/wallet.ts';`,
+      `import { HealthService } from '../observability/health/health.service.ts';`,
+      `import pino from 'pino';`,
+    ].join('\n');
+
+    expect(findViolations(layer('http'), httpFile, allowed)).toEqual([]);
+    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(4);
+  });
+
+  it('lets an area http layer import both areas domain and application, http and logging', () => {
+    const source = [
+      `import { Controller } from '@nestjs/common';`,
+      `import { z } from 'zod';`,
+      `import { OPEN_WALLET } from '../../wallet/application/wallet.contract.ts';`,
+      `import { APPLY_WAGER_TRANSACTION } from '../../wagering/application/apply-wager-transaction.contract.ts';`,
+      `import { Wallet } from '../../wallet/domain/wallet.ts';`,
+      `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
+      `import { errorResult } from '../../http/error-body.ts';`,
+      `import { getCorrelationId } from '../../observability/logging/request-context.ts';`,
+      `import { Money } from '../../shared/money.ts';`,
+    ].join('\n');
+
+    expect(findViolations(layer('wallet/http'), walletHttpFile, source)).toEqual([]);
+    expect(findViolations(layer('wagering/http'), wageringHttpFile, source)).toEqual([]);
+  });
+
+  it('keeps an area http layer away from persistence, the database and the other area http', () => {
+    const source = [
+      `import { R } from '../infrastructure/persistence/mikro-orm-wallet.repository.ts';`,
+      `import { isUuid } from '../../database/uuid.ts';`,
+      `import { DatabaseModule } from '../../database/database.module.ts';`,
+      `import { X } from '../../wagering/http/wager-transaction.presenter.ts';`,
+      `import { createHash } from 'node:crypto';`,
+      `import pino from 'pino';`,
+    ].join('\n');
+
+    expect(findViolations(layer('wallet/http'), walletHttpFile, source)).toHaveLength(6);
   });
 });
 

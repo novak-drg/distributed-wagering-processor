@@ -18,6 +18,12 @@ export enum FailureCode {
    */
   ReversalInsufficientFunds = 'REVERSAL_INSUFFICIENT_FUNDS',
   /**
+   * A credit (WIN, REFUND, or a ROLLBACK of a BET) would take the balance above the largest
+   * supported amount, 99999999999999999.99. Nothing was credited and the attempt stays recorded.
+   * Provider: do not retry; contact the operator.
+   */
+  BalanceLimitExceeded = 'BALANCE_LIMIT_EXCEEDED',
+  /**
    * The referenced transaction never arrived within the reference retry limit.
    * Provider: send the missing referenced transaction, then submit a new transaction.
    */

@@ -899,6 +899,7 @@ describe('FailureCode', () => {
   it('has exactly the documented codes', () => {
     const values: string[] = Object.values(FailureCode);
     expect(values.sort()).toEqual([
+      'BALANCE_LIMIT_EXCEEDED',
       'CURRENCY_MISMATCH',
       'INFRASTRUCTURE_FAILURE',
       'INSUFFICIENT_FUNDS',
@@ -916,5 +917,18 @@ describe('FailureCode', () => {
   it('treats only INFRASTRUCTURE_FAILURE as an infrastructure failure', () => {
     const infrastructure = Object.values(FailureCode).filter(isInfrastructureFailure);
     expect(infrastructure).toEqual([FailureCode.InfrastructureFailure]);
+  });
+
+  it('records BALANCE_LIMIT_EXCEEDED as a business rejection with the balance observed', () => {
+    const tx = create(WagerTransactionKind.Win);
+
+    tx.reject(FailureCode.BalanceLimitExceeded, brl('99999999999999999.99'), T1);
+
+    expect(tx.status).toBe(WagerTransactionStatus.Rejected);
+    expect(tx.failureCode).toBe(FailureCode.BalanceLimitExceeded);
+    expect(tx.observedBalance?.toJSON().amount).toBe('99999999999999999.99');
+    expect(() =>
+      create(WagerTransactionKind.Win).fail(FailureCode.BalanceLimitExceeded, T1),
+    ).toThrow(InvalidWagerTransactionError);
   });
 });

@@ -152,6 +152,18 @@ describe('Money.zero', () => {
   });
 });
 
+describe('Money.max', () => {
+  it('is the NUMERIC(19,2) maximum in the given currency, and nothing can be added to it', () => {
+    expect(Money.max('USD').toJSON()).toEqual({ amount: MAX, currency: 'USD' });
+    expect(Money.max('BRL').equals(brl(MAX))).toBe(true);
+    expect(() => Money.max('BRL').add(brl('0.01'))).toThrow(InvalidMoneyError);
+  });
+
+  it('rejects an invalid currency', () => {
+    expect(() => Money.max('real')).toThrow(InvalidMoneyError);
+  });
+});
+
 describe('Money arithmetic', () => {
   it('adds without floating-point error (rounding check): 0.10 + 0.20 is exactly 0.30', () => {
     const sum = brl('0.10').add(brl('0.20'));

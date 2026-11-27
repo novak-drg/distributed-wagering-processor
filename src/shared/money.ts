@@ -55,6 +55,11 @@ export class Money {
     return Money.of(ZERO, parseCurrency(currency));
   }
 
+  /** The largest amount a Money holds, the limit of NUMERIC(19,2): 99999999999999999.99. */
+  static max(currency: string): Money {
+    return Money.of(MAX_ABS_VALUE, parseCurrency(currency));
+  }
+
   add(other: Money): Money {
     this.assertSameCurrency(other);
     return Money.of(this.value.plus(other.value), this.currency);

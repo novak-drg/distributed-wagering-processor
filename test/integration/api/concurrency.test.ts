@@ -1,0 +1,334 @@
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import type { MikroORM } from '@mikro-orm/postgresql';
+import { createObserver } from '../wagering-application/support.ts';
+import {
+  type ApiContext,
+  type ApiResponse,
+  bet,
+  counter,
+  debitCount,
+  expectEveryWalletConsistent,
+  expectNoSensitiveLogs,
+  holdWalletLocks,
+  interleave,
+  money,
+  openWalletViaApi,
+  type Submission,
+  secretAmounts,
+  startApi,
+  storedTransactions,
+  submit,
+  type WalletView,
+  waitForLockWaiters,
+} from './support.ts';
+
+// Section 13, concurrency items 1, 2 and 3, through HTTP against the real application. The test
+// holds the wallet rows locked from a connection of its own, fires the requests, and waits until
+// PostgreSQL reports them queued on those locks (pg_blocking_pids) before letting go: the requests
+// provably overlap, and nothing sleeps to force an order.
+
+/** Section 8 one wallet at a time, each with both bets proven in flight together. */
+const SECTION_8_ROUNDS = 5;
+/** Section 8 on this many wallets in one burst. */
+const SECTION_8_BURST = 8;
+/** Section 13, concurrency item 1. */
+const PARALLEL = 50;
+/**
+ * Requests of the 50 seen waiting on the lock before it is released. The pool holds 20
+ * connections, so the rest wait for one; all of them are in flight at once.
+ */
+const SAME_BET_WAITERS = 10;
+const DISTINCT_WALLETS = 10;
+const TIMEOUT_MS = 120_000;
+
+let ctx: ApiContext;
+let observer: MikroORM;
+
+beforeAll(async () => {
+  ctx = await startApi();
+  observer = await createObserver(ctx.db);
+});
+
+afterAll(async () => {
+  await observer?.close(true);
+  await ctx?.close();
+});
+
+interface ResultSummary {
+  httpStatus: number;
+  transactionId: unknown;
+  status: unknown;
+  failureCode: unknown;
+  balance: unknown;
+  idempotentReplay: unknown;
+}
+
+function summary(response: ApiResponse): ResultSummary {
+  return {
+    httpStatus: response.status,
+    transactionId: response.body.transactionId,
+    status: response.body.status,
+    failureCode: response.body.failureCode,
+    balance: response.body.balance,
+    idempotentReplay: response.body.idempotentReplay,
+  };
+}
+
+/** Fires every submission at once; resolves when PostgreSQL shows them queued on the holder. */
+async function raceOnLocks(
+  wallets: readonly WalletView[],
+  submissions: readonly Submission[],
+  minimum: { waiting: number; blockedByHolder: number },
+): Promise<ApiResponse[]> {
+  const holder = await holdWalletLocks(
+    ctx.db.orm,
+    wallets.map((wallet) => wallet.id),
+  );
+  const responses = Promise.all(submissions.map((submission) => submit(ctx, submission)));
+  try {
+    await waitForLockWaiters(observer, holder.pid, minimum);
+  } finally {
+    await holder.release();
+  }
+  return responses;
+}
+
+// ---- section 8 -----------------------------------------------------------------------------
+
+function twoBets(wallet: WalletView): Submission[] {
+  return [bet(ctx, wallet, '80.00'), bet(ctx, wallet, '80.00')];
+}
+
+/** One 200 PROCESSED and one 422 INSUFFICIENT_FUNDS, 20.00 left, exactly one debit. */
+async function expectSection8(wallet: WalletView, responses: readonly ApiResponse[]) {
+  const sorted = responses.map(summary).sort((left, right) => left.httpStatus - right.httpStatus);
+  expect(sorted).toEqual([
+    {
+      httpStatus: 200,
+      transactionId: expect.any(String),
+      status: 'PROCESSED',
+      failureCode: undefined,
+      balance: money('20.00'),
+      idempotentReplay: false,
+    },
+    {
+      httpStatus: 422,
+      transactionId: expect.any(String),
+      status: 'REJECTED',
+      failureCode: 'INSUFFICIENT_FUNDS',
+      balance: money('20.00'),
+      idempotentReplay: false,
+    },
+  ]);
+  const stored = await storedTransactions(ctx, wallet.id);
+  expect(stored.map((row) => [row.status, row.failureCode]).sort()).toEqual([
+    ['PROCESSED', null],
+    ['REJECTED', 'INSUFFICIENT_FUNDS'],
+  ]);
+  expect(await debitCount(ctx, wallet.id)).toBe(1);
+  const view = await ctx.api.get(`/wallets/${wallet.id}`);
+  expect(view.body).toMatchObject({ balance: money('20.00'), version: 2 });
+}
+
+/** Resending both, in parallel again, replays each answer and debits nothing more. */
+async function expectSection8Replays(
+  wallet: WalletView,
+  bets: readonly Submission[],
+  originals: readonly ApiResponse[],
+) {
+  const replays = await Promise.all(bets.map((submission) => submit(ctx, submission)));
+  expect(replays.map(summary)).toEqual(
+    originals.map((original) => ({ ...summary(original), idempotentReplay: true })),
+  );
+  expect(await debitCount(ctx, wallet.id)).toBe(1);
+}
+
+describe('section 8 over HTTP: two bets of 80.00 against 100.00 at the same time', () => {
+  it(
+    `processes one and rejects the other, on each of ${SECTION_8_ROUNDS} new wallets`,
+    async () => {
+      for (let round = 0; round < SECTION_8_ROUNDS; round += 1) {
+        const wallet = await openWalletViaApi(ctx, '100.00');
+        const bets = twoBets(wallet);
+
+        const responses = await raceOnLocks([wallet], bets, { waiting: 2, blockedByHolder: 1 });
+
+        await expectSection8(wallet, responses);
+        await expectSection8Replays(wallet, bets, responses);
+      }
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    `holds on ${SECTION_8_BURST} wallets raced in one burst`,
+    async () => {
+      const wallets: WalletView[] = [];
+      for (let index = 0; index < SECTION_8_BURST; index += 1) {
+        wallets.push(await openWalletViaApi(ctx, '100.00'));
+      }
+      const perWallet = wallets.map(twoBets);
+      const processedBefore = counter(ctx, 'wager_transactions_total', {
+        status: 'PROCESSED',
+        replay: 'false',
+      });
+
+      // Both bets of every wallet wait at once: the first of each pair on the holder, the second
+      // behind it.
+      const sent = interleave(perWallet);
+      const responses = await raceOnLocks(wallets, sent, {
+        waiting: 2 * SECTION_8_BURST,
+        blockedByHolder: SECTION_8_BURST,
+      });
+
+      for (const [index, wallet] of wallets.entries()) {
+        const bets = perWallet[index] ?? [];
+        const answers = bets.map(
+          (submission) => responses[sent.indexOf(submission)] as ApiResponse,
+        );
+        await expectSection8(wallet, answers);
+        await expectSection8Replays(wallet, bets, answers);
+      }
+      expect(
+        counter(ctx, 'wager_transactions_total', { status: 'PROCESSED', replay: 'false' }) -
+          processedBefore,
+      ).toBe(SECTION_8_BURST);
+    },
+    TIMEOUT_MS,
+  );
+});
+
+// ---- the same bet 50 times -----------------------------------------------------------------
+
+describe('section 13, item 1, over HTTP: the same bet 50 times in parallel', () => {
+  it(
+    'answers one original and 49 replays, with one transaction, one balance and one debit',
+    async () => {
+      const wallet = await openWalletViaApi(ctx, '100.00');
+      const submission = bet(ctx, wallet, '25.00');
+      secretAmounts(ctx, '75.00');
+      const transientBefore = counter(ctx, 'transient_failures_total', {
+        reason: 'POOL_EXHAUSTED',
+      });
+
+      const responses = await raceOnLocks([wallet], Array(PARALLEL).fill(submission), {
+        waiting: SAME_BET_WAITERS,
+        blockedByHolder: 1,
+      });
+
+      expect(responses).toHaveLength(PARALLEL);
+      expect(responses.filter((response) => response.status === 503)).toEqual([]);
+      expect(new Set(responses.map((response) => response.status))).toEqual(new Set([200]));
+      expect(responses.filter((response) => response.body.idempotentReplay === false)).toHaveLength(
+        1,
+      );
+      expect(new Set(responses.map((response) => response.body.transactionId)).size).toBe(1);
+      expect(new Set(responses.map((response) => JSON.stringify(response.body.balance)))).toEqual(
+        new Set([JSON.stringify(money('75.00'))]),
+      );
+      const stored = await storedTransactions(ctx, wallet.id);
+      expect(stored.map((row) => row.id)).toEqual([responses[0]?.body.transactionId as string]);
+      expect(await debitCount(ctx, wallet.id)).toBe(1);
+      expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+        balance: money('75.00'),
+        version: 2,
+      });
+      expect(counter(ctx, 'transient_failures_total', { reason: 'POOL_EXHAUSTED' })).toBe(
+        transientBefore,
+      );
+    },
+    TIMEOUT_MS,
+  );
+});
+
+// ---- distinct wallets ----------------------------------------------------------------------
+
+describe('section 13, item 3, over HTTP: distinct wallets in parallel', () => {
+  it(
+    `${DISTINCT_WALLETS} wallets wait on their own locks at the same time and all apply`,
+    async () => {
+      const wallets: WalletView[] = [];
+      for (let index = 0; index < DISTINCT_WALLETS; index += 1) {
+        wallets.push(await openWalletViaApi(ctx, '100.00'));
+      }
+      const free = await openWalletViaApi(ctx, '100.00');
+      const holder = await holdWalletLocks(
+        ctx.db.orm,
+        wallets.map((wallet) => wallet.id),
+      );
+      let freeResponse: ApiResponse | undefined;
+      const responses = Promise.all(
+        wallets.map((wallet) => submit(ctx, bet(ctx, wallet, '25.00'))),
+      );
+      try {
+        // Every request sits on its own wallet's lock, each blocked by the holder directly.
+        const seen = await waitForLockWaiters(observer, holder.pid, {
+          waiting: DISTINCT_WALLETS,
+          blockedByHolder: DISTINCT_WALLETS,
+        });
+        expect(seen.blockedByHolder).toBe(DISTINCT_WALLETS);
+        // A wallet nobody locked is applied while the others are still waiting.
+        freeResponse = await submit(ctx, bet(ctx, free, '25.00'));
+      } finally {
+        await holder.release();
+      }
+      const results = await responses;
+
+      expect(freeResponse?.status).toBe(200);
+      expect(results.map(summary)).toEqual(
+        results.map((response) => ({
+          httpStatus: 200,
+          transactionId: response.body.transactionId,
+          status: 'PROCESSED',
+          failureCode: undefined,
+          balance: money('75.00'),
+          idempotentReplay: false,
+        })),
+      );
+      for (const wallet of [...wallets, free]) {
+        expect(await debitCount(ctx, wallet.id)).toBe(1);
+      }
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'debits and credits interleaved on many wallets end at the algebraic sum',
+    async () => {
+      const wallets: WalletView[] = [];
+      for (let index = 0; index < DISTINCT_WALLETS; index += 1) {
+        wallets.push(await openWalletViaApi(ctx, '100.00'));
+      }
+      // Five bets and five wins of 10.00 per wallet: no order runs out of balance.
+      const perWallet = wallets.map((wallet) =>
+        Array.from({ length: 10 }, (_, index) =>
+          bet(ctx, wallet, '10.00', { kind: index % 2 === 0 ? 'BET' : 'WIN' }),
+        ),
+      );
+
+      const responses = await Promise.all(
+        interleave(perWallet).map((submission) => submit(ctx, submission)),
+      );
+
+      expect(new Set(responses.map((response) => response.status))).toEqual(new Set([200]));
+      for (const wallet of wallets) {
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: money('100.00'),
+          version: 11,
+        });
+      }
+    },
+    TIMEOUT_MS,
+  );
+});
+
+describe('every wallet this file touched', () => {
+  it('reconciles as consistent through the API and by SQL', async () => {
+    expect(await expectEveryWalletConsistent(ctx)).toBeGreaterThan(SECTION_8_ROUNDS);
+  });
+
+  it('never logged a player id, amount, balance or key', () => {
+    secretAmounts(ctx, '20.00', '90.00');
+    expect(expectNoSensitiveLogs(ctx)).toBeGreaterThan(0);
+  });
+});

@@ -5,7 +5,11 @@ import { APP_CONFIG } from '../config/config.module.ts';
 import type { AppConfig } from '../config/env.schema.ts';
 import { TRANSACTION_RUNNER } from '../shared/transaction-runner.ts';
 import { buildMikroOrmOptions } from './mikro-orm.config.ts';
-import { MikroOrmTransactionRunner } from './mikro-orm-transaction-runner.ts';
+import {
+  DEFAULT_TRANSACTION_RUNNER_OPTIONS,
+  MikroOrmTransactionRunner,
+  TRANSACTION_RUNNER_OPTIONS,
+} from './mikro-orm-transaction-runner.ts';
 
 @Module({
   imports: [
@@ -16,6 +20,7 @@ import { MikroOrmTransactionRunner } from './mikro-orm-transaction-runner.ts';
     }),
   ],
   providers: [
+    { provide: TRANSACTION_RUNNER_OPTIONS, useValue: DEFAULT_TRANSACTION_RUNNER_OPTIONS },
     MikroOrmTransactionRunner,
     { provide: TRANSACTION_RUNNER, useExisting: MikroOrmTransactionRunner },
   ],
