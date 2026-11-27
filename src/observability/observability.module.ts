@@ -22,6 +22,8 @@ import {
 } from './health/health.service.ts';
 import { HttpLoggingMiddleware } from './logging/http-logging.middleware.ts';
 import { type AppLogger, createLogger, LOGGER } from './logging/logger.ts';
+import { HttpTracingMiddleware } from './tracing/http-tracing.middleware.ts';
+import { stopTracing } from './tracing/tracing.ts';
 
 @Global()
 @Module({
@@ -55,13 +57,22 @@ import { type AppLogger, createLogger, LOGGER } from './logging/logger.ts';
   exports: [LOGGER],
 })
 export class ObservabilityModule implements NestModule, OnApplicationShutdown {
-  constructor(@Inject(LOGGER) private readonly logger: AppLogger) {}
+  constructor(
+    @Inject(LOGGER) private readonly logger: AppLogger,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+  ) {}
 
   configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(HttpLoggingMiddleware).forRoutes('*');
+    // In this order: the logging middleware and the handler run inside the request's span.
+    const middleware = this.config.tracing.enabled
+      ? [HttpTracingMiddleware, HttpLoggingMiddleware]
+      : [HttpLoggingMiddleware];
+    consumer.apply(...middleware).forRoutes('*');
   }
 
-  onApplicationShutdown(signal?: string): void {
+  async onApplicationShutdown(signal?: string): Promise<void> {
+    // At most STOP_TRACING_TIMEOUT_MS (2 s), whatever the collector does; a no-op without tracing.
+    await stopTracing(this.logger);
     this.logger.info({ signal }, 'shutdown hook executed');
   }
 }

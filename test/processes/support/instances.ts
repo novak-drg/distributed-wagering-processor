@@ -30,7 +30,10 @@ export interface Instance {
   readonly logs: readonly LogRecord[];
   /** Lines of stdout that were not JSON. */
   readonly rawStdout: readonly string[];
-  /** The exit code (137 after SIGKILL, 143 after SIGTERM), once stdout and stderr are read. */
+  /**
+   * The exit code (137 after SIGKILL; after SIGTERM 0 on Linux, once the shutdown hooks ran, and
+   * 143 on Windows), once stdout and stderr are read.
+   */
   readonly exited: Promise<number>;
   /** False once the process has exited. */
   readonly running: boolean;

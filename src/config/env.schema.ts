@@ -11,6 +11,20 @@ const integerVar = (min: number, max: number) =>
 
 const urlVar = requiredString.refine((value) => URL.canParse(value), 'must be a valid URL');
 
+/** An http(s) URL: a value such as "collector:4318" parses as a URL with its own scheme. */
+function isHttpUrl(value: string): boolean {
+  const protocol = URL.parse(value)?.protocol;
+  return protocol === 'http:' || protocol === 'https:';
+}
+
+const optionalHttpUrlVar = z
+  .string()
+  .optional()
+  .refine(
+    (value) => value === undefined || value === '' || isHttpUrl(value),
+    'must be empty or an http(s) URL',
+  );
+
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 const NODE_ENVS = ['development', 'test', 'production'] as const;
 
@@ -33,6 +47,8 @@ const envSchema = z.object({
   SQS_EVENTS_QUEUE_NAME: requiredString,
   // SQS accepts a maxReceiveCount between 1 and 1000.
   SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
+  // Optional: absent or empty turns tracing off.
+  OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrlVar,
 });
 
 export interface AppConfig {
@@ -60,6 +76,14 @@ export interface AppConfig {
     readonly eventsQueueName: string;
     readonly maxReceiveCount: number;
   };
+  /** OpenTelemetry tracing: off unless an OTLP endpoint is configured. */
+  readonly tracing:
+    | { readonly enabled: false }
+    | {
+        readonly enabled: true;
+        /** Base URL of the OTLP/HTTP collector, without a trailing slash. */
+        readonly otlpEndpoint: string;
+      };
 }
 
 export class ConfigError extends Error {
@@ -137,5 +161,8 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       eventsQueueName: e.SQS_EVENTS_QUEUE_NAME,
       maxReceiveCount: e.SQS_MAX_RECEIVE_COUNT,
     },
+    tracing: e.OTEL_EXPORTER_OTLP_ENDPOINT
+      ? { enabled: true, otlpEndpoint: e.OTEL_EXPORTER_OTLP_ENDPOINT.replace(/\/+$/, '') }
+      : { enabled: false },
   };
 }

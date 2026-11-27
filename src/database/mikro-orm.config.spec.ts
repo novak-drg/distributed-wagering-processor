@@ -7,9 +7,10 @@ import {
   QUERY_TIMEOUT_MS,
 } from './mikro-orm.config.ts';
 import { DEFAULT_TRANSACTION_RUNNER_OPTIONS } from './mikro-orm-transaction-runner.ts';
+import { traceConnection } from './query-tracing.ts';
 import { TimeoutClosingClient } from './timeout-closing-client.ts';
 
-const config = loadConfig({
+const env = {
   NODE_ENV: 'test',
   PORT: '3000',
   LOG_LEVEL: 'silent',
@@ -27,9 +28,20 @@ const config = loadConfig({
   SQS_WAGER_DLQ_NAME: 'wager-transactions-dlq.fifo',
   SQS_EVENTS_QUEUE_NAME: 'wager-events.fifo',
   SQS_MAX_RECEIVE_COUNT: '10',
-});
+};
+const config = loadConfig(env);
 
 describe('buildMikroOrmOptions', () => {
+  it('leaves the connections untouched with tracing off', () => {
+    expect(buildMikroOrmOptions(config).onCreateConnection).toBeUndefined();
+  });
+
+  it('traces the statements of every new connection with tracing on', () => {
+    const traced = loadConfig({ ...env, OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' });
+
+    expect(buildMikroOrmOptions(traced).onCreateConnection).toBe(traceConnection);
+  });
+
   it('gives every pooled connection a client-side query deadline that closes it, and TCP keepalive', () => {
     expect(buildMikroOrmOptions(config).driverOptions).toEqual({
       Client: TimeoutClosingClient,

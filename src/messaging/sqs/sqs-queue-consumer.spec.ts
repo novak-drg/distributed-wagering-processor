@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -9,7 +9,10 @@ import {
   SendMessageCommand,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
+import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';
 import { getCorrelationId } from '../../observability/logging/request-context.ts';
+import { registerTracing } from '../../observability/tracing/tracing-sdk.ts';
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import type { CounterName, HistogramName, MetricLabels, Metrics } from '../../shared/metrics.ts';
 import {
@@ -355,7 +358,7 @@ describe('SqsQueueConsumer', () => {
       MaxNumberOfMessages: 7,
       WaitTimeSeconds: 3,
       MessageSystemAttributeNames: ['ApproximateReceiveCount', 'MessageGroupId'],
-      MessageAttributeNames: ['correlationId'],
+      MessageAttributeNames: ['correlationId', 'traceparent', 'tracestate'],
     });
     expect(receive?.abortSignal).toBeInstanceOf(AbortSignal);
   });
@@ -918,5 +921,109 @@ describe('SqsQueueConsumer', () => {
     expect(script.bodies()).toEqual(['A1']);
     expect(sqs.of('DeleteMessage')).toEqual([]);
     expect(logger.withMessage('queue message handled')).toEqual([]);
+  });
+});
+
+describe('SqsQueueConsumer tracing', () => {
+  const REMOTE_TRACE_ID = '0af7651916cd43dd8448eb211c80319c';
+  const REMOTE_SPAN_ID = 'b7ad6b7169203331';
+  let exporter: InMemorySpanExporter;
+  let handle: ReturnType<typeof registerTracing> | undefined;
+
+  beforeEach(() => {
+    exporter = new InMemorySpanExporter();
+    handle = registerTracing({ serviceName: 'test', exporter, batch: false });
+  });
+
+  afterEach(async () => {
+    await handle?.shutdown();
+    handle = undefined;
+  });
+
+  /** Runs one batch through the consumer and returns the spans of the messages. */
+  async function consume(steps: Record<string, Step>, ...messages: Message[]) {
+    const { sqs, script, consumer, stop } = setup(steps);
+    const activeInHandler: (string | undefined)[] = [];
+    const original = script.handler.handle.bind(script.handler);
+    script.handler.handle = (message) => {
+      activeInHandler.push(trace.getActiveSpan()?.spanContext().spanId);
+      return original(message);
+    };
+    sqs.push(...messages);
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+    const spans = exporter.getFinishedSpans().filter((span) => span.name.startsWith('process '));
+    return { spans, activeInHandler };
+  }
+
+  it('handles a message inside a CONSUMER span that continues the context of its attributes', async () => {
+    const traced = sqsMessage('A1', 'A', 2, {
+      MessageAttributes: {
+        correlationId: { DataType: 'String', StringValue: 'correlation-A1' },
+        traceparent: {
+          DataType: 'String',
+          StringValue: `00-${REMOTE_TRACE_ID}-${REMOTE_SPAN_ID}-01`,
+        },
+      },
+    });
+
+    const { spans, activeInHandler } = await consume({}, traced);
+
+    expect(spans).toHaveLength(1);
+    const [span] = spans;
+    expect(span?.name).toBe(`process ${QUEUE}`);
+    expect(span?.kind).toBe(SpanKind.CONSUMER);
+    expect(span?.spanContext().traceId).toBe(REMOTE_TRACE_ID);
+    expect(span?.parentSpanContext?.spanId).toBe(REMOTE_SPAN_ID);
+    expect(activeInHandler).toEqual([span?.spanContext().spanId]);
+    expect(span?.attributes).toEqual({
+      'messaging.system': 'aws_sqs',
+      'messaging.destination.name': QUEUE,
+      'messaging.operation.name': 'process',
+      'messaging.message.id': 'broker-A1',
+      'app.receive_count': 2,
+      'app.disposition': 'ACK',
+      'app.disposition_reason': 'PROCESSED',
+    });
+    expect(span?.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('starts a trace for a message without a valid context', async () => {
+    const garbage = sqsMessage('A1', 'A', 1, {
+      MessageAttributes: { traceparent: { DataType: 'String', StringValue: 'garbage' } },
+    });
+
+    const { spans } = await consume({}, sqsMessage('B1', 'B'), garbage);
+
+    expect(spans).toHaveLength(2);
+    for (const span of spans) {
+      expect(span.parentSpanContext).toBeUndefined();
+      expect(span.spanContext().traceId).not.toBe(REMOTE_TRACE_ID);
+    }
+  });
+
+  it('marks a retry and a dead letter as errors with their reason', async () => {
+    const { spans } = await consume(
+      {
+        A1: { action: 'RETRY', reason: 'LOCK_TIMEOUT', detail: 'player-secret-123' },
+        B1: { action: 'DEAD_LETTER', reason: 'WALLET_NOT_FOUND', messageId: 'msg-b' },
+      },
+      sqsMessage('A1', 'A'),
+      sqsMessage('B1', 'B'),
+    );
+
+    const byMessage = new Map(spans.map((span) => [span.attributes['messaging.message.id'], span]));
+    expect(byMessage.get('broker-A1')?.status.code).toBe(SpanStatusCode.ERROR);
+    expect(byMessage.get('broker-A1')?.attributes).toMatchObject({
+      'app.disposition': 'RETRY',
+      'app.disposition_reason': 'LOCK_TIMEOUT',
+      'error.type': 'LOCK_TIMEOUT',
+    });
+    expect(byMessage.get('broker-B1')?.attributes).toMatchObject({
+      'app.disposition': 'DEAD_LETTER',
+      'app.disposition_reason': 'WALLET_NOT_FOUND',
+    });
+    expect(JSON.stringify(spans.map((span) => span.attributes))).not.toContain('player-secret');
   });
 });

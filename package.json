@@ -23,7 +23,10 @@
     "ledger:check": "bun run src/tools/check-ledger.ts",
     "setup": "bun run db:migrate && bun run sqs:bootstrap",
     "infra:up": "docker compose up -d --wait postgres sqs",
-    "infra:down": "docker compose down -v"
+    "infra:down": "docker compose down -v",
+    "observability:up": "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability --profile replicas up -d --build --wait",
+    "observability:down": "docker compose --profile observability --profile replicas down",
+    "observability:check": "bun run src/tools/check-observability.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "3.1178.0",
@@ -34,6 +37,12 @@
     "@nestjs/common": "12.6.3",
     "@nestjs/core": "12.6.3",
     "@nestjs/platform-express": "12.6.3",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/context-async-hooks": "3.1.1",
+    "@opentelemetry/core": "3.1.1",
+    "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
     "decimal.js": "10.6.0",
     "pg": "8.23.1",
     "pino": "10.4.0",

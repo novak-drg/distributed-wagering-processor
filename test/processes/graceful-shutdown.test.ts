@@ -122,12 +122,12 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
     }
 
     /**
-     * Exit 143 (on Linux a graceful stop also ends by the signal, so only the lines tell it), the
-     * three workers stopped before the application closed, and the consumer finished or retried the
-     * message in progress within its drain and gave the two others back.
+     * Exit 0 (an end by the signal would be 143), the three workers stopped before the application
+     * closed, and the consumer finished or retried the message in progress within its drain and
+     * gave the two others back.
      */
     function expectGracefulStop(instance: Instance, stop: Stop): void {
-      expect(stop.code).toBe(143);
+      expect(stop.code).toBe(0);
       expect(stop.tookMs).toBeLessThan(STOP_GRACE_PERIOD_MS);
       const sequence = instance.logs
         .filter((line) => SHUTDOWN_LINES.has(String(line.msg)))

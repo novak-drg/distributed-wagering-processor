@@ -6,6 +6,14 @@ import {
   SendMessageCommand,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
+import {
+  type Context,
+  type Span,
+  SpanKind,
+  SpanStatusCode,
+  type Tracer,
+  trace,
+} from '@opentelemetry/api';
 import { resolveCorrelationId } from '../../observability/logging/http-logging.middleware.ts';
 import { runWithCorrelationId } from '../../observability/logging/request-context.ts';
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
@@ -21,6 +29,10 @@ import {
 import { deadLetterMessage } from './dead-letter.ts';
 import type { QueueUrls } from './queue-urls.ts';
 import { SQS_CALL_TIMEOUT_MS } from './sqs.client.ts';
+import { errorTypeOf, TRACE_CONTEXT_ATTRIBUTE_NAMES, traceContextOf } from './sqs-tracing.ts';
+
+/** Looked up on every use, so a registration made after this module loaded is the one used. */
+const tracer = (): Tracer => trace.getTracer('wagering.sqs');
 
 export interface SqsQueueConsumerOptions {
   readonly queueName: string;
@@ -67,6 +79,8 @@ interface Received {
   readonly message: QueueMessage;
   readonly receiptHandle: string;
   readonly groupId: string;
+  /** The producer's trace context from the message attributes; the root context without one. */
+  readonly traceContext: Context;
 }
 
 /** A message being handled, which the drain deadline may give up. */
@@ -101,7 +115,20 @@ function receivedFrom(message: Message): Received | undefined {
     },
     receiptHandle: ReceiptHandle,
     groupId: groupId === undefined || groupId === '' ? UNKNOWN_GROUP : groupId,
+    traceContext: traceContextOf(MessageAttributes),
   };
+}
+
+/** The outcome on the message's span: a retry or a dead letter is an error, a rejection is not. */
+function recordDisposition(span: Span, disposition: Disposition): void {
+  span.setAttributes({
+    'app.disposition': disposition.action,
+    'app.disposition_reason': disposition.reason,
+  });
+  if (disposition.action !== 'ACK') {
+    span.setStatus({ code: SpanStatusCode.ERROR });
+    span.setAttribute('error.type', disposition.reason);
+  }
 }
 
 function assertInteger(value: number, min: number, max: number, name: string): void {
@@ -281,7 +308,7 @@ export class SqsQueueConsumer {
         MaxNumberOfMessages: this.options.maxMessages,
         WaitTimeSeconds: this.options.waitTimeSeconds,
         MessageSystemAttributeNames: ['ApproximateReceiveCount', 'MessageGroupId'],
-        MessageAttributeNames: ['correlationId'],
+        MessageAttributeNames: ['correlationId', ...TRACE_CONTEXT_ATTRIBUTE_NAMES],
       }),
       {
         abortSignal: AbortSignal.timeout(
@@ -342,11 +369,45 @@ export class SqsQueueConsumer {
     }
   }
 
+  /**
+   * Handles one message inside a CONSUMER span that continues the producer's trace, or starts one
+   * when the message carries no valid context.
+   */
   private process(handling: Handling): Promise<Next> {
+    const { message, traceContext } = handling.received;
+    return tracer().startActiveSpan(
+      `process ${this.options.queueName}`,
+      {
+        kind: SpanKind.CONSUMER,
+        attributes: {
+          'messaging.system': 'aws_sqs',
+          'messaging.destination.name': this.options.queueName,
+          'messaging.operation.name': 'process',
+          'messaging.message.id': message.brokerMessageId,
+          'app.receive_count': message.receiveCount,
+        },
+      },
+      traceContext,
+      async (span) => {
+        try {
+          return await this.processInSpan(handling, span);
+        } catch (error) {
+          span.setStatus({ code: SpanStatusCode.ERROR });
+          span.setAttribute('error.type', errorTypeOf(error));
+          throw error;
+        } finally {
+          span.end();
+        }
+      },
+    );
+  }
+
+  private processInSpan(handling: Handling, span: Span): Promise<Next> {
     const { message } = handling.received;
     return runWithCorrelationId(message.correlationId, async () => {
       const startedAt = performance.now();
       const disposition = this.withinLimit(await this.decide(message), message.receiveCount);
+      recordDisposition(span, disposition);
       if (handling.abandoned) {
         return 'STOP_GROUP';
       }
