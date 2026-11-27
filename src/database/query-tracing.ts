@@ -7,6 +7,7 @@ const tracer = (): Tracer => trace.getTracer('wagering.database');
 const TABLES: ReadonlySet<string> = new Set([
   'wallets',
   'wallet_ledger_entries',
+  'system_ledger_entries',
   'wager_transactions',
   'inbox_messages',
   'outbox_messages',

@@ -36,6 +36,10 @@ describe('statementName', () => {
       { operation: 'INSERT', table: 'wallet_ledger_entries' },
     ],
     [
+      `insert into "system_ledger_entries" ("id", "amount") values ('${SECRET}', '80.00')`,
+      { operation: 'INSERT', table: 'system_ledger_entries' },
+    ],
+    [
       `delete from "inbox_messages" where "id" = '${SECRET}'`,
       { operation: 'DELETE', table: 'inbox_messages' },
     ],

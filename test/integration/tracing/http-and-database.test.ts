@@ -49,6 +49,7 @@ const BET_STATEMENTS = [
   'INSERT wager_transactions',
   'UPDATE wallets',
   'INSERT wallet_ledger_entries',
+  'INSERT system_ledger_entries',
   'INSERT outbox_messages',
   'COMMIT',
 ];
