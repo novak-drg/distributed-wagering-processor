@@ -147,12 +147,27 @@ class ScriptedClock implements Clock {
   }
 }
 
+const PLAYER = 'player-secret-77';
+const AMOUNT = '73.19';
+
 function message(id: string, eventType = 'WagerTransactionProcessed', attempts = 0) {
   return OutboxMessage.rehydrate({
     id,
     aggregateId: `aggregate-${id}`,
     eventType,
-    payload: { eventId: id, eventType, data: { walletId: 'wallet-1', note: SECRET } },
+    payload: {
+      eventId: id,
+      eventType,
+      correlationId: `correlation-${id}`,
+      data: {
+        walletId: 'wallet-1',
+        providerId: 'provider-a',
+        playerId: PLAYER,
+        money: { amount: AMOUNT, currency: 'BRL' },
+        balance: { amount: '1234.56', currency: 'BRL' },
+        note: SECRET,
+      },
+    },
     occurredAt: OCCURRED_AT,
     attempts,
     ...(attempts > 0 ? { nextAttemptAt: CLAIMED_AT } : {}),
@@ -339,7 +354,7 @@ describe('OutboxPublisher', () => {
     ]);
   });
 
-  it('logs each refused message as a warning, without its payload', async () => {
+  it('logs each refused message as a warning with its ids, without the rest of its payload', async () => {
     const { logger, outboxPublisher } = setup(
       [message('event-1', 'WalletBalanceChanged', 2)],
       () => ({
@@ -350,7 +365,8 @@ describe('OutboxPublisher', () => {
 
     await outboxPublisher.publishDue();
 
-    expect(linesOf(logger, 'outbox event publish failed')).toEqual([
+    const lines = linesOf(logger, 'outbox event publish failed');
+    expect(lines).toEqual([
       {
         level: 'warn',
         message: 'outbox event publish failed',
@@ -358,13 +374,58 @@ describe('OutboxPublisher', () => {
           eventId: 'event-1',
           eventType: 'WalletBalanceChanged',
           aggregateId: 'aggregate-event-1',
+          correlationId: 'correlation-event-1',
+          walletId: 'wallet-1',
+          providerId: 'provider-a',
           attempts: 3,
           nextAttemptAt: new Date(PUBLISHED_AT.getTime() + 4_000).toISOString(),
           reason: 'InvalidMessageContents',
         },
       },
     ]);
-    expect(JSON.stringify(logger.lines)).not.toContain(SECRET);
+    // Every key: a field present with an undefined value would pass toEqual above.
+    expect(Object.keys(lines[0]?.fields ?? {}).sort()).toEqual([
+      'aggregateId',
+      'attempts',
+      'correlationId',
+      'eventId',
+      'eventType',
+      'nextAttemptAt',
+      'providerId',
+      'reason',
+      'walletId',
+    ]);
+    const logged = JSON.stringify(logger.lines);
+    for (const forbidden of [SECRET, PLAYER, AMOUNT, '1234.56', 'playerId', 'money', 'balance']) {
+      expect(logged).not.toContain(forbidden);
+    }
+  });
+
+  it('leaves out an id the payload does not have as text', async () => {
+    const odd = OutboxMessage.rehydrate({
+      id: 'event-9',
+      aggregateId: 'aggregate-event-9',
+      eventType: 'WalletBalanceChanged',
+      payload: { eventId: 'event-9', correlationId: 42, data: { walletId: { id: 'w' } } },
+      occurredAt: OCCURRED_AT,
+      attempts: 0,
+    });
+    const { logger, outboxPublisher } = setup([odd], () => ({
+      published: new Set(),
+      failed: new Map([['event-9', 'InternalError']]),
+    }));
+
+    await outboxPublisher.publishDue();
+
+    const [line] = linesOf(logger, 'outbox event publish failed');
+    expect(Object.keys(line?.fields ?? {}).sort()).toEqual([
+      'aggregateId',
+      'attempts',
+      'eventId',
+      'eventType',
+      'nextAttemptAt',
+      'reason',
+    ]);
   });
 
   it('counts a message missing from the result as failed with MISSING_RESULT', async () => {

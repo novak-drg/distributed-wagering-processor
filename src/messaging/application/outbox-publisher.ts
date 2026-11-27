@@ -42,6 +42,32 @@ function asFailureCode(candidate: unknown): string | undefined {
   return typeof candidate === 'string' && FAILURE_CODE.test(candidate) ? candidate : undefined;
 }
 
+/** `value[key]` when it is text, so a log field never carries an object of the payload. */
+function textOf(value: unknown, key: string): string | undefined {
+  const field = typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
+  return typeof field === 'string' ? field : undefined;
+}
+
+/**
+ * The ids of an event that a log line may carry: its correlationId, and the walletId and
+ * providerId of its data. Nothing else of the payload: no player, amount or balance.
+ */
+function identityOf(message: OutboxMessage): Record<string, string> {
+  const { payload } = message;
+  const fields: Record<string, string> = {};
+  const found = {
+    correlationId: textOf(payload, 'correlationId'),
+    walletId: textOf(payload.data, 'walletId'),
+    providerId: textOf(payload.data, 'providerId'),
+  };
+  for (const [name, value] of Object.entries(found)) {
+    if (value !== undefined) {
+      fields[name] = value;
+    }
+  }
+  return fields;
+}
+
 /** The code of a call that failed as a whole: its code when it is a token, else its name. */
 function failureCodeOf(error: unknown): string {
   if (!(error instanceof Error)) {
@@ -147,6 +173,7 @@ export class OutboxPublisher {
           eventId: message.id,
           eventType: message.eventType,
           aggregateId: message.aggregateId,
+          ...identityOf(message),
           attempts: message.attempts,
           nextAttemptAt: message.nextAttemptAt?.toISOString(),
           reason,

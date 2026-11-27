@@ -257,6 +257,8 @@ describe('OutboxPublisher with SQS', () => {
           eventId: balanceChanged.id,
           eventType: 'WalletBalanceChanged',
           aggregateId: balanceChanged.aggregateId,
+          correlationId: balanceChanged.payload.correlationId,
+          walletId: wallet.id,
           attempts: 1,
           nextAttemptAt: retryAt,
           reason: 'MissingParameter',
@@ -323,11 +325,25 @@ describe('OutboxPublisher with SQS', () => {
     expect(built.metrics.snapshot().counters).toEqual({
       [seriesKey('outbox_publish_retries_total', { reason: 'QueueDoesNotExist' })]: 2,
     });
+    const warnings = built.logger.lines.filter((line) => line.level === 'warn');
     expect(
-      built.logger.lines
-        .filter((line) => line.level === 'warn')
-        .map((line) => [line.fields.eventId, line.fields.attempts, line.fields.reason]),
+      warnings.map((line) => [line.fields.eventId, line.fields.attempts, line.fields.reason]),
     ).toEqual(ids.map((id) => [id, 1, 'QueueDoesNotExist']));
+    // The ids of each event, never its player, amounts, balances or payload.
+    const [processedRow] = before.filter((row) => row.eventType === 'WagerTransactionProcessed');
+    expect(warnings.find((line) => line.fields.eventId === processedRow?.id)?.fields).toMatchObject(
+      {
+        correlationId: processedRow?.payload.correlationId,
+        walletId: wallet.id,
+        providerId: processedRow?.payload.data.providerId,
+      },
+    );
+    const logged = JSON.stringify(built.logger.lines);
+    expect(logged).not.toContain(wallet.playerId);
+    for (const row of before) {
+      expect(logged).not.toContain(JSON.stringify(row.payload.data));
+    }
+    expect(logged).not.toMatch(/"(playerId|money|amount|balance|balanceBefore|balanceAfter)"/);
 
     // A new instance does not know the URL: the lookup fails, and the second backoff step is 2 s.
     const fresh = realSqs(doomed.names.events);
