@@ -54,7 +54,9 @@ export enum FailureCode {
    * The referenced transaction already has a processed REFUND or ROLLBACK, so it cannot be reversed
    * again, even once a ROLLBACK undid the REFUND; while that reversal stands, it cannot be settled
    * either (a WIN or LOSS over a refunded BET).
-   * Provider: give up; the reference (for a WIN or LOSS, the bet) was already reversed.
+   * Provider: give up on a second reversal. A WIN or LOSS refused over a standing REFUND can be
+   * sent again as a new transaction once a ROLLBACK of that REFUND is processed; nothing can undo
+   * a ROLLBACK of the BET.
    */
   ReferenceAlreadyReversed = 'REFERENCE_ALREADY_REVERSED',
   /**
