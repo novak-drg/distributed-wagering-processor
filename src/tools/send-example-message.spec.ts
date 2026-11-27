@@ -92,6 +92,51 @@ describe('parseExampleArguments', () => {
   ])('refuses %s', (_label, args) => {
     expect(() => parseExampleArguments(args)).toThrow(UsageError);
   });
+
+  it('refuses a reference on a BET, naming the option and the rule', () => {
+    const run = () =>
+      parseExampleArguments(['--wallet', WALLET, '--player', 'p', '--reference', 'bet-secret-1']);
+
+    expect(run).toThrow(UsageError);
+    expect(run).toThrow('--reference is not allowed with --kind BET: a BET takes no reference');
+    expect(run).not.toThrow(/bet-secret-1/);
+    expect(() =>
+      parseExampleArguments([
+        '--wallet',
+        WALLET,
+        '--player',
+        'p',
+        '--kind',
+        'BET',
+        '--reference',
+        'x',
+      ]),
+    ).toThrow(UsageError);
+  });
+
+  it.each(['REFUND', 'ROLLBACK'])('refuses a %s without a reference', (kind) => {
+    const run = () => parseExampleArguments(['--wallet', WALLET, '--player', 'p', '--kind', kind]);
+
+    expect(run).toThrow(UsageError);
+    expect(run).toThrow(
+      `--reference is required with --kind ${kind}: REFUND and ROLLBACK name the transaction they reverse`,
+    );
+  });
+
+  it.each([
+    ['WIN', true],
+    ['LOSS', true],
+    ['WIN', false],
+    ['LOSS', false],
+    ['REFUND', true],
+    ['ROLLBACK', true],
+  ])('accepts a %s with a reference: %p', (kind, withReference) => {
+    const args = ['--wallet', WALLET, '--player', 'p', '--kind', kind];
+
+    expect(() =>
+      parseExampleArguments(withReference ? [...args, '--reference', 'bet-1'] : args),
+    ).not.toThrow();
+  });
 });
 
 describe('exampleMessage', () => {

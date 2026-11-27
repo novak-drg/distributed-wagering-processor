@@ -10,6 +10,8 @@ import { validate } from '../http/validation.ts';
 import { QueueUrls } from '../messaging/sqs/queue-urls.ts';
 import { createSqsClient, SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
 import { safeErrorFields } from '../shared/error-fields.ts';
+import { kindRequiresReference } from '../wagering/domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../wagering/domain/wager-transaction-kind.ts';
 import {
   WAGER_TRANSACTION_REQUESTED,
   wagerTransactionMessageSchema,
@@ -64,7 +66,26 @@ export class UsageError extends Error {
   override readonly name = 'UsageError';
 }
 
-/** Reads the command line; an unknown option, a missing one or a bad --repeat is a UsageError. */
+/**
+ * The reference rules of the domain, checked before anything is sent: BET never takes a
+ * reference, REFUND and ROLLBACK always do. Other kinds are left to the message check.
+ */
+function assertReference(kind: string, reference: string | undefined): void {
+  const known = Object.values(WagerTransactionKind).find((candidate) => candidate === kind);
+  if (known === WagerTransactionKind.Bet && reference !== undefined) {
+    throw new UsageError('--reference is not allowed with --kind BET: a BET takes no reference');
+  }
+  if (known !== undefined && kindRequiresReference(known) && reference === undefined) {
+    throw new UsageError(
+      `--reference is required with --kind ${known}: REFUND and ROLLBACK name the transaction they reverse`,
+    );
+  }
+}
+
+/**
+ * Reads the command line; an unknown option, a missing one, a bad --repeat or a --reference that
+ * the kind refuses or needs is a UsageError.
+ */
 export function parseExampleArguments(args: readonly string[]): ExampleArguments {
   let values: Record<string, string | undefined>;
   try {
@@ -96,6 +117,7 @@ export function parseExampleArguments(args: readonly string[]): ExampleArguments
   if (!/^\d+$/.test(repeat) || copies < 1 || copies > MAX_REPEAT) {
     throw new UsageError(`--repeat must be an integer from 1 to ${MAX_REPEAT}`);
   }
+  assertReference(values.kind ?? 'BET', values.reference);
   return {
     walletId: wallet,
     playerId: player,
