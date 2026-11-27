@@ -58,6 +58,40 @@ describe('loadConfig', () => {
     ]);
   });
 
+  it('refuses a queue name used for two of the three queues, naming the variables only', () => {
+    const queue = validEnv.SQS_WAGER_QUEUE_NAME;
+    const dlq = validEnv.SQS_WAGER_DLQ_NAME;
+
+    expect(failureOf({ ...validEnv, SQS_WAGER_DLQ_NAME: queue }).problems).toEqual([
+      'SQS_WAGER_DLQ_NAME: must differ from SQS_WAGER_QUEUE_NAME',
+    ]);
+    expect(failureOf({ ...validEnv, SQS_EVENTS_QUEUE_NAME: queue }).problems).toEqual([
+      'SQS_EVENTS_QUEUE_NAME: must differ from SQS_WAGER_QUEUE_NAME',
+    ]);
+    expect(failureOf({ ...validEnv, SQS_EVENTS_QUEUE_NAME: dlq }).problems).toEqual([
+      'SQS_EVENTS_QUEUE_NAME: must differ from SQS_WAGER_DLQ_NAME',
+    ]);
+    const all = failureOf({ ...validEnv, SQS_WAGER_DLQ_NAME: queue, SQS_EVENTS_QUEUE_NAME: queue });
+    expect(all.problems).toEqual([
+      'SQS_WAGER_DLQ_NAME: must differ from SQS_WAGER_QUEUE_NAME',
+      'SQS_EVENTS_QUEUE_NAME: must differ from SQS_WAGER_QUEUE_NAME',
+    ]);
+    expect(all.message).not.toContain(queue);
+  });
+
+  it('reports repeated queue names together with the other problems', () => {
+    const error = failureOf({
+      ...validEnv,
+      PORT: 'not-a-number',
+      SQS_EVENTS_QUEUE_NAME: validEnv.SQS_WAGER_DLQ_NAME,
+    });
+
+    expect(error.problems).toEqual([
+      'PORT: must be an integer',
+      'SQS_EVENTS_QUEUE_NAME: must differ from SQS_WAGER_DLQ_NAME',
+    ]);
+  });
+
   it('names a missing and an invalid variable in one error', () => {
     const { DATABASE_HOST: _removed, ...rest } = validEnv;
     const error = failureOf({ ...rest, SQS_MAX_RECEIVE_COUNT: '0', PORT: 'not-a-number' });

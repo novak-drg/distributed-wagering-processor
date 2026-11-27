@@ -70,15 +70,46 @@ export class ConfigError extends Error {
 }
 
 /**
+ * The three queues must be three: a dead-letter queue equal to its source would send a message
+ * back to where it failed forever, and an events queue equal to the wager queue would feed the
+ * consumer its own events.
+ */
+const DISTINCT_QUEUE_NAMES = [
+  'SQS_WAGER_QUEUE_NAME',
+  'SQS_WAGER_DLQ_NAME',
+  'SQS_EVENTS_QUEUE_NAME',
+] as const;
+
+/** One problem per variable that repeats the name of a queue listed before it. */
+function repeatedQueueNames(env: Record<string, string | undefined>): string[] {
+  const problems: string[] = [];
+  DISTINCT_QUEUE_NAMES.forEach((variable, index) => {
+    const name = env[variable];
+    const earlier = DISTINCT_QUEUE_NAMES.slice(0, index).find(
+      (other) => name !== undefined && name !== '' && env[other] === name,
+    );
+    if (earlier !== undefined) {
+      problems.push(`${variable}: must differ from ${earlier}`);
+    }
+  });
+  return problems;
+}
+
+/**
  * Parses the environment into a typed config. Failure reports every offending variable name with
  * its reason in a single error; values are never included, since several variables are secrets.
  */
 export function loadConfig(env: Record<string, string | undefined>): AppConfig {
   const result = envSchema.safeParse(env);
-  if (!result.success) {
-    const problems = result.error.issues.map(
-      (issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`,
-    );
+  const problems = [
+    ...(result.success
+      ? []
+      : result.error.issues.map(
+          (issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`,
+        )),
+    ...repeatedQueueNames(env),
+  ];
+  if (!result.success || problems.length > 0) {
     throw new ConfigError(problems);
   }
   const e = result.data;
