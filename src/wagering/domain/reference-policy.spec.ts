@@ -158,8 +158,8 @@ describe('evaluateReference, step by step', () => {
     );
   });
 
-  it.each(REVERSALS)('6. compares amounts by value, so a %s of "25" matches "25.00"', (kind) => {
-    const tx = request(kind, { money: brl('25') });
+  it.each(REVERSALS)('6. compares amounts by value, not by instance, for a %s', (kind) => {
+    const tx = request(kind, { money: brl('25.50').subtract(brl('0.50')) });
 
     expect(evaluateReference(tx, stored(WagerTransactionKind.Bet), false)).toEqual(ACCEPT);
   });
@@ -209,10 +209,10 @@ describe('evaluateReference, step by step', () => {
   );
 
   it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
-    '8. does not apply the single-reversal rule to a %s',
+    '8. rejects a %s that settles an already reversed BET as REFERENCE_ALREADY_REVERSED',
     (kind) => {
       expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), true)).toEqual(
-        ACCEPT,
+        rejected(FailureCode.ReferenceAlreadyReversed),
       );
     },
   );
@@ -333,13 +333,36 @@ describe('evaluateReference check order: immutable facts first, reference status
     );
   });
 
-  it('a valid reference that is still pending is a WAIT', () => {
-    const reference = stored(WagerTransactionKind.Bet, {
-      status: WagerTransactionStatus.PendingReference,
-    });
+  it.each(REFERENCING_KINDS)(
+    'a %s against a valid reference that is still pending is a WAIT, even if already reversed',
+    (kind) => {
+      const reference = stored(WagerTransactionKind.Bet, {
+        status: WagerTransactionStatus.PendingReference,
+      });
 
-    expect(evaluateReference(request(WagerTransactionKind.Refund), reference, true)).toEqual(WAIT);
-  });
+      expect(evaluateReference(request(kind), reference, true)).toEqual(WAIT);
+    },
+  );
+
+  it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
+    'a %s over a mismatched reference that is already reversed is a REFERENCE_MISMATCH',
+    (kind) => {
+      const reference = stored(WagerTransactionKind.Bet, { roundId: 'round-other' });
+
+      expect(evaluateReference(request(kind), reference, true)).toEqual(
+        rejected(FailureCode.ReferenceMismatch),
+      );
+    },
+  );
+
+  it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
+    'a %s over a reference of a kind not allowed that is already reversed is a REFERENCE_KIND_NOT_ALLOWED',
+    (kind) => {
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Refund), true)).toEqual(
+        rejected(FailureCode.ReferenceKindNotAllowed),
+      );
+    },
+  );
 
   it('a reference that is not processed and already reversed is a REFERENCE_NOT_PROCESSED', () => {
     const reference = stored(WagerTransactionKind.Bet, { status: WagerTransactionStatus.Failed });

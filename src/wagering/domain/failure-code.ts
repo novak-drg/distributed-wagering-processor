@@ -44,8 +44,9 @@ export enum FailureCode {
    */
   ReferenceAmountMismatch = 'REFERENCE_AMOUNT_MISMATCH',
   /**
-   * The referenced transaction already has a processed REFUND or ROLLBACK.
-   * Provider: give up; the reversal has already been applied.
+   * The referenced transaction already has a processed REFUND or ROLLBACK, so it can be neither
+   * reversed again nor settled (a WIN or LOSS over a reversed BET).
+   * Provider: give up; the reference (for a WIN or LOSS, the bet) was already reversed.
    */
   ReferenceAlreadyReversed = 'REFERENCE_ALREADY_REVERSED',
   /**
