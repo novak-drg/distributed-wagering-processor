@@ -10,17 +10,22 @@ import {
 } from '../../../src/database/mikro-orm-transaction-runner.ts';
 import { AUTHENTICATOR, type Authenticator } from '../../../src/http/auth/authenticator.ts';
 import { createLogger, LOGGER } from '../../../src/observability/logging/logger.ts';
-import { InMemoryMetrics } from '../../../src/platform/in-memory-metrics.ts';
+import { GAUGE_READ_TIMEOUT_MS } from '../../../src/observability/metrics/gauges.ts';
+import { PrometheusMetrics } from '../../../src/platform/prometheus-metrics.ts';
 import {
   DEFAULT_WORKERS_OPTIONS,
   WORKERS_OPTIONS,
   type WorkersOptions,
 } from '../../../src/workers/workers.options.ts';
+import { recordLogLine } from './log-hygiene.ts';
 
 /** One log line as the application wrote it: a JSON object. */
 export type LogRecord = Readonly<Record<string, unknown>>;
 
-/** A pino destination that keeps every line in memory, in order, as written and parsed. */
+/**
+ * A pino destination that keeps every line in memory, in order, as written and parsed. Each line
+ * is also recorded for the log sweep of the run.
+ */
 export class LogCapture {
   readonly raw: string[] = [];
 
@@ -28,6 +33,7 @@ export class LogCapture {
     for (const line of chunk.split('\n')) {
       if (line !== '') {
         this.raw.push(line);
+        recordLogLine('app', line);
       }
     }
   }
@@ -75,7 +81,10 @@ export function workersOptions(overrides: WorkersOverrides = {}): WorkersOptions
 }
 
 export interface StartAppOptions {
-  /** Replaces LOGGER with a logger at level debug that writes every line here. */
+  /**
+   * Replaces LOGGER with a logger at level debug that writes every line here. Without it startApp
+   * writes them, at debug too, to a LogCapture of its own, so every line still reaches the sweep.
+   */
   readonly logs?: LogCapture;
   /** Replaces the runner's transaction timeouts. */
   readonly transactionRunnerOptions?: TransactionRunnerOptions;
@@ -86,12 +95,14 @@ export interface StartAppOptions {
    * the project's queues by accident.
    */
   readonly workers?: WorkersOptions;
+  /** Replaces GAUGE_READ_TIMEOUT_MS, the time each gauge source gets per scrape. */
+  readonly gaugeReadTimeoutMs?: number;
 }
 
 export interface RunningApp {
   readonly baseUrl: string;
   /** The instance behind METRICS: what the application recorded so far. */
-  readonly metrics: InMemoryMetrics;
+  readonly metrics: PrometheusMetrics;
   close(): Promise<void>;
 }
 
@@ -100,12 +111,10 @@ export async function startApp(
   config: AppConfig,
   options: StartAppOptions = {},
 ): Promise<RunningApp> {
-  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(config)] });
-  if (options.logs !== undefined) {
-    builder = builder
-      .overrideProvider(LOGGER)
-      .useValue(createLogger({ logLevel: 'debug', serviceName: config.serviceName }, options.logs));
-  }
+  const logs = options.logs ?? new LogCapture();
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(config)] })
+    .overrideProvider(LOGGER)
+    .useValue(createLogger({ logLevel: 'debug', serviceName: config.serviceName }, logs));
   if (options.transactionRunnerOptions !== undefined) {
     builder = builder
       .overrideProvider(TRANSACTION_RUNNER_OPTIONS)
@@ -113,6 +122,9 @@ export async function startApp(
   }
   if (options.authenticator !== undefined) {
     builder = builder.overrideProvider(AUTHENTICATOR).useValue(options.authenticator);
+  }
+  if (options.gaugeReadTimeoutMs !== undefined) {
+    builder = builder.overrideProvider(GAUGE_READ_TIMEOUT_MS).useValue(options.gaugeReadTimeoutMs);
   }
   // Always overridden: the application's own default starts every worker.
   builder = builder
@@ -125,7 +137,7 @@ export async function startApp(
   const { port } = app.getHttpServer().address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    metrics: app.get(InMemoryMetrics),
+    metrics: app.get(PrometheusMetrics),
     close: () => app.close(),
   };
 }

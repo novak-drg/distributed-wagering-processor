@@ -44,13 +44,13 @@ describe('InMemoryMetrics', () => {
   it('records histogram values in order, per label set', () => {
     const metrics = new InMemoryMetrics();
 
-    metrics.observe('wager_transaction_processing_ms', 12);
-    metrics.observe('wager_transaction_processing_ms', 3.5);
-    metrics.observe('wager_transaction_processing_ms', 7, { outcome: 'RESULT' });
+    metrics.observe('wager_transaction_processing_seconds', 12);
+    metrics.observe('wager_transaction_processing_seconds', 3.5);
+    metrics.observe('wager_transaction_processing_seconds', 7, { outcome: 'RESULT' });
 
     expect(metrics.snapshot().histograms).toEqual({
-      wager_transaction_processing_ms: [12, 3.5],
-      'wager_transaction_processing_ms{outcome="RESULT"}': [7],
+      wager_transaction_processing_seconds: [12, 3.5],
+      'wager_transaction_processing_seconds{outcome="RESULT"}': [7],
     });
   });
 
@@ -58,26 +58,26 @@ describe('InMemoryMetrics', () => {
     const metrics = new InMemoryMetrics();
 
     metrics.increment('wallet_reconciliations_total', { consistent: 'true' });
-    metrics.observe('wager_transaction_processing_ms', 1);
+    metrics.observe('wager_transaction_processing_seconds', 1);
 
     expect(metrics.snapshot()).toEqual({
       counters: { 'wallet_reconciliations_total{consistent="true"}': 1 },
-      histograms: { wager_transaction_processing_ms: [1] },
+      histograms: { wager_transaction_processing_seconds: [1] },
     });
   });
 
   it('returns a copy that later records do not change', () => {
     const metrics = new InMemoryMetrics();
     metrics.increment('idempotency_conflicts_total', { conflict: 'IDEMPOTENCY_KEY' });
-    metrics.observe('wager_transaction_processing_ms', 1);
+    metrics.observe('wager_transaction_processing_seconds', 1);
 
     const before = metrics.snapshot();
     metrics.increment('idempotency_conflicts_total', { conflict: 'IDEMPOTENCY_KEY' });
-    metrics.observe('wager_transaction_processing_ms', 2);
+    metrics.observe('wager_transaction_processing_seconds', 2);
 
     expect(before).toEqual({
       counters: { 'idempotency_conflicts_total{conflict="IDEMPOTENCY_KEY"}': 1 },
-      histograms: { wager_transaction_processing_ms: [1] },
+      histograms: { wager_transaction_processing_seconds: [1] },
     });
   });
 });

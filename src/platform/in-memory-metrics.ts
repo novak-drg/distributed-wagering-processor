@@ -19,7 +19,11 @@ export function seriesKey(name: string, labels: MetricLabels = {}): string {
   return pairs.length === 0 ? name : `${name}{${pairs.join(',')}}`;
 }
 
-/** Metrics kept in process memory, read back through snapshot(). Nothing is exposed. */
+/**
+ * A recording double for the tests that build the use cases without Nest: it keeps every value
+ * observed, in order, so a test can compare it with what was logged. The application does not use
+ * it: keeping every observation grows without bound; PrometheusMetrics buckets them instead.
+ */
 export class InMemoryMetrics implements Metrics {
   private readonly counters = new Map<string, number>();
   private readonly histograms = new Map<string, number[]>();

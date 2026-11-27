@@ -360,7 +360,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       fields.messageId = context.inbox.messageId;
     }
     fields.durationMs = durationMs;
-    this.metrics.observe('wager_transaction_processing_ms', durationMs);
+    this.metrics.observe('wager_transaction_processing_seconds', durationMs / 1000);
     this.logger.info(fields, 'wager transaction handled');
   }
 }

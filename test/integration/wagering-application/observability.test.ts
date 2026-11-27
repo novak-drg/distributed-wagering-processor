@@ -192,12 +192,12 @@ describe('metrics', () => {
     });
   });
 
-  it('observes the processing time of every outcome, as logged', () => {
+  it('observes the processing time of every outcome, as logged, in seconds', () => {
     const { histograms } = harness.metrics.snapshot();
-    expect(Object.keys(histograms)).toEqual(['wager_transaction_processing_ms']);
-    expect(histograms.wager_transaction_processing_ms).toEqual(
-      harness.logger.lines.map((entry) => entry.fields.durationMs as number),
+    expect(Object.keys(histograms)).toEqual(['wager_transaction_processing_seconds']);
+    expect(histograms.wager_transaction_processing_seconds).toEqual(
+      harness.logger.lines.map((entry) => (entry.fields.durationMs as number) / 1000),
     );
-    expect(histograms.wager_transaction_processing_ms).toHaveLength(outcomes.length);
+    expect(histograms.wager_transaction_processing_seconds).toHaveLength(outcomes.length);
   });
 });
