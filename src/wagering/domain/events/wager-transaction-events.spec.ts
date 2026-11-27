@@ -38,7 +38,7 @@ function baseProps(
     roundId: 'round-987',
     gameId: 'fortune-chimp',
     kind: WagerTransactionKind.Bet,
-    money: brl('25'),
+    money: brl('25.00'),
     createdAt: T0,
     ...overrides,
   };
@@ -75,7 +75,7 @@ const envelope = {
 describe('WagerTransactionProcessed', () => {
   it('serializes the section 11 envelope with the reference link and the observed balance', () => {
     const tx = refund();
-    tx.markProcessed('reference-1', brl('1000'), T1);
+    tx.markProcessed('reference-1', brl('1000.00'), T1);
 
     expect(WagerTransactionProcessed.from(tx, context).toJSON()).toEqual({
       ...envelope,
@@ -109,7 +109,7 @@ describe('WagerTransactionProcessed', () => {
 
   it('carries money as decimal strings and dates as ISO-8601 strings', () => {
     const tx = create();
-    tx.markProcessed(undefined, brl('975.5'), T1);
+    tx.markProcessed(undefined, brl('975.50'), T1);
     const event = WagerTransactionProcessed.from(tx, context);
 
     expect(event.data.money).not.toBeInstanceOf(Money);
@@ -138,7 +138,7 @@ describe('WagerTransactionProcessed', () => {
 describe('WagerTransactionRejected', () => {
   it('serializes the section 11 envelope with the failure code and the observed balance', () => {
     const tx = create();
-    tx.reject(FailureCode.InsufficientFunds, brl('10'), T1);
+    tx.reject(FailureCode.InsufficientFunds, brl('10.00'), T1);
 
     expect(WagerTransactionRejected.from(tx, context).toJSON()).toEqual({
       ...envelope,
@@ -268,7 +268,7 @@ describe('Wager transaction events refuse a transaction in the wrong status', ()
   // event reads, so only the status guard refuses it.
   it('WagerTransactionProcessed refuses a REJECTED transaction that has a balance and a processedAt', () => {
     const tx = create();
-    tx.reject(FailureCode.InsufficientFunds, brl('10'), T1);
+    tx.reject(FailureCode.InsufficientFunds, brl('10.00'), T1);
 
     expect(tx.observedBalance).toBeDefined();
     expect(tx.processedAt).toBeDefined();
@@ -281,7 +281,7 @@ describe('Wager transaction events refuse a transaction in the wrong status', ()
       status: WagerTransactionStatus.Processed,
       failureCode: FailureCode.InsufficientFunds,
       processedAt: T1,
-      observedBalance: brl('10'),
+      observedBalance: brl('10.00'),
       attempts: 0,
     });
 

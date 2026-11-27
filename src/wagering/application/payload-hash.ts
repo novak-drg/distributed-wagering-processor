@@ -30,11 +30,11 @@ const REQUIRED_FIELDS = [
 /**
  * payloadHash = lowercase hex SHA-256 of the UTF-8 canonical JSON (keys sorted at every level,
  * no whitespace) of exactly: providerId, externalTransactionId, playerId, walletId, roundId,
- * gameId, kind, money as `{ amount, currency }` with the amount normalized to 2 decimal places,
- * and referenceExternalTransactionId only when present.
+ * gameId, kind, money as `{ amount, currency }` from `Money#toJSON()` (amount with 2 decimal
+ * places), and referenceExternalTransactionId only when present.
  *
  * Transport metadata (the Idempotency-Key header, messageId, occurredAt, the message type) never
- * enters, so the same operation hashes the same over HTTP and SQS, and "25" equals "25.00".
+ * enters, so the same operation hashes the same over HTTP and SQS.
  */
 export function computePayloadHash(fields: PayloadHashFields): string {
   // A missing field would otherwise be dropped from the canonical JSON and still produce a hash.

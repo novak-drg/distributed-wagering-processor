@@ -19,7 +19,7 @@ const MoneyDecimal = Decimal.clone({
 });
 
 const SCALE = 2;
-const AMOUNT_PATTERN = /^(0|[1-9]\d{0,16})(\.\d{1,2})?$/;
+const AMOUNT_PATTERN = /^(0|[1-9]\d{0,16})\.\d{2}$/;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 // Largest magnitude that fits PostgreSQL NUMERIC(19,2).
 const MAX_ABS_VALUE = new MoneyDecimal('99999999999999999.99');
@@ -33,7 +33,10 @@ export class Money {
     Object.freeze(this);
   }
 
-  /** Parses a contract value. Only non-negative decimal strings with up to 2 places are valid. */
+  /**
+   * Parses a contract value. The amount must be a non-negative decimal string with exactly
+   * 2 decimal places ("25.00"): the scale is fixed on input as well as on output.
+   */
   static from(props: MoneyProps): Money {
     const input: unknown = props;
     if (typeof input !== 'object' || input === null) {
@@ -42,7 +45,7 @@ export class Money {
     const { amount, currency } = input as Record<string, unknown>;
     if (typeof amount !== 'string' || !AMOUNT_PATTERN.test(amount)) {
       throw new InvalidMoneyError(
-        'amount must be an unsigned decimal string with up to 17 integer and 2 decimal digits',
+        'amount must be an unsigned decimal string with up to 17 integer digits and exactly 2 decimal places',
       );
     }
     return Money.of(new MoneyDecimal(amount), parseCurrency(currency));

@@ -82,7 +82,7 @@ describe('WalletLedgerEntry.create: valid arithmetic', () => {
 
   it('accepts a DEBIT that takes the balance to exactly zero', () => {
     const entry = WalletLedgerEntry.create(
-      debitProps({ money: brl('100.00'), balanceAfter: brl('0') }),
+      debitProps({ money: brl('100.00'), balanceAfter: brl('0.00') }),
     );
 
     expect(entry.balanceAfter.isZero()).toBe(true);

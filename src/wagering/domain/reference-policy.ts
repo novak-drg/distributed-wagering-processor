@@ -35,8 +35,10 @@ function reject(failureCode: FailureCode): ReferenceDecision {
  * returned when the transaction can still succeed once the reference is resolved.
  *
  * @param reference the transaction found by (providerId, referenceExternalTransactionId), if any.
- * @param alreadyReversed whether another PROCESSED REFUND or ROLLBACK already points at the
- * reference. One reversal per reference, whatever its kind.
+ * @param alreadyReversed whether a PROCESSED REFUND or ROLLBACK already points at the
+ * reference. The caller computes it for every transaction that declares a reference. One
+ * reversal per reference, whatever its kind, and a reversed reference can no longer be settled
+ * or reversed: WIN, LOSS, REFUND and ROLLBACK over it are all rejected.
  */
 export function evaluateReference(
   tx: WagerTransaction,
@@ -73,7 +75,7 @@ export function evaluateReference(
   if (reference.status !== WagerTransactionStatus.Processed) {
     return reject(FailureCode.ReferenceNotProcessed);
   }
-  if (tx.requiresReference() && alreadyReversed) {
+  if (alreadyReversed) {
     return reject(FailureCode.ReferenceAlreadyReversed);
   }
   return { outcome: 'ACCEPT' };

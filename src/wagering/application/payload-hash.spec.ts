@@ -52,13 +52,10 @@ describe('computePayloadHash', () => {
     expect(computePayloadHash(reordered)).toBe(hash);
   });
 
-  it.each([
-    ['25', '25.00'],
-    ['25.5', '25.50'],
-  ])('treats amount "%s" and "%s" as the same payload', (a, b) => {
-    expect(computePayloadHash({ ...fields, money: brl(a) })).toBe(
-      computePayloadHash({ ...fields, money: brl(b) }),
-    );
+  it('hashes the amount through toJSON(), so a computed value with the same amount matches', () => {
+    const computed = brl('25.50').subtract(brl('0.50'));
+
+    expect(computePayloadHash({ ...fields, money: computed })).toBe(hash);
   });
 
   it('ignores transport metadata passed along with the business fields', () => {
@@ -145,9 +142,11 @@ describe('Idempotency key with a divergent payload', () => {
     createdAt: new Date('2026-11-26T12:00:00.000Z'),
   });
 
-  it('matches a replay of the same request, even with another amount format or key order', () => {
+  it('matches a replay of the same request, even with a new Money instance of the same value', () => {
     expect(stored.matchesPayload(computePayloadHash({ ...fields }))).toBe(true);
-    expect(stored.matchesPayload(computePayloadHash({ ...fields, money: brl('25') }))).toBe(true);
+    expect(stored.matchesPayload(computePayloadHash({ ...fields, money: brl('25.00') }))).toBe(
+      true,
+    );
   });
 
   it.each([

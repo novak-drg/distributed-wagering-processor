@@ -27,7 +27,7 @@ const context: EventContext = {
   occurredAt: new Date('2026-11-26T12:34:56.789Z'),
 };
 
-const money = Money.from({ amount: '25', currency: 'BRL' });
+const money = Money.from({ amount: '25.00', currency: 'BRL' });
 
 describe('IntegrationEvent', () => {
   it('serializes the section 11 envelope with an ISO-8601 occurredAt', () => {
