@@ -21,7 +21,7 @@ import {
   SQS_CHECKER,
 } from './health/health.service.ts';
 import { HttpLoggingMiddleware } from './logging/http-logging.middleware.ts';
-import { type AppLogger, createLogger, LOGGER } from './logging/logger.ts';
+import { type AppLogger, createLogger, drainLogs, LOGGER } from './logging/logger.ts';
 import { HttpTracingMiddleware } from './tracing/http-tracing.middleware.ts';
 import { stopTracing } from './tracing/tracing.ts';
 
@@ -74,5 +74,8 @@ export class ObservabilityModule implements NestModule, OnApplicationShutdown {
     // At most STOP_TRACING_TIMEOUT_MS (2 s), whatever the collector does; a no-op without tracing.
     await stopTracing(this.logger);
     this.logger.info({ signal }, 'shutdown hook executed');
+    // The last line of the shutdown, and process.exit follows the hooks: it waits until this line,
+    // still in flight, is written (at most DRAIN_LOGS_TIMEOUT_MS).
+    await drainLogs();
   }
 }

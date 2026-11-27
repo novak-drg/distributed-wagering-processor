@@ -35,8 +35,9 @@ function stdoutDestination(): ReturnType<typeof pino.destination> {
 }
 
 /**
- * Writes what the stdout destination still holds, synchronously: for the moment right before the
- * process exits. Never throws.
+ * Writes the lines the stdout destination still has queued, synchronously: for the moment right
+ * before the process exits. A write already in flight is not repeated, and it is lost if the
+ * process exits before the runtime performs it; drainLogs() waits for it. Never throws.
  */
 export function flushLogs(): void {
   try {
@@ -44,6 +45,35 @@ export function flushLogs(): void {
   } catch {
     // Nothing more can be written (stdout closed).
   }
+}
+
+/** Past this, drainLogs() gives up: a stuck stdout must not hold the exit. */
+export const DRAIN_LOGS_TIMEOUT_MS = 1_000;
+
+/**
+ * Resolves once the stdout destination has written every line given to it so far, the one in
+ * flight included, or after `timeoutMs`. Never rejects.
+ */
+export function drainLogs(timeoutMs = DRAIN_LOGS_TIMEOUT_MS): Promise<void> {
+  const destination = stdout;
+  if (destination === undefined) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      destination.off('drain', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    destination.once('drain', done);
+    try {
+      // Queued behind whatever is in flight, an empty write ends in 'drain' once all is written.
+      destination.write('');
+    } catch {
+      done();
+    }
+  });
 }
 
 /** Tracing is optional, so callers that pass only the level and the service name log without it. */
