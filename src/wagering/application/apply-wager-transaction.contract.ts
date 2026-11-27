@@ -33,7 +33,9 @@ export type ApplyWagerTransactionOutcome =
   | { type: 'IDEMPOTENCY_CONFLICT' }
   | { type: 'EXTERNAL_TRANSACTION_CONFLICT' }
   | { type: 'WALLET_NOT_FOUND' }
-  | { type: 'DUPLICATE_DELIVERY' };
+  | { type: 'DUPLICATE_DELIVERY' }
+  /** Queue entry only: this messageId was already received with a different payload. */
+  | { type: 'MESSAGE_ID_CONFLICT' };
 
 export interface ApplyWagerTransaction {
   execute(

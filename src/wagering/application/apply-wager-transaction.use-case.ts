@@ -6,34 +6,21 @@ import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { isBlank } from '../../shared/blank.ts';
 import type { Clock } from '../../shared/clock.ts';
 import {
-  BalanceLimitExceededError,
   ConcurrentModificationError,
   DuplicateTransactionError,
-  InsufficientFundsError,
   InvalidCommandError,
   InvalidMoneyError,
   InvalidWagerTransactionError,
   TransientFailureError,
 } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
-import type { EventContext, IntegrationEvent } from '../../shared/integration-event.ts';
 import type { Metrics } from '../../shared/metrics.ts';
 import { isStorableText } from '../../shared/storable-text.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
-import { WalletBalanceChanged } from '../../wallet/domain/events/wallet-balance-changed.ts';
-import { LedgerDirection } from '../../wallet/domain/ledger-direction.ts';
-import type { Wallet, WalletMovementProps } from '../../wallet/domain/wallet.ts';
-import type { WalletLedgerEntry } from '../../wallet/domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
-import { WagerTransactionPendingReference } from '../domain/events/wager-transaction-pending-reference.ts';
-import { WagerTransactionProcessed } from '../domain/events/wager-transaction-processed.ts';
-import { WagerTransactionRejected } from '../domain/events/wager-transaction-rejected.ts';
-import { FailureCode } from '../domain/failure-code.ts';
-import { evaluateReference } from '../domain/reference-policy.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
-import { WagerTransactionStatus } from '../domain/wager-transaction-status.ts';
 import type {
   ApplyContext,
   ApplyWagerTransaction,
@@ -41,6 +28,7 @@ import type {
   SubmitWagerTransactionCommand,
 } from './apply-wager-transaction.contract.ts';
 import { computePayloadHash } from './payload-hash.ts';
+import { WagerTransactionSettlement } from './wager-transaction-settlement.ts';
 
 const IDEMPOTENCY_CONFLICT: ApplyWagerTransactionOutcome = { type: 'IDEMPOTENCY_CONFLICT' };
 const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
@@ -48,6 +36,7 @@ const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
 };
 const WALLET_NOT_FOUND: ApplyWagerTransactionOutcome = { type: 'WALLET_NOT_FOUND' };
 const DUPLICATE_DELIVERY: ApplyWagerTransactionOutcome = { type: 'DUPLICATE_DELIVERY' };
+const MESSAGE_ID_CONFLICT: ApplyWagerTransactionOutcome = { type: 'MESSAGE_ID_CONFLICT' };
 
 /** The column limits: text from outside and the idempotency key. */
 const EXTERNAL_TEXT_MAX_LENGTH = 100;
@@ -98,11 +87,6 @@ function assertCommandFields(command: SubmitWagerTransactionCommand): void {
   }
 }
 
-/** What the decision left to write: the ledger entry, when the balance moves. */
-interface Decision {
-  entry?: WalletLedgerEntry;
-}
-
 /**
  * Applies a provider transaction to its wallet, from the API or from the queue. One SQL
  * transaction writes the inbox row (queue only), the transaction, the balance, the ledger entry and
@@ -113,8 +97,14 @@ interface Decision {
  * processedAt) is read once right after lockById, so on a contended wallet it follows the lock
  * order. Nothing compares the two, so a wall clock stepping back fails no request. The reliable
  * order within a wallet is still walletVersion.
+ *
+ * The inbox row of a queue delivery is marked processed only with a RESULT, when the effect of the
+ * message is recorded. A conflict or a missing wallet leaves it unprocessed, so a redelivery
+ * evaluates again and reaches the same outcome instead of passing as a duplicate.
  */
 export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
+  private readonly settlement: WagerTransactionSettlement;
+
   constructor(
     private readonly runner: TransactionRunner,
     private readonly wallets: WalletRepository,
@@ -125,7 +115,9 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     private readonly ids: IdGenerator,
     private readonly metrics: Metrics,
     private readonly logger: ApplicationLogger,
-  ) {}
+  ) {
+    this.settlement = new WagerTransactionSettlement(transactions, ids);
+  }
 
   async execute(
     command: SubmitWagerTransactionCommand,
@@ -198,7 +190,10 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     delivery: InboxMessage | undefined,
   ): Promise<ApplyWagerTransactionOutcome> {
     if (delivery !== undefined && !(await this.inbox.insertIfAbsent(delivery))) {
-      return DUPLICATE_DELIVERY;
+      const repeated = await this.repeatedDelivery(delivery);
+      if (repeated !== undefined) {
+        return repeated;
+      }
     }
 
     const wallet = await this.wallets.lockById(tx.walletId);
@@ -209,133 +204,61 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     // committed; and even without a wallet, so a known key still answers as replay or conflict.
     const existing = await this.transactions.findByIdempotencyKey(tx.idempotencyKey);
     if (existing !== undefined) {
+      if (!existing.matchesPayload(tx.payloadHash)) {
+        return IDEMPOTENCY_CONFLICT;
+      }
       await this.finishDelivery(delivery, appliedAt);
-      return existing.matchesPayload(tx.payloadHash)
-        ? { type: 'RESULT', transaction: existing, idempotentReplay: true }
-        : IDEMPOTENCY_CONFLICT;
+      return { type: 'RESULT', transaction: existing, idempotentReplay: true };
     }
     const sameExternal = await this.transactions.findByProviderAndExternalId(
       tx.providerId,
       tx.externalTransactionId,
     );
     if (sameExternal !== undefined) {
-      await this.finishDelivery(delivery, appliedAt);
       return EXTERNAL_TRANSACTION_CONFLICT;
     }
     if (wallet === undefined) {
       // The foreign key keeps a transaction of a missing wallet out, so nothing is recorded.
-      await this.finishDelivery(delivery, appliedAt);
       return WALLET_NOT_FOUND;
     }
 
-    const { entry } = await this.decide(tx, wallet, appliedAt);
+    const settlement = await this.settlement.settle(tx, wallet, appliedAt);
+    if (settlement.type === 'WAIT') {
+      tx.markPendingReference(appliedAt);
+    }
+    const entry = settlement.type === 'DECIDED' ? settlement.entry : undefined;
 
     await this.transactions.insert(tx);
     if (entry !== undefined) {
       await this.wallets.applyMovement(wallet, entry);
     }
     await this.outbox.insertAll(
-      this.eventsOf(tx, wallet, entry, context, appliedAt).map((event) =>
-        OutboxMessage.enqueue(event),
-      ),
+      this.settlement
+        .eventsOf(tx, wallet, entry, context, appliedAt)
+        .map((event) => OutboxMessage.enqueue(event)),
     );
     await this.finishDelivery(delivery, appliedAt);
     return { type: 'RESULT', transaction: tx, idempotentReplay: false };
   }
 
-  /** Moves `tx` out of PENDING against the locked wallet; the entry is returned, not written. */
-  private async decide(tx: WagerTransaction, wallet: Wallet, at: Date): Promise<Decision> {
-    if (wallet.playerId !== tx.playerId) {
-      // The balance belongs to someone else: it is neither recorded nor answered.
-      tx.reject(FailureCode.PlayerMismatch, undefined, at);
-      return {};
+  /**
+   * A delivery whose inbox row already exists and is committed: ON CONFLICT DO NOTHING waited for
+   * the transaction that wrote it. Another payload under the same messageId is MESSAGE_ID_CONFLICT;
+   * a recorded effect is DUPLICATE_DELIVERY; undefined when an earlier delivery ended without
+   * effect, so this one is evaluated again. Writes nothing.
+   */
+  private async repeatedDelivery(
+    delivery: InboxMessage,
+  ): Promise<ApplyWagerTransactionOutcome | undefined> {
+    const stored = await this.inbox.find(delivery.consumerName, delivery.messageId);
+    if (stored === undefined) {
+      // Only a row deleted in between could get here.
+      throw new Error('the inbox row that stopped this delivery no longer exists');
     }
-    if (tx.money.currency !== wallet.currency) {
-      tx.reject(FailureCode.CurrencyMismatch, wallet.balance, at);
-      return {};
+    if (stored.payloadHash !== delivery.payloadHash) {
+      return MESSAGE_ID_CONFLICT;
     }
-
-    let reference: WagerTransaction | undefined;
-    if (tx.referenceExternalTransactionId !== undefined) {
-      reference = await this.transactions.findByProviderAndExternalId(
-        tx.providerId,
-        tx.referenceExternalTransactionId,
-      );
-      // For every transaction with a reference: a reversed bet can no longer be settled either.
-      const alreadyReversed =
-        reference === undefined
-          ? false
-          : await this.transactions.hasProcessedReversal(reference.id);
-      const decision = evaluateReference(tx, reference, alreadyReversed);
-      if (decision.outcome === 'REJECT') {
-        tx.reject(decision.failureCode, wallet.balance, at);
-        return {};
-      }
-      if (decision.outcome === 'WAIT') {
-        tx.markPendingReference(at);
-        return {};
-      }
-    }
-
-    if (!tx.affectsBalance()) {
-      tx.markProcessed(reference?.id, wallet.balance, at);
-      return {};
-    }
-
-    const movement: WalletMovementProps = {
-      money: tx.money,
-      transactionId: tx.id,
-      entryId: this.ids.next(),
-      at,
-    };
-    const debit = tx.ledgerDirectionFor(reference) === LedgerDirection.Debit;
-    let entry: WalletLedgerEntry;
-    try {
-      entry = debit ? wallet.debit(movement) : wallet.credit(movement);
-    } catch (error) {
-      // Both leave the wallet unchanged; the attempt is recorded as a rejection for audit.
-      if (error instanceof InsufficientFundsError) {
-        tx.reject(tx.insufficientFundsFailureCode(), wallet.balance, at);
-        return {};
-      }
-      if (error instanceof BalanceLimitExceededError) {
-        tx.reject(FailureCode.BalanceLimitExceeded, wallet.balance, at);
-        return {};
-      }
-      throw error;
-    }
-    // The balance after the movement: section 9 answers 975.00 to a 25.00 bet over 1000.00.
-    tx.markProcessed(reference?.id, wallet.balance, at);
-    return { entry };
-  }
-
-  private eventsOf(
-    tx: WagerTransaction,
-    wallet: Wallet,
-    entry: WalletLedgerEntry | undefined,
-    context: ApplyContext,
-    at: Date,
-  ): IntegrationEvent<unknown>[] {
-    const eventContext = (): EventContext => ({
-      eventId: this.ids.next(),
-      correlationId: context.correlationId,
-      causationId: context.causationId,
-      occurredAt: at,
-    });
-    switch (tx.status) {
-      case WagerTransactionStatus.Processed: {
-        const processed = WagerTransactionProcessed.from(tx, eventContext());
-        return entry === undefined
-          ? [processed]
-          : [processed, WalletBalanceChanged.from(wallet, entry, eventContext())];
-      }
-      case WagerTransactionStatus.Rejected:
-        return [WagerTransactionRejected.from(tx, eventContext())];
-      case WagerTransactionStatus.PendingReference:
-        return [WagerTransactionPendingReference.from(tx, eventContext())];
-      default:
-        throw new Error(`a ${tx.status} transaction has no event to publish`);
-    }
+    return stored.isProcessed() ? DUPLICATE_DELIVERY : undefined;
   }
 
   private async finishDelivery(delivery: InboxMessage | undefined, at: Date): Promise<void> {
@@ -419,6 +342,8 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       this.metrics.increment('idempotency_conflicts_total', {
         conflict: 'EXTERNAL_TRANSACTION_ID',
       });
+    } else if (outcome.type === 'DUPLICATE_DELIVERY') {
+      this.metrics.increment('duplicate_deliveries_total');
     }
 
     if (context.inbox !== undefined) {

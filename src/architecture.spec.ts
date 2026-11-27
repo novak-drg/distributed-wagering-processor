@@ -168,6 +168,19 @@ const LAYERS: Layer[] = [
     anchor: join(SRC, 'wallet', 'application', 'open-wallet.use-case.ts'),
   },
   {
+    name: 'messaging/application',
+    dir: join(SRC, 'messaging', 'application'),
+    allowedDirs: [
+      join(SRC, 'messaging', 'application'),
+      join(SRC, 'shared'),
+      join(SRC, 'messaging', 'domain'),
+    ],
+    allowedFiles: [],
+    // Framework-free: the queue and the broker are reached through ports.
+    allowedPackages: [],
+    anchor: join(SRC, 'messaging', 'application', 'queue-message.ts'),
+  },
+  {
     name: 'http',
     dir: join(SRC, 'http'),
     allowedDirs: [join(SRC, 'http'), join(SRC, 'shared'), join(SRC, 'observability', 'logging')],
@@ -605,6 +618,31 @@ describe('findViolations for application and http', () => {
     expect(
       findViolations(layer('wallet/application'), walletApplicationFile, forbidden),
     ).toHaveLength(3);
+  });
+
+  it('lets messaging/application import itself, shared and messaging/domain, and no package', () => {
+    const messagingApplicationFile = join(SRC, 'messaging', 'application', 'x.ts');
+    const allowed = [
+      `import type { QueueMessage } from './queue-message.ts';`,
+      `import type { OutboxMessage } from '../domain/outbox-message.ts';`,
+      `import type { Clock } from '../../shared/clock.ts';`,
+    ].join('\n');
+    const forbidden = [
+      `import { SQSClient } from '@aws-sdk/client-sqs';`,
+      `import { Injectable } from '@nestjs/common';`,
+      `import { randomUUID } from 'node:crypto';`,
+      `import { QueueUrls } from '../sqs/queue-urls.ts';`,
+      `import { R } from '../infrastructure/persistence/mikro-orm-outbox.repository.ts';`,
+      `import { safeErrorFields } from '../../observability/logging/error-fields.ts';`,
+      `import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';`,
+    ].join('\n');
+
+    expect(
+      findViolations(layer('messaging/application'), messagingApplicationFile, allowed),
+    ).toEqual([]);
+    expect(
+      findViolations(layer('messaging/application'), messagingApplicationFile, forbidden),
+    ).toHaveLength(7);
   });
 
   it('lets http import shared, logging, two database files, Nest, zod and node built-ins', () => {

@@ -180,8 +180,9 @@ describe('the log line of each outcome', () => {
 });
 
 describe('metrics', () => {
-  it('counts each RESULT by status and replay, and each conflict by kind', () => {
+  it('counts each RESULT by status and replay, each conflict by kind, and duplicates', () => {
     expect(harness.metrics.snapshot().counters).toEqual({
+      [seriesKey('duplicate_deliveries_total')]: 1,
       [seriesKey('wager_transactions_total', { status: 'PROCESSED', replay: 'false' })]: 2,
       [seriesKey('wager_transactions_total', { status: 'PROCESSED', replay: 'true' })]: 1,
       [seriesKey('wager_transactions_total', { status: 'REJECTED', replay: 'false' })]: 1,

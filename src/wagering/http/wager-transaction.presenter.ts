@@ -99,7 +99,8 @@ export function presentApplyOutcome(outcome: ApplyWagerTransactionOutcome): Http
     case 'WALLET_NOT_FOUND':
       return errorResult(404, 'WALLET_NOT_FOUND', 'the wallet does not exist');
     case 'DUPLICATE_DELIVERY':
-      throw new Error('DUPLICATE_DELIVERY only happens on queue delivery, never over HTTP');
+    case 'MESSAGE_ID_CONFLICT':
+      throw new Error(`${outcome.type} only happens on queue delivery, never over HTTP`);
   }
 }
 
