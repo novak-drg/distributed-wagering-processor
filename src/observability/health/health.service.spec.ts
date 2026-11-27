@@ -12,6 +12,32 @@ const hanging: DependencyChecker = { check: () => new Promise<void>(() => {}) };
 
 const logger = createLogger({ logLevel: 'silent', serviceName: 'test' });
 
+const MARKER = 'marker-host-db.internal:5432-user-wagering';
+
+/** A service whose log lines are kept, raw and parsed. */
+function observed(postgres: DependencyChecker, sqs: DependencyChecker, timeoutMs = 50) {
+  const raw: string[] = [];
+  const service = new HealthService(
+    postgres,
+    sqs,
+    timeoutMs,
+    createLogger(
+      { logLevel: 'info', serviceName: 'test' },
+      { write: (line) => void raw.push(line) },
+    ),
+  );
+  const lines = () => raw.map((line) => JSON.parse(line) as Record<string, unknown>);
+  return { service, raw, lines };
+}
+
+function failingWith(error: unknown): DependencyChecker {
+  return {
+    check: async () => {
+      throw error;
+    },
+  };
+}
+
 describe('HealthService.readiness', () => {
   it('reports ok when every dependency is up', async () => {
     const service = new HealthService(up, up, 50, logger);
@@ -48,5 +74,94 @@ describe('HealthService.readiness', () => {
     const startedAt = performance.now();
     await service.readiness();
     expect(performance.now() - startedAt).toBeLessThan(190);
+  });
+});
+
+describe('HealthService failure log', () => {
+  it('logs the error name and code, never the message, and keeps it out of the report', async () => {
+    const driverError = Object.assign(new Error(`password authentication failed: ${MARKER}`), {
+      code: '28P01',
+      detail: MARKER,
+    });
+    const { service, raw, lines } = observed(failingWith(driverError), up);
+
+    const report = await service.readiness();
+
+    expect(lines()).toEqual([
+      expect.objectContaining({
+        level: 'warn',
+        msg: 'readiness check failed',
+        dependency: 'postgres',
+        errorName: 'Error',
+        code: '28P01',
+      }),
+    ]);
+    expect(raw.join('')).not.toContain(MARKER);
+    expect(JSON.stringify(report)).not.toContain(MARKER);
+    expect(report).toEqual({ status: 'unavailable', checks: { postgres: 'down', sqs: 'up' } });
+  });
+
+  it('takes the code of an AWS SDK error from Code and its name as errorName', async () => {
+    const sdkError = Object.assign(new Error(MARKER), {
+      name: 'QueueDoesNotExist',
+      Code: 'AWS.SimpleQueueService.NonExistentQueue',
+    });
+    const { service, raw, lines } = observed(up, failingWith(sdkError));
+
+    await service.readiness();
+
+    expect(lines()[0]).toMatchObject({
+      dependency: 'sqs',
+      errorName: 'QueueDoesNotExist',
+      code: 'AWS.SimpleQueueService.NonExistentQueue',
+    });
+    expect(raw.join('')).not.toContain(MARKER);
+  });
+
+  it.each([
+    ['a code that is not a short token', Object.assign(new Error(MARKER), { code: `x ${MARKER}` })],
+    ['a numeric code', Object.assign(new Error(MARKER), { code: 42 })],
+    ['no code', new Error(MARKER)],
+  ])('leaves out %s', async (_label, error) => {
+    const { service, raw, lines } = observed(failingWith(error), up);
+
+    await service.readiness();
+
+    const [line] = lines();
+    expect(line).toMatchObject({ dependency: 'postgres', errorName: 'Error' });
+    expect(line).not.toContainKey('code');
+    expect(raw.join('')).not.toContain(MARKER);
+  });
+
+  it('names something thrown that is not an Error by its type', async () => {
+    const { service, raw, lines } = observed(failingWith(MARKER), up);
+
+    await service.readiness();
+
+    expect(lines()[0]).toMatchObject({ dependency: 'postgres', errorName: 'string' });
+    expect(raw.join('')).not.toContain(MARKER);
+  });
+
+  it('names a timeout CheckTimeoutError', async () => {
+    const { service, lines } = observed(up, hanging, 20);
+
+    await service.readiness();
+
+    expect(lines()).toEqual([
+      expect.objectContaining({ dependency: 'sqs', errorName: 'CheckTimeoutError' }),
+    ]);
+    expect(lines()[0]).not.toContainKey('code');
+  });
+
+  it('writes no reason or message field', async () => {
+    const { service, lines } = observed(down, down);
+
+    await service.readiness();
+
+    for (const line of lines()) {
+      expect(Object.keys(line).sort()).toEqual(
+        ['dependency', 'errorName', 'level', 'msg', 'service', 'time'].sort(),
+      );
+    }
   });
 });

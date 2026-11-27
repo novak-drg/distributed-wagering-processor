@@ -18,6 +18,29 @@ export interface ReadinessReport {
   readonly checks: { readonly postgres: CheckStatus; readonly sqs: CheckStatus };
 }
 
+/** The checker did not settle within the timeout. */
+class CheckTimeoutError extends Error {
+  override readonly name = 'CheckTimeoutError';
+}
+
+// A code worth logging is a short token: a SQLSTATE, a Node code or an AWS SDK error code.
+const LOGGABLE_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * Stable fields of a check failure: the error's name and, when it has one, its code. Never the
+ * message: a driver puts connection details there.
+ */
+function failureFields(error: unknown): { errorName: string; code?: string } {
+  if (!(error instanceof Error)) {
+    return { errorName: typeof error };
+  }
+  const { code, Code } = error as { code?: unknown; Code?: unknown };
+  const candidate = code ?? Code;
+  return typeof candidate === 'string' && LOGGABLE_CODE.test(candidate)
+    ? { errorName: error.name, code: candidate }
+    : { errorName: error.name };
+}
+
 @Injectable()
 export class HealthService {
   constructor(
@@ -27,6 +50,7 @@ export class HealthService {
     @Inject(LOGGER) private readonly logger: AppLogger,
   ) {}
 
+  /** Which dependency is down, never why: the report is the whole 503 body. */
   async readiness(): Promise<ReadinessReport> {
     const [postgres, sqs] = await Promise.all([
       this.run('postgres', this.postgres),
@@ -40,7 +64,7 @@ export class HealthService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () => reject(new Error(`timed out after ${this.timeoutMs}ms`)),
+        () => reject(new CheckTimeoutError(`timed out after ${this.timeoutMs}ms`)),
         this.timeoutMs,
       );
     });
@@ -48,10 +72,7 @@ export class HealthService {
       await Promise.race([checker.check(), timeout]);
       return 'up';
     } catch (error) {
-      this.logger.warn(
-        { dependency: name, reason: error instanceof Error ? error.message : 'unknown' },
-        'readiness check failed',
-      );
+      this.logger.warn({ dependency: name, ...failureFields(error) }, 'readiness check failed');
       return 'down';
     } finally {
       clearTimeout(timer);
