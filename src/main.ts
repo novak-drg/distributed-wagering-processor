@@ -8,8 +8,8 @@ import { logStartupFailure } from './observability/logging/startup-failure.ts';
 import { startTracing } from './observability/tracing/tracing.ts';
 
 // Log lines are written asynchronously. Every end goes through process.exit (after the shutdown
-// hooks, after a failed hook, after a failed start), and what is still buffered is written,
-// synchronously, as it exits.
+// hooks, after a failed hook, after a failed start), and what is still queued is written,
+// synchronously, as it exits; the last shutdown hook first waits for the write in flight.
 process.once('exit', flushLogs);
 
 async function bootstrap(): Promise<void> {
