@@ -12,6 +12,9 @@ async function bootstrap(): Promise<void> {
 
   const app = await NestFactory.create(AppModule.forRoot(config), {
     logger: new NestLogger(logger),
+    // A provider that fails to build rejects here instead of ending the process, so the failure
+    // gets its fatal line below.
+    abortOnError: false,
   });
   app.enableShutdownHooks();
   await app.listen(config.port, '0.0.0.0');

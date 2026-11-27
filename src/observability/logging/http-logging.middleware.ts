@@ -19,12 +19,15 @@ export function resolveCorrelationId(header: string | string[] | undefined): str
   return randomUUID();
 }
 
+/** The scrape path as the router serves it: with or without a trailing slash and a query string. */
+const METRICS_PATH = /^\/metrics\/?(?:\?|$)/;
+
 /**
- * Level of the "request completed" line for a path without its query string: debug for what is
- * polled every few seconds (health checks and the metrics scrape), info for everything else.
+ * Level of the "request completed" line: debug for what is polled every few seconds (health checks
+ * and the metrics scrape), info for everything else.
  */
 export function requestLogLevel(path: string): 'debug' | 'info' {
-  return path.startsWith('/health') || path === '/metrics' ? 'debug' : 'info';
+  return path.startsWith('/health') || METRICS_PATH.test(path) ? 'debug' : 'info';
 }
 
 @Injectable()

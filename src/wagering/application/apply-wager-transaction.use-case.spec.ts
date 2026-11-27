@@ -2,8 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import type { InboxRepository } from '../../messaging/domain/inbox-repository.ts';
 import type { OutboxRepository } from '../../messaging/domain/outbox-repository.ts';
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
-import { InvalidCommandError } from '../../shared/errors.ts';
-import type { Metrics } from '../../shared/metrics.ts';
+import { InvalidCommandError, TransientFailureError } from '../../shared/errors.ts';
+import type { HistogramName, Metrics } from '../../shared/metrics.ts';
 import { Money } from '../../shared/money.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
@@ -13,7 +13,7 @@ import type { SubmitWagerTransactionCommand } from './apply-wager-transaction.co
 import { ApplyWagerTransactionUseCase } from './apply-wager-transaction.use-case.ts';
 
 // Commands refused before any I/O: the ports below record every call and fail it, so a refused
-// command must throw InvalidCommandError without touching any of them.
+// command must throw InvalidCommandError without touching any of them. Metrics only record.
 
 const SECRET = 'secret-value-7731';
 
@@ -30,10 +30,27 @@ function untouchable<T>(name: string, calls: string[]): T {
   ) as T;
 }
 
-function useCase(calls: string[]): ApplyWagerTransactionUseCase {
+/** Metrics that record each call by name and never throw, as the real ones. */
+function recordingMetrics(calls: string[], observed: [HistogramName, number][] = []): Metrics {
+  return {
+    increment: (name) => {
+      calls.push(`metrics.increment:${name}`);
+    },
+    observe: (name, value) => {
+      calls.push('metrics.observe');
+      observed.push([name, value]);
+    },
+  };
+}
+
+function useCase(
+  calls: string[],
+  runner: TransactionRunner = untouchable<TransactionRunner>('runner', calls),
+  observed: [HistogramName, number][] = [],
+): ApplyWagerTransactionUseCase {
   let sequence = 0;
   return new ApplyWagerTransactionUseCase(
-    untouchable<TransactionRunner>('runner', calls),
+    runner,
     untouchable<WalletRepository>('wallets', calls),
     untouchable<WagerTransactionRepository>('transactions', calls),
     untouchable<InboxRepository>('inbox', calls),
@@ -45,7 +62,7 @@ function useCase(calls: string[]): ApplyWagerTransactionUseCase {
         return `id-${sequence}`;
       },
     },
-    untouchable<Metrics>('metrics', calls),
+    recordingMetrics(calls, observed),
     untouchable<ApplicationLogger>('logger', calls),
   );
 }
@@ -135,7 +152,7 @@ describe('ApplyWagerTransactionUseCase before any I/O', () => {
       const { error, calls } = await refusal({ ...base, [field]: ofLength(maxLength) });
 
       expect(error).not.toBeInstanceOf(InvalidCommandError);
-      expect(calls).toEqual(['runner.run']);
+      expect(calls).toEqual(['runner.run', 'metrics.observe']);
     });
 
     it('refuses one character more as InvalidCommandError, touching no port', async () => {
@@ -168,6 +185,33 @@ describe('ApplyWagerTransactionUseCase before any I/O', () => {
     const { error, calls } = await refusal({});
 
     expect(error).not.toBeInstanceOf(InvalidCommandError);
-    expect(calls).toEqual(['runner.run']);
+    expect(calls).toEqual(['runner.run', 'metrics.observe']);
+  });
+});
+
+describe('ApplyWagerTransactionUseCase when the run fails', () => {
+  it('observes the processing time of a run that ends in an error, and counts or logs nothing', async () => {
+    const calls: string[] = [];
+    const observed: [HistogramName, number][] = [];
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', 'LOCK_TIMEOUT');
+    const runner: TransactionRunner = {
+      run: async () => {
+        calls.push('runner.run');
+        throw lockTimeout;
+      },
+    };
+
+    const error = await useCase(calls, runner, observed)
+      .execute(command(), { correlationId: 'correlation-1' })
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+
+    expect(error).toBe(lockTimeout);
+    expect(calls).toEqual(['runner.run', 'metrics.observe']);
+    expect(observed).toHaveLength(1);
+    expect(observed[0]?.[0]).toBe('wager_transaction_processing_seconds');
+    expect(observed[0]?.[1]).toBeGreaterThanOrEqual(0);
   });
 });

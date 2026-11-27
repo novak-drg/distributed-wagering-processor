@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
 import path from 'node:path';
 import { integrationEnv } from '../support/env.ts';
-import { recordLogLine } from '../support/log-hygiene.ts';
+import { newId } from '../support/fixtures.ts';
+import { markSensitiveText, recordLogLine } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { createWorld, type World } from '../workers/support.ts';
 
@@ -13,6 +14,8 @@ setDefaultTimeout(60_000);
 const PROJECT_ROOT = path.resolve(import.meta.dir, '../../..');
 /** Relative to PROJECT_ROOT. */
 const ENTRY = 'src/main.ts';
+/** Relative to PROJECT_ROOT: makes the ORM provider's factory fail inside the real entry point. */
+const ORM_INIT_FAILURE_PRELOAD = 'test/integration/observability/orm-init-failure.preload.ts';
 /** Past it the child is killed, so a start that does not fail cannot outlive the test. */
 const EXIT_TIMEOUT_MS = 30_000;
 /** Sent as PGAPPNAME, so the child's database sessions can be told apart from the test's own. */
@@ -20,15 +23,18 @@ const APPLICATION_NAME = 'startup-failure';
 
 interface Run {
   readonly exitCode: number;
+  readonly stdout: string;
   readonly stderr: string;
 }
 
 /**
- * Runs the entry point with exactly `env` and waits for it to exit. Bun would otherwise fill the
- * variables missing from `env` with those of a .env file in the working directory.
+ * Runs the entry point with exactly `env` and waits for it to exit, with `preload` loaded first when
+ * given. Bun would otherwise fill the variables missing from `env` with those of a .env file in the
+ * working directory.
  */
-async function runMain(env: Record<string, string>): Promise<Run> {
-  const child = Bun.spawn([process.execPath, '--no-env-file', 'run', ENTRY], {
+async function runMain(env: Record<string, string>, preload?: string): Promise<Run> {
+  const preloadArgs = preload === undefined ? [] : ['--preload', `./${preload}`];
+  const child = Bun.spawn([process.execPath, '--no-env-file', 'run', ...preloadArgs, ENTRY], {
     cwd: PROJECT_ROOT,
     env,
     stdout: 'pipe',
@@ -36,16 +42,16 @@ async function runMain(env: Record<string, string>): Promise<Run> {
   });
   const deadline = setTimeout(() => child.kill('SIGKILL'), EXIT_TIMEOUT_MS);
   try {
-    const [exitCode, stderr] = await Promise.all([
+    // Both pipes are read to the end: a full pipe would block the child.
+    const [exitCode, stderr, stdout] = await Promise.all([
       child.exited,
       new Response(child.stderr).text(),
-      // Read and dropped: a full pipe would block the child.
-      new Response(child.stdout).arrayBuffer(),
+      new Response(child.stdout).text(),
     ]);
-    for (const line of stderr.split('\n')) {
+    for (const line of [...stderr.split('\n'), ...stdout.split('\n')]) {
       recordLogLine(APPLICATION_NAME, line);
     }
-    return { exitCode, stderr };
+    return { exitCode, stdout, stderr };
   } finally {
     clearTimeout(deadline);
     if (child.exitCode === null) {
@@ -139,5 +145,47 @@ describe('a start on a port already taken', () => {
       errorName: 'Error',
       code: 'EADDRINUSE',
     });
+  });
+});
+
+describe('a start whose provider fails to build', () => {
+  it('exits with 1 and one fatal line, and logs the error without its message on the way', async () => {
+    // As a connection string in an error message would carry it.
+    const secret = `secret-${newId()}`;
+    markSensitiveText(secret);
+
+    const { exitCode, stdout, stderr } = await runMain(
+      // At debug, every line the application writes on the way out is there to check.
+      integrationEnv({ LOG_LEVEL: 'debug', ORM_INIT_FAILURE: `postgres://user:${secret}@host/db` }),
+      ORM_INIT_FAILURE_PRELOAD,
+    );
+
+    expect(exitCode).toBe(1);
+    const fatal = onlyLine(stderr);
+    expect(fatal).toEqual({
+      level: 'fatal',
+      time: expect.any(String),
+      msg: 'application failed to start',
+      errorName: 'Error',
+    });
+    // Nest reports the failure through the application logger before it reaches the fatal line.
+    const lines = stdout
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(lines.filter((line) => line.level === 'error')).toEqual([
+      expect.objectContaining({
+        context: 'ExceptionHandler',
+        errorName: 'Error',
+        msg: 'framework reported an error',
+      }),
+    ]);
+    for (const line of [...lines, fatal]) {
+      for (const field of ['err', 'message', 'detail', 'cause']) {
+        expect(Object.keys(line)).not.toContain(field);
+      }
+    }
+    expect(stdout).not.toContain(secret);
+    expect(stderr).not.toContain(secret);
   });
 });

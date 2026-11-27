@@ -59,8 +59,9 @@ export class PrometheusMetrics implements Metrics {
 
   observe(name: HistogramName, value: number, labels: MetricLabels = {}): void {
     const definition = HISTOGRAMS[name];
-    // One NaN or infinity would poison the sum for good; a name outside the catalog has no buckets.
-    if (!Number.isFinite(value) || definition === undefined) {
+    // One NaN or infinity would poison the sum for good, and a negative value would lower it (every
+    // histogram measures a duration); a name outside the catalog has no buckets.
+    if (!Number.isFinite(value) || value < 0 || definition === undefined) {
       return;
     }
     const { buckets } = definition;

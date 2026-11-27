@@ -1,4 +1,3 @@
-import type { MikroORM } from '@mikro-orm/postgresql';
 import type { Clock } from '../../shared/clock.ts';
 import type { GaugeReading, GaugeSource } from './gauges.ts';
 
@@ -14,33 +13,66 @@ interface BacklogRow {
   readonly pendingReferences: number;
 }
 
+/** A connection of BacklogPool. */
+export interface BacklogConnection {
+  query<R>(text: string): Promise<{ readonly rows: R[] }>;
+  /** With true, the connection is closed instead of going back to the pool. */
+  release(destroy?: boolean): void;
+}
+
+/** The part of a `pg` pool the source uses. */
+export interface BacklogPool {
+  connect(): Promise<BacklogConnection>;
+}
+
 /**
- * Outbox backlog and pending references, in one statement bounded by its own statement_timeout, in
- * a transaction of its own: when the time runs out the server cancels the statement and the
- * transaction rolls back, so the connection goes back to the pool.
+ * `work`, or a rejection with the signal's reason as soon as `signal` aborts. A value `work` brings
+ * after that goes to `late`; a later failure is dropped.
+ */
+function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+  late: (value: T) => void = () => {},
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = (): void => {
+      work.then(late, () => {});
+      reject(signal.reason);
+    };
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener('abort', abort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Outbox backlog and pending references, in one statement on a pool of its own, whose options bound
+ * the statement and the wait for its answer. A connection that failed, or that is still busy when
+ * the signal aborts, is closed rather than given back: the next read opens a new one instead of
+ * queueing behind an answer that may never come.
  */
 export class DatabaseBacklogSource implements GaugeSource {
   readonly source = 'postgres';
 
   constructor(
-    private readonly orm: MikroORM,
+    private readonly pool: BacklogPool,
     private readonly clock: Clock,
-    private readonly statementTimeoutMs: number,
-  ) {
-    // 0 would disable the statement timeout.
-    if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs < 1) {
-      throw new RangeError('the statement timeout must be an integer of at least 1 millisecond');
-    }
-  }
+  ) {}
 
-  async read(): Promise<readonly GaugeReading[]> {
-    const [row] = await this.orm.em.fork().transactional(async (em) => {
-      // is_local = true: the setting ends with the transaction, never stays on the connection.
-      await em.execute("SELECT set_config('statement_timeout', ?, true)", [
-        String(this.statementTimeoutMs),
-      ]);
-      return em.execute<BacklogRow[]>(BACKLOG_SQL);
-    });
+  async read(signal: AbortSignal): Promise<readonly GaugeReading[]> {
+    const row = await this.query(signal);
     if (row === undefined) {
       throw new Error('the backlog query returned no row');
     }
@@ -54,5 +86,19 @@ export class DatabaseBacklogSource implements GaugeSource {
       { name: 'outbox_oldest_pending_age_seconds', value: oldestAgeSeconds },
       { name: 'wager_transactions_pending_reference', value: row.pendingReferences },
     ];
+  }
+
+  private async query(signal: AbortSignal): Promise<BacklogRow | undefined> {
+    const connection = await untilAborted(this.pool.connect(), signal, (late) =>
+      late.release(true),
+    );
+    let answered = false;
+    try {
+      const { rows } = await untilAborted(connection.query<BacklogRow>(BACKLOG_SQL), signal);
+      answered = true;
+      return rows[0];
+    } finally {
+      connection.release(!answered);
+    }
   }
 }

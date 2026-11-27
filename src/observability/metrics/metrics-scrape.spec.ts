@@ -199,7 +199,44 @@ describe('MetricsScrape', () => {
       }
     });
     expect(read.signal.aborted).toBe(true);
+    expect((read.signal.reason as Error).name).toBe('GaugeReadTimeoutError');
     read.answer.resolve([]);
+  });
+
+  it('logs the time limit for a source that rejects with the reason of its aborted signal', async () => {
+    const aborting: GaugeSource = {
+      source: 'postgres',
+      read: (signal) =>
+        new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    };
+    const { scrape, logger } = scrapeOf([aborting]);
+
+    const text = await scrape.render();
+
+    expect(text).toContain('metrics_source_up{source="postgres"} 0\n');
+    expect(logger.lines.map((line) => line.fields)).toEqual([
+      expect.objectContaining({ source: 'postgres', errorName: 'GaugeReadTimeoutError' }),
+    ]);
+  });
+
+  it('settles at once without a read in flight, and after the read in flight otherwise', async () => {
+    const source = new ControlledSource('postgres');
+    const { scrape } = scrapeOf([source]);
+    await scrape.settled();
+
+    await scrape.render();
+    let settled = false;
+    const waiting = scrape.settled().then(() => {
+      settled = true;
+    });
+    await nextTurn();
+    expect(settled).toBe(false);
+    source.reads[0]?.answer.resolve([]);
+    await waiting;
+
+    expect(settled).toBe(true);
   });
 
   it('starts one read per source while one is in flight, and a new one once it settles', async () => {

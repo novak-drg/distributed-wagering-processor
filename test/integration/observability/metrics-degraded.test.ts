@@ -1,11 +1,24 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { POOL_MAX_CONNECTIONS } from '../../../src/database/mikro-orm.config.ts';
 import { GAUGES } from '../../../src/observability/metrics/gauges.ts';
+import { METRICS_APPLICATION_NAME } from '../../../src/observability/metrics/metrics-database-pool.ts';
 import { COUNTERS, HISTOGRAMS } from '../../../src/platform/metric-catalog.ts';
+import {
+  ApiClient,
+  type ApiContext,
+  type ApiResponse,
+  bet,
+  holdWalletLocks,
+  openWalletViaApi,
+  submit,
+  waitForLockWaiters,
+} from '../api/support.ts';
 import { findClosedPort, LogCapture, type RunningApp, startApp } from '../support/app-factory.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
 import { pollUntil } from '../support/poll.ts';
 import { type ParsedFamily, parsePrometheusText, sampleValue } from '../support/prometheus-text.ts';
+import { PgProxy } from '../support/proxies.ts';
 import { createTestQueues, type TestQueues } from '../support/queues.ts';
 
 // GET /metrics with a dependency down, refusing connections, holding them without an answer, or
@@ -84,6 +97,33 @@ function expectReadFailures(logs: LogCapture, source: string, atLeast: number) {
   }
   return lines;
 }
+
+interface Backlog {
+  readonly pending: number;
+  readonly oldestMs: number | null;
+  readonly pendingReferences: number;
+}
+
+/** The backlog as the test's own SQL counts it. */
+const BACKLOG_SQL = `SELECT
+  (SELECT count(*) FROM outbox_messages WHERE published_at IS NULL)::integer AS pending,
+  (SELECT (extract(epoch FROM min(occurred_at)) * 1000)::float8
+     FROM outbox_messages WHERE published_at IS NULL) AS "oldestMs",
+  (SELECT count(*) FROM wager_transactions WHERE status = 'PENDING_REFERENCE')::integer
+    AS "pendingReferences"`;
+
+/** Sessions of the gauges' own pool in `database`. */
+async function metricsSessions(database: TestDatabase): Promise<number> {
+  const [row] = await database.sql<{ sessions: number }>(
+    `SELECT count(*)::integer AS sessions FROM pg_stat_activity
+      WHERE datname = current_database() AND application_name = ?`,
+    [METRICS_APPLICATION_NAME],
+  );
+  return row?.sessions ?? -1;
+}
+
+const postgresUp = (scraped: Scrape) =>
+  sampleValue(scraped.families, 'metrics_source_up', { source: 'postgres' });
 
 let db: TestDatabase;
 let queues: TestQueues;
@@ -293,5 +333,152 @@ describe('with a database that answers the backlog query later than the time lim
     expectAnswered(recovered);
     expect(sampleValue(recovered.families, 'metrics_source_up', { source: 'postgres' })).toBe(1);
     expect(sampleValue(recovered.families, 'outbox_pending_messages')).toBe(0);
+  });
+});
+
+describe('with every connection of the request pool waiting for a wallet lock', () => {
+  const logs = new LogCapture();
+  let own: TestDatabase;
+  let ctx: ApiContext;
+
+  beforeAll(async () => {
+    // A database of its own, so the application's are the only gauge sessions in it.
+    own = await createTestDatabase();
+    // The production time limit.
+    const app = await startApp(integrationConfig({ DATABASE_NAME: own.name, ...queues.env }), {
+      logs,
+    });
+    ctx = {
+      db: own,
+      app,
+      api: new ApiClient(app.baseUrl),
+      logs,
+      secretTexts: new Set(),
+      secretAmounts: new Set(),
+      close: () => app.close(),
+    };
+  });
+
+  afterAll(async () => {
+    try {
+      await ctx?.close();
+    } finally {
+      await own?.drop();
+    }
+  });
+
+  it('reads the database gauges on a connection of their own, as SQL counts them', async () => {
+    const wallet = await openWalletViaApi(ctx, '173.41');
+    const holder = await holdWalletLocks(own.orm, [wallet.id]);
+    const submissions: Promise<ApiResponse>[] = [];
+    let scraped: Scrape;
+    let measuredAt: number;
+    let backlog: Backlog | undefined;
+    let sessions: number;
+    try {
+      for (let index = 0; index < 30; index += 1) {
+        submissions.push(submit(ctx, bet(ctx, wallet, '1.37')));
+      }
+      // PostgreSQL's own view: every pooled connection of the requests waits for the test's lock.
+      await waitForLockWaiters(own.orm, holder.pid, {
+        waiting: POOL_MAX_CONNECTIONS,
+        blockedByHolder: 1,
+      });
+      scraped = await scrape(ctx.app);
+      measuredAt = Date.now();
+      [backlog] = await own.sql<Backlog>(BACKLOG_SQL);
+      sessions = await metricsSessions(own);
+    } finally {
+      await holder.release();
+    }
+    const responses = await Promise.all(submissions);
+
+    expect(scraped.status).toBe(200);
+    expect(scraped.elapsedMs).toBeLessThan(1_000);
+    expect(postgresUp(scraped)).toBe(1);
+    if (backlog === undefined || backlog.oldestMs === null) {
+      throw new Error('opening the wallet left no pending outbox event');
+    }
+    expect(sampleValue(scraped.families, 'outbox_pending_messages')).toBe(backlog.pending);
+    expect(sampleValue(scraped.families, 'wager_transactions_pending_reference')).toBe(
+      backlog.pendingReferences,
+    );
+    const age = sampleValue(scraped.families, 'outbox_oldest_pending_age_seconds') as number;
+    expect(age).toBeGreaterThan(0);
+    expect(Math.abs(age - (measuredAt - backlog.oldestMs) / 1000)).toBeLessThan(2);
+    // One session of the gauges, apart from the 20 of the requests.
+    expect(sessions).toBe(1);
+    expect(logs.withMessage('metrics source read failed')).toEqual([]);
+    // Released, the lock lets every request through.
+    expect(responses.map((response) => response.status)).toEqual(
+      Array.from({ length: 30 }, () => 200),
+    );
+  });
+});
+
+describe('with a database that goes silent and then comes back', () => {
+  const logs = new LogCapture();
+  const proxy = new PgProxy();
+  let own: TestDatabase;
+  let app: RunningApp;
+
+  beforeAll(async () => {
+    own = await createTestDatabase();
+    await proxy.start();
+    app = await startApp(
+      integrationConfig({
+        DATABASE_NAME: own.name,
+        DATABASE_PORT: String(proxy.port),
+        ...queues.env,
+      }),
+      { logs, gaugeReadTimeoutMs: READ_TIMEOUT_MS },
+    );
+  });
+
+  afterAll(async () => {
+    try {
+      await app?.close();
+    } finally {
+      try {
+        await proxy.stop();
+      } finally {
+        await own?.drop();
+      }
+    }
+  });
+
+  it('reads the database again right after it is back, not after the 20 s query timeout', async () => {
+    expect(postgresUp(await scrape(app))).toBe(1);
+
+    // Connections open and new ones get no answer: the read in flight hangs past the limit.
+    proxy.freeze();
+    const silent = [await scrape(app), await scrape(app)];
+    for (const scraped of silent) {
+      expectAnswered(scraped);
+      expectDatabaseLeftOut(scraped);
+    }
+
+    // Back, as after a failover: the connections open now stay dead, new ones reach the database.
+    proxy.blackholeOpen();
+    proxy.thaw();
+    const back = await pollUntil(
+      'the database gauges back in the scrape',
+      async () => {
+        const scraped = await scrape(app);
+        return postgresUp(scraped) === 1 ? scraped : undefined;
+      },
+      // A few read time limits, far below the 20 s query timeout of the request pool.
+      { timeoutMs: 2_000, intervalMs: 20 },
+    );
+
+    expectAnswered(back);
+    expect(sampleValue(back.families, 'outbox_pending_messages')).toBe(0);
+    expectReadFailures(logs, 'postgres', 2);
+    // The sessions of the dropped connections leave; the gauges keep one.
+    await pollUntil(
+      'one session of the gauges',
+      async () => ((await metricsSessions(own)) === 1 ? true : undefined),
+      { timeoutMs: 2_000, intervalMs: 20 },
+    );
   });
 });

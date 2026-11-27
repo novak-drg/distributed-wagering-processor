@@ -171,6 +171,24 @@ describe('PrometheusMetrics histograms', () => {
     });
   });
 
+  it('ignores a negative value, which would lower the sum, and keeps 0', () => {
+    const metrics = new PrometheusMetrics();
+
+    metrics.observe('wallet_lock_wait_seconds', -1);
+    metrics.observe('outbox_publish_lag_seconds', -0.001);
+
+    expect(metrics.snapshot().histograms).toEqual({});
+    metrics.observe('wallet_lock_wait_seconds', 0);
+    metrics.observe('wallet_lock_wait_seconds', 0.25);
+    expect(metrics.snapshot().histograms).toEqual({
+      wallet_lock_wait_seconds: { count: 2, sum: 0.25 },
+    });
+    const [sample] =
+      metrics.families().find((family) => family.name === 'wallet_lock_wait_seconds')?.samples ??
+      [];
+    expect(sample && 'counts' in sample ? sample.counts[0] : undefined).toBe(1);
+  });
+
   it('keeps a fixed state per series, whatever the number of observations', () => {
     const metrics = new PrometheusMetrics();
     metrics.observe('wallet_lock_wait_seconds', 0.01);

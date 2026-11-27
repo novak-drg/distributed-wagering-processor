@@ -68,11 +68,24 @@ export class MetricsScrape {
     }
   }
 
+  /** Resolves once no read is in flight; each one settles soon after its time limit. */
+  async settled(): Promise<void> {
+    while (this.pending.size > 0) {
+      await Promise.allSettled([...this.pending.values()]);
+    }
+  }
+
   /** Starts a read and keeps it as the one in flight until it settles. */
   private start(source: GaugeSource): Promise<readonly GaugeReading[]> {
-    const signal = AbortSignal.timeout(this.timeoutMs);
+    const controller = new AbortController();
+    // The reason a source rejects with, so the log names the time limit whichever fires first.
+    const timer = setTimeout(
+      () => controller.abort(new GaugeReadTimeoutError(`no answer within ${this.timeoutMs}ms`)),
+      this.timeoutMs,
+    );
     // Called inside an async function, so a source that throws instead of rejecting is a rejection.
-    const reading = (async () => source.read(signal))().finally(() => {
+    const reading = (async () => source.read(controller.signal))().finally(() => {
+      clearTimeout(timer);
       if (this.pending.get(source.source) === reading) {
         this.pending.delete(source.source);
       }

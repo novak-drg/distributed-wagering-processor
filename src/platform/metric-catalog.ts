@@ -79,7 +79,7 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
 
 export const HISTOGRAMS: Readonly<Record<HistogramName, HistogramDefinition>> = {
   wager_transaction_processing_seconds: {
-    help: `Duration of the apply use case, from its start to its outcome. ${PER_INSTANCE}`,
+    help: `Duration of each run of the apply use case past validation, from its start to its outcome or its failure, a lock or statement timeout included. ${PER_INSTANCE}`,
     labels: [],
     buckets: LATENCY_BUCKETS_SECONDS,
   },

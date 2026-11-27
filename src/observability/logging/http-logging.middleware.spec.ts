@@ -120,6 +120,18 @@ describe('HttpLoggingMiddleware', () => {
       }),
     ]);
   });
+
+  it('logs the metrics scrape with a trailing slash at debug too', () => {
+    const { lines, middleware } = setup();
+    const { res } = fakeResponse();
+
+    middleware.use(fakeRequest('/metrics/?name=x'), res, () => {});
+    res.emit('finish');
+
+    expect(lines).toEqual([
+      expect.objectContaining({ level: 'debug', path: '/metrics/', statusCode: 200 }),
+    ]);
+  });
 });
 
 describe('requestLogLevel', () => {
@@ -128,7 +140,11 @@ describe('requestLogLevel', () => {
     ['/health/live', 'debug'],
     ['/health', 'debug'],
     ['/metrics', 'debug'],
+    ['/metrics/', 'debug'],
+    ['/metrics?name=x', 'debug'],
+    ['/metrics/?name=x', 'debug'],
     ['/metrics/x', 'info'],
+    ['/metrics//', 'info'],
     ['/metricsx', 'info'],
     ['/wallets', 'info'],
     ['/', 'info'],

@@ -372,7 +372,11 @@ describe('collisions the wallet lock makes unreachable become a transient failur
     expect(error).toMatchObject({ reason: 'SERIALIZATION_FAILURE', code: 'REVERSAL' });
     expect(await tablesSnapshot(db)).toEqual(before);
     expect(blind.logger.lines).toEqual([]);
-    expect(blind.metrics.snapshot()).toEqual({ counters: {}, histograms: {} });
+    // No outcome is counted; the run is still timed.
+    const { counters, histograms } = blind.metrics.snapshot();
+    expect(counters).toEqual({});
+    expect(Object.keys(histograms)).toEqual(['wager_transaction_processing_seconds']);
+    expect(histograms.wager_transaction_processing_seconds).toHaveLength(1);
   });
 
   it('a wallet guard that matches no row (ConcurrentModificationError)', async () => {
