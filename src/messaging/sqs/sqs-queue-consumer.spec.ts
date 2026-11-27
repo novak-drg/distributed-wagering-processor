@@ -12,10 +12,11 @@ import {
 import { getCorrelationId } from '../../observability/logging/request-context.ts';
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import type { CounterName, HistogramName, MetricLabels, Metrics } from '../../shared/metrics.ts';
-import type {
-  Disposition,
-  QueueMessage,
-  QueueMessageHandler,
+import {
+  DEAD_LETTER_DETAIL_MAX_LENGTH,
+  type Disposition,
+  type QueueMessage,
+  type QueueMessageHandler,
 } from '../application/queue-message.ts';
 import { QueueUrls } from './queue-urls.ts';
 import {
@@ -541,6 +542,28 @@ describe('SqsQueueConsumer', () => {
       reason: 'RETRIES_EXHAUSTED',
       detail: 'LOCK_TIMEOUT',
     });
+  });
+
+  it('cuts the detail of a retry it dead-letters at the limit, in the log line as in the attribute', async () => {
+    const detail = 'x'.repeat(DEAD_LETTER_DETAIL_MAX_LENGTH);
+    const { sqs, logger, consumer, stop } = setup(
+      { A1: { action: 'RETRY', reason: 'LOCK_TIMEOUT', detail } },
+      { maxReceiveCount: 5 },
+    );
+    sqs.push(sqsMessage('A1', 'A', 5));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    const [line] = logger.withMessage('queue message handled');
+    expect(line?.fields).toMatchObject({ disposition: 'DEAD_LETTER', reason: 'RETRIES_EXHAUSTED' });
+    // "LOCK_TIMEOUT: " and the detail would be 1038 characters.
+    const logged = String(line?.fields.detail);
+    expect(logged).toHaveLength(DEAD_LETTER_DETAIL_MAX_LENGTH);
+    expect(logged).toBe(`LOCK_TIMEOUT: ${detail}`.slice(0, DEAD_LETTER_DETAIL_MAX_LENGTH));
+    const [sent] = sqs.of('SendMessage').map((call) => call.input);
+    expect(sent?.MessageAttributes.deadLetterDetail.StringValue).toBe(logged);
   });
 
   it('backs off a message whose dead letter could not be sent and releases the rest of its group', async () => {

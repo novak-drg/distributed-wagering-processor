@@ -85,18 +85,20 @@ describe('a dead letter that cannot be sent', () => {
 
     consumer.start();
     try {
-      await pollUntil('two failed dead letters of the poison message', async () =>
-        harness.counter('queue_message_retries_total', { reason: 'DEAD_LETTER_SEND_FAILED' }) >= 2
-          ? true
-          : undefined,
-      );
+      // The retry is counted before its visibility change is sent, so the wait is on the calls.
+      const backoffs = await pollUntil('two backoffs of the poison message', async () => {
+        const seconds = proxy
+          .callsOf('ChangeMessageVisibility')
+          .map((call) => Number(call.input.VisibilityTimeout))
+          .filter((value) => value > 0);
+        return seconds.length >= 2 ? seconds : undefined;
+      });
 
       // Each failed send backed the message off by its receive count: 1 s, then 2 s.
-      const backoffs = proxy
-        .callsOf('ChangeMessageVisibility')
-        .map((call) => Number(call.input.VisibilityTimeout))
-        .filter((seconds) => seconds > 0);
       expect(backoffs.slice(0, 2)).toEqual([1, 2]);
+      expect(
+        harness.counter('queue_message_retries_total', { reason: 'DEAD_LETTER_SEND_FAILED' }),
+      ).toBeGreaterThanOrEqual(2);
       expect(
         handlingsOf(poisonId)
           .map((handling) => handling.receiveCount)

@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import type { OutboxRepository } from '../../messaging/domain/outbox-repository.ts';
-import type { ApplicationLogger } from '../../shared/application-logger.ts';
+import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import { PersistenceError, TransientFailureError } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { CounterName, HistogramName, MetricLabels, Metrics } from '../../shared/metrics.ts';
 import { Money } from '../../shared/money.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
+import { Wallet } from '../../wallet/domain/wallet.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
@@ -212,6 +213,67 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
       'pending reference resolution failed:tx-2:RECOVER',
     ]);
     expect(metrics.recorded).toEqual([]);
+  });
+
+  it('returns a pass in which every due transaction was skipped, without PendingReferencesStalledError', async () => {
+    const due = [waiting('tx-1'), waiting('tx-2')];
+    // Another instance retried both before this one got the wallet lock: no longer due on re-read.
+    const rereadOf = (id: string): WagerTransaction => {
+      const tx = waiting(id);
+      tx.scheduleReferenceRetry(NOW);
+      return tx;
+    };
+    const { wallet } = Wallet.open({
+      id: '0192f291-27dd-7d3f-8071-5f8685deef37',
+      playerId: 'player-1',
+      initialBalance: Money.zero('BRL'),
+      at: NOW,
+    });
+    const lines: string[] = [];
+    const keep =
+      (level: string) =>
+      (fields: LogFields, message: string): void => {
+        lines.push(`${level}:${message}:${String(fields.transactionId)}:${String(fields.outcome)}`);
+      };
+    const logger: ApplicationLogger = {
+      debug: keep('debug'),
+      info: keep('info'),
+      warn: keep('warn'),
+      error: keep('error'),
+    };
+    const metrics = new RecordingMetrics();
+    const calls: string[] = [];
+    const useCase = new RetryPendingReferencesUseCase(
+      { run: (work) => work() },
+      { lockById: async () => wallet } as unknown as WalletRepository,
+      {
+        findDuePendingReferences: async () => due,
+        findById: async (id: string) => rereadOf(id),
+      } as unknown as WagerTransactionRepository,
+      untouchable<OutboxRepository>('outbox', calls),
+      { now: () => new Date(NOW) },
+      { next: () => 'correlation-1' },
+      metrics,
+      logger,
+      { maxAttempts: 10, batchSize: 2 },
+    );
+
+    const report = await useCase.runOnce();
+
+    expect(report).toEqual({
+      examined: 2,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 0,
+      failed: 0,
+      skipped: 2,
+    });
+    expect(lines).toEqual([
+      'debug:pending reference handled:tx-1:SKIPPED',
+      'debug:pending reference handled:tx-2:SKIPPED',
+    ]);
+    expect(metrics.recorded).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it('throws any other failure of the read as it is, without counting it', async () => {
