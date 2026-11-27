@@ -673,7 +673,7 @@ describe('DuplicateTransactionError', () => {
       await expectDuplicate(store(second), 'REVERSAL');
 
       expect(await isStored(second.id)).toBe(false);
-      expect(await repository.hasProcessedReversal(bet.id)).toBe(true);
+      expect(await repository.findReversalState(bet.id)).toBe('STANDING');
     },
   );
 
@@ -760,34 +760,79 @@ describe('DuplicateTransactionError', () => {
   });
 });
 
-describe('hasProcessedReversal', () => {
-  it('is false while the BET has no reversal', async () => {
+describe('findReversalState', () => {
+  /** A BET of 10.00 over 100.00 and its PROCESSED REFUND, which brings the wallet back to 100.00. */
+  async function refundedBet(): Promise<{ bet: WagerTransaction; refund: WagerTransaction }> {
+    const bet = await storedBet(await newOwner());
+    const refund = processed(reversalOf(bet, WagerTransactionKind.Refund), bet, '100.00');
+    await store(refund);
+    return { bet, refund };
+  }
+
+  it('is NONE while the BET has no reversal', async () => {
     const bet = await storedBet(await newOwner());
 
-    expect(await repository.hasProcessedReversal(bet.id)).toBe(false);
+    expect(await repository.findReversalState(bet.id)).toBe('NONE');
   });
 
-  it('is false while its reversals are only REJECTED or PENDING_REFERENCE', async () => {
+  it('is NONE while its reversals are only REJECTED or PENDING_REFERENCE', async () => {
     const bet = await storedBet(await newOwner());
     const rejected = reversalOf(bet, WagerTransactionKind.Rollback);
     rejected.reject(FailureCode.ReferenceAmountMismatch, brl('90.00'), DECIDED_AT);
     const waiting = pendingReference(reversalOf(bet, WagerTransactionKind.Refund));
     await store(rejected, waiting);
 
-    expect(await repository.hasProcessedReversal(bet.id)).toBe(false);
+    expect(await repository.findReversalState(bet.id)).toBe('NONE');
   });
 
   it.each([WagerTransactionKind.Refund, WagerTransactionKind.Rollback] as const)(
-    'is true once a %s of the BET is PROCESSED',
+    'is STANDING once a %s of the BET is PROCESSED',
     async (kind) => {
       const bet = await storedBet(await newOwner());
       await store(processed(reversalOf(bet, kind), bet, '100.00'));
 
-      expect(await repository.hasProcessedReversal(bet.id)).toBe(true);
+      expect(await repository.findReversalState(bet.id)).toBe('STANDING');
     },
   );
 
-  it('is false for a PROCESSED WIN that references the same BET', async () => {
+  it('is UNDONE once a PROCESSED ROLLBACK points at the PROCESSED REFUND of the BET', async () => {
+    const { bet, refund } = await refundedBet();
+    await store(processed(reversalOf(refund, WagerTransactionKind.Rollback), refund, '90.00'));
+
+    expect(await repository.findReversalState(bet.id)).toBe('UNDONE');
+    // The ROLLBACK is the reversal of the REFUND, and nothing can undo a ROLLBACK.
+    expect(await repository.findReversalState(refund.id)).toBe('STANDING');
+  });
+
+  it('stays STANDING while the ROLLBACK of the REFUND is only REJECTED or PENDING_REFERENCE', async () => {
+    const { bet, refund } = await refundedBet();
+    const rejected = reversalOf(refund, WagerTransactionKind.Rollback);
+    rejected.reject(FailureCode.ReversalInsufficientFunds, brl('100.00'), DECIDED_AT);
+    const waiting = pendingReference(reversalOf(refund, WagerTransactionKind.Rollback));
+    await store(rejected, waiting);
+
+    expect(await repository.findReversalState(bet.id)).toBe('STANDING');
+    expect(await repository.findReversalState(refund.id)).toBe('NONE');
+  });
+
+  it('is STANDING for a WIN its PROCESSED ROLLBACK reversed, and NONE for its BET', async () => {
+    const owner = await newOwner();
+    const bet = await storedBet(owner);
+    const win = processed(
+      newTransaction(owner, WagerTransactionKind.Win, {
+        referenceExternalTransactionId: bet.externalTransactionId,
+      }),
+      bet,
+      '100.00',
+    );
+    await store(win);
+    await store(processed(reversalOf(win, WagerTransactionKind.Rollback), win, '90.00'));
+
+    expect(await repository.findReversalState(win.id)).toBe('STANDING');
+    expect(await repository.findReversalState(bet.id)).toBe('NONE');
+  });
+
+  it('is NONE for a PROCESSED WIN that references the same BET', async () => {
     const owner = await newOwner();
     const bet = await storedBet(owner);
     const win = newTransaction(owner, WagerTransactionKind.Win, {
@@ -795,34 +840,38 @@ describe('hasProcessedReversal', () => {
     });
     await store(processed(win, bet, '100.00'));
 
-    expect(await repository.hasProcessedReversal(bet.id)).toBe(false);
+    expect(await repository.findReversalState(bet.id)).toBe('NONE');
   });
 
-  it('is false for an id that was never stored', async () => {
-    expect(await repository.hasProcessedReversal(newId())).toBe(false);
+  it('is NONE for an id that was never stored', async () => {
+    expect(await repository.findReversalState(newId())).toBe('NONE');
   });
 
-  // A malformed id reaching the uuid column would fail with 22P02; false proves no query ran.
+  // A malformed id reaching the uuid column would fail with 22P02; NONE proves no query ran.
   it.each(['not-a-uuid', '', '1234', '0192f298345e7e38af88e43f851a819d'])(
-    'is false for the malformed id %p',
+    'is NONE for the malformed id %p',
     async (id) => {
-      expect(await repository.hasProcessedReversal(id)).toBe(false);
+      expect(await repository.findReversalState(id)).toBe('NONE');
     },
   );
 
-  it('sees a reversal written earlier in the same transaction', async () => {
+  it('sees a reversal and the ROLLBACK that undoes it written earlier in the same transaction', async () => {
     const bet = await storedBet(await newOwner());
     const refund = processed(reversalOf(bet, WagerTransactionKind.Refund), bet, '100.00');
+    const rollback = processed(reversalOf(refund, WagerTransactionKind.Rollback), refund, '90.00');
 
     const seen = await db.runner.run(async () => {
-      const before = await repository.hasProcessedReversal(bet.id);
+      const before = await repository.findReversalState(bet.id);
       await repository.insert(refund);
-      const after = await repository.hasProcessedReversal(bet.id);
       await moveFor(refund);
-      return [before, after];
+      const reversed = await repository.findReversalState(bet.id);
+      await repository.insert(rollback);
+      await moveFor(rollback);
+      const undone = await repository.findReversalState(bet.id);
+      return [before, reversed, undone];
     });
 
-    expect(seen).toEqual([false, true]);
+    expect(seen).toEqual(['NONE', 'STANDING', 'UNDONE']);
   });
 });
 

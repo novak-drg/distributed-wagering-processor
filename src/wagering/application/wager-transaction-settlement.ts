@@ -89,18 +89,16 @@ export class WagerTransactionSettlement {
         tx.providerId,
         tx.referenceExternalTransactionId,
       );
-      // For every transaction with a reference: a reversed bet can no longer be settled either.
-      const alreadyReversed =
-        reference === undefined
-          ? false
-          : await this.transactions.hasProcessedReversal(reference.id);
+      // For every transaction with a reference: a bet whose reversal stands cannot be settled either.
+      const reversal =
+        reference === undefined ? 'NONE' : await this.transactions.findReversalState(reference.id);
       // Only a REFUND or ROLLBACK of a BET is judged by them. Read under the wallet lock the caller
       // holds, so a WIN or LOSS of the same BET is either committed already or decided after this.
       const settlements =
         reference?.kind === WagerTransactionKind.Bet && tx.requiresReference()
           ? await this.transactions.findUnreversedSettlements(reference.id)
           : NO_SETTLEMENTS;
-      const decision = evaluateReference(tx, reference, { alreadyReversed, settlements });
+      const decision = evaluateReference(tx, reference, { reversal, settlements });
       if (decision.outcome === 'REJECT') {
         tx.reject(decision.failureCode, wallet.balance, now);
         return DECIDED;

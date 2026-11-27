@@ -360,7 +360,7 @@ describe('collisions the wallet lock makes unreachable become a transient failur
     // A lookup that misses the first reversal, so only the partial unique index can stop this one.
     const real = new MikroOrmWagerTransactionRepository(db.runner);
     const blind = createHarness(db, {
-      transactions: { ...bound(real), hasProcessedReversal: async () => false },
+      transactions: { ...bound(real), findReversalState: async () => 'NONE' },
     });
     const before = await tablesSnapshot(db);
 

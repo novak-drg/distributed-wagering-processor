@@ -6,6 +6,7 @@ import {
   NO_SETTLEMENTS,
   type ReferenceDecision,
   type ReferenceFacts,
+  type ReversalState,
 } from './reference-policy.ts';
 import {
   type CreateWagerTransactionProps,
@@ -20,11 +21,12 @@ const T0 = new Date('2026-11-26T12:00:00.000Z');
 const ACCEPT: ReferenceDecision = { outcome: 'ACCEPT' };
 const WAIT: ReferenceDecision = { outcome: 'WAIT' };
 
-const NONE: ReferenceFacts = { alreadyReversed: false, settlements: NO_SETTLEMENTS };
-const REVERSED: ReferenceFacts = { alreadyReversed: true, settlements: NO_SETTLEMENTS };
-const WON: ReferenceFacts = { alreadyReversed: false, settlements: { win: true, loss: false } };
-const LOST: ReferenceFacts = { alreadyReversed: false, settlements: { win: false, loss: true } };
-const BOTH: ReferenceFacts = { alreadyReversed: false, settlements: { win: true, loss: true } };
+const NONE: ReferenceFacts = { reversal: 'NONE', settlements: NO_SETTLEMENTS };
+const REVERSED: ReferenceFacts = { reversal: 'STANDING', settlements: NO_SETTLEMENTS };
+const UNDONE: ReferenceFacts = { reversal: 'UNDONE', settlements: NO_SETTLEMENTS };
+const WON: ReferenceFacts = { reversal: 'NONE', settlements: { win: true, loss: false } };
+const LOST: ReferenceFacts = { reversal: 'NONE', settlements: { win: false, loss: true } };
+const BOTH: ReferenceFacts = { reversal: 'NONE', settlements: { win: true, loss: true } };
 
 function rejected(failureCode: FailureCode): ReferenceDecision {
   return { outcome: 'REJECT', failureCode };
@@ -292,7 +294,7 @@ describe('evaluateReference of a settled BET', () => {
     (kind) => {
       expect(
         evaluateReference(request(kind), stored(WagerTransactionKind.Bet), {
-          alreadyReversed: true,
+          reversal: 'STANDING',
           settlements: { win: true, loss: true },
         }),
       ).toEqual(rejected(FailureCode.ReferenceAlreadyReversed));
@@ -313,6 +315,114 @@ describe('evaluateReference of a settled BET', () => {
     });
 
     expect(evaluateReference(request(kind), reference, WON)).toEqual(WAIT);
+  });
+});
+
+describe('evaluateReference of a BET by the state of its reversal', () => {
+  const SETTLEMENTS = [WagerTransactionKind.Win, WagerTransactionKind.Loss];
+  const ALREADY_REVERSED = rejected(FailureCode.ReferenceAlreadyReversed);
+  const expected: Record<ReversalState, Record<string, ReferenceDecision>> = {
+    NONE: {
+      [WagerTransactionKind.Win]: ACCEPT,
+      [WagerTransactionKind.Loss]: ACCEPT,
+      [WagerTransactionKind.Refund]: ACCEPT,
+      [WagerTransactionKind.Rollback]: ACCEPT,
+    },
+    STANDING: {
+      [WagerTransactionKind.Win]: ALREADY_REVERSED,
+      [WagerTransactionKind.Loss]: ALREADY_REVERSED,
+      [WagerTransactionKind.Refund]: ALREADY_REVERSED,
+      [WagerTransactionKind.Rollback]: ALREADY_REVERSED,
+    },
+    UNDONE: {
+      [WagerTransactionKind.Win]: ACCEPT,
+      [WagerTransactionKind.Loss]: ACCEPT,
+      [WagerTransactionKind.Refund]: ALREADY_REVERSED,
+      [WagerTransactionKind.Rollback]: ALREADY_REVERSED,
+    },
+  };
+  const matrix = (Object.keys(expected) as ReversalState[]).flatMap((reversal) =>
+    REFERENCING_KINDS.map((kind) => {
+      const decision = expected[reversal][kind];
+      if (decision === undefined) {
+        throw new Error(`no expected decision for a ${kind} over a ${reversal} reversal`);
+      }
+      const label = decision.outcome === 'ACCEPT' ? 'ACCEPT' : 'REFERENCE_ALREADY_REVERSED';
+      return [kind, reversal, label, decision] as const;
+    }),
+  );
+
+  it.each(matrix)('a %s of a BET whose reversal is %s: %s', (kind, reversal, _label, decision) => {
+    const facts: ReferenceFacts = { reversal, settlements: NO_SETTLEMENTS };
+
+    expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), facts)).toEqual(
+      decision,
+    );
+  });
+
+  it('covers every reversal state and every kind that takes a reference', () => {
+    expect(matrix).toHaveLength(3 * REFERENCING_KINDS.length);
+  });
+
+  it.each(SETTLEMENTS)(
+    'a %s of a BET whose undone REFUND was followed by a WIN is still accepted',
+    (kind) => {
+      const facts: ReferenceFacts = { reversal: 'UNDONE', settlements: { win: true, loss: false } };
+
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), facts)).toEqual(
+        ACCEPT,
+      );
+    },
+  );
+
+  it.each(REVERSALS)(
+    'a %s of a BET whose undone REFUND was followed by a WIN is REFERENCE_ALREADY_REVERSED, not SETTLED',
+    (kind) => {
+      const facts: ReferenceFacts = { reversal: 'UNDONE', settlements: { win: true, loss: true } };
+
+      expect(evaluateReference(request(kind), stored(WagerTransactionKind.Bet), facts)).toEqual(
+        ALREADY_REVERSED,
+      );
+    },
+  );
+
+  it.each(REFERENCING_KINDS)(
+    'a %s waits while the BET is not terminal, even with an undone reversal',
+    (kind) => {
+      const reference = stored(WagerTransactionKind.Bet, {
+        status: WagerTransactionStatus.PendingReference,
+      });
+
+      expect(evaluateReference(request(kind), reference, UNDONE)).toEqual(WAIT);
+    },
+  );
+
+  it.each(SETTLEMENTS)(
+    'a %s over a mismatched BET with an undone reversal is a REFERENCE_MISMATCH',
+    (kind) => {
+      const reference = stored(WagerTransactionKind.Bet, { playerId: 'player-2' });
+
+      expect(evaluateReference(request(kind), reference, UNDONE)).toEqual(
+        rejected(FailureCode.ReferenceMismatch),
+      );
+    },
+  );
+
+  it.each(SETTLEMENTS)(
+    'a %s over a REFUND it may not reference is a REFERENCE_KIND_NOT_ALLOWED, whatever the reversal',
+    (kind) => {
+      expect(
+        evaluateReference(request(kind), stored(WagerTransactionKind.Refund), REVERSED),
+      ).toEqual(rejected(FailureCode.ReferenceKindNotAllowed));
+    },
+  );
+
+  it('a ROLLBACK of a REFUND a ROLLBACK already undid is REFERENCE_ALREADY_REVERSED', () => {
+    const tx = request(WagerTransactionKind.Rollback);
+
+    expect(evaluateReference(tx, stored(WagerTransactionKind.Refund), REVERSED)).toEqual(
+      ALREADY_REVERSED,
+    );
   });
 });
 
