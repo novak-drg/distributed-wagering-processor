@@ -2,7 +2,7 @@
 
 Processador distribuído de apostas (wagering), construído para o desafio técnico de Backend da Jungle Gaming. O enunciado completo está em [`docs/CHALLENGE.md`](docs/CHALLENGE.md).
 
-Hoje o repositório contém a fundação (aplicação NestJS com configuração validada, logs estruturados, health checks, migrations reversíveis, criação das filas SQS, Docker Compose e CI) e o modelo de domínio, coberto por testes de unidade. Ainda não há persistência, API de transações, consumidor da fila nem worker de outbox.
+Hoje o repositório contém a fundação (aplicação NestJS com configuração validada, logs estruturados, health checks, migrations reversíveis, criação das filas SQS, Docker Compose e CI), o modelo de domínio, coberto por testes de unidade, e a camada de persistência (schema do PostgreSQL, repositórios e estratégia transacional), coberta por testes de integração. Ainda não há casos de uso, API de transações, consumidor da fila nem worker de outbox.
 
 As decisões técnicas, as alternativas descartadas e as limitações estão em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -71,7 +71,7 @@ bun install --frozen-lockfile
 bun run test
 ```
 
-Eles cobrem a configuração, os health checks e o modelo de domínio (`Money`, `Wallet`, ledger, transações, política de referência, hash do payload, eventos, inbox e outbox), além do `src/architecture.spec.ts`, que confere as fronteiras de import do domínio.
+Eles cobrem a configuração, os health checks e o modelo de domínio (`Money`, `Wallet`, ledger, transações, política de referência, hash do payload, eventos, inbox e outbox), os mappers e as funções de apoio da persistência, além do `src/architecture.spec.ts`, que confere as fronteiras de import do domínio, da persistência e de `src/database`.
 
 Integração, contra PostgreSQL e SQS reais em containers:
 
@@ -82,7 +82,7 @@ bun run setup
 bun run test:integration
 ```
 
-Os testes de integração usam as portas publicadas do Compose (`POSTGRES_HOST_PORT` e `SQS_HOST_PORT`, se definidas). Os testes do emulador SQS criam filas temporárias com nome único e as removem ao final.
+Os testes de integração usam as portas publicadas do Compose (`POSTGRES_HOST_PORT` e `SQS_HOST_PORT`, se definidas). Os testes do emulador SQS criam filas temporárias com nome único e as removem ao final. Os de persistência criam um banco próprio para cada arquivo de teste (`wagering_test_...`), aplicam as migrations nele e o apagam no fim, então o usuário do banco precisa poder criar bancos (o do Compose pode) e o banco `wagering` não é alterado por eles.
 
 ## Variáveis de ambiente
 
@@ -114,14 +114,17 @@ src/
   main.ts                    bootstrap da aplicação
   app.module.ts
   config/                    schema zod das variáveis de ambiente e módulo de configuração
-  database/                  configuração do MikroORM, módulo e CLI de migrations
+  database/                  configuração do MikroORM, módulo, executor de transações, erros de persistência e CLI de migrations
   messaging/sqs/             cliente SQS, módulo e criação idempotente das filas
-  messaging/domain/          InboxMessage e OutboxMessage
-  shared/                    Money, erros de domínio, backoff, JSON canônico, envelope de eventos, portas Clock e IdGenerator
-  wallet/domain/             Wallet, lançamento do ledger e evento WalletBalanceChanged
-  wagering/domain/           WagerTransaction, política de referência, códigos de falha e eventos
+  messaging/domain/          InboxMessage, OutboxMessage e as portas dos repositórios de inbox e outbox
+  messaging/infrastructure/  registros, mappers e repositórios MikroORM da inbox e da outbox
+  shared/                    Money, erros de domínio, backoff, JSON canônico, envelope de eventos, portas Clock, IdGenerator e TransactionRunner
+  wallet/domain/             Wallet, lançamento do ledger, evento WalletBalanceChanged e as portas WalletRepository e LedgerReader
+  wallet/infrastructure/     registros, mappers, repositório e leitor do ledger (MikroORM)
+  wagering/domain/           WagerTransaction, política de referência, códigos de falha, eventos e a porta WagerTransactionRepository
+  wagering/infrastructure/   registro, mapper e repositório de transações (MikroORM)
   wagering/application/      cálculo do hash do payload
-  architecture.spec.ts       confere as fronteiras de import das pastas de domínio
+  architecture.spec.ts       confere as fronteiras de import das pastas de domínio, de persistência e de database
   observability/
     logging/                 pino, adaptador de logger do Nest, correlation id, middleware HTTP
     health/                  endpoints /health/live e /health/ready

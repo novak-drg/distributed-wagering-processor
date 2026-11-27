@@ -1,0 +1,313 @@
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { Money } from '../../../src/shared/money.ts';
+import type { LedgerSummary } from '../../../src/wallet/domain/ledger-reader.ts';
+import type { Wallet } from '../../../src/wallet/domain/wallet.ts';
+import type { WalletLedgerEntry } from '../../../src/wallet/domain/wallet-ledger-entry.ts';
+import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
+import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
+import {
+  ledgerEntryFromRow,
+  ledgerEntryToRow,
+} from '../../../src/wallet/infrastructure/persistence/wallet-ledger-entry.mapper.ts';
+import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import {
+  insertTransaction,
+  newId,
+  type OpenedWalletFixture,
+  openEmptyWallet,
+  openWallet,
+  walletBalances,
+} from '../support/fixtures.ts';
+
+let db: TestDatabase;
+let wallets: MikroOrmWalletRepository;
+let ledger: MikroOrmLedgerReader;
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+  wallets = new MikroOrmWalletRepository(db.runner);
+  ledger = new MikroOrmLedgerReader(db.runner);
+});
+
+afterAll(async () => {
+  await db?.drop();
+});
+
+type MovementKind = 'BET' | 'WIN';
+
+async function lockOrFail(id: string): Promise<Wallet> {
+  const wallet = await wallets.lockById(id);
+  if (wallet === undefined) {
+    throw new Error('the wallet to lock does not exist');
+  }
+  return wallet;
+}
+
+/** Moves `wallet` inside the current run, after inserting the PROCESSED transaction it needs. */
+async function move(
+  wallet: Wallet,
+  kind: MovementKind,
+  amount: string,
+  at: Date = new Date(),
+): Promise<WalletLedgerEntry> {
+  const money = Money.from({ amount, currency: wallet.currency });
+  const transactionId = newId();
+  const movement = { money, transactionId, entryId: newId(), at };
+  const entry = kind === 'BET' ? wallet.debit(movement) : wallet.credit(movement);
+  await insertTransaction(
+    db,
+    {
+      id: transactionId,
+      walletId: wallet.id,
+      playerId: wallet.playerId,
+      kind,
+      status: 'PROCESSED',
+      amount: money.toJSON().amount,
+      currency: wallet.currency,
+      observedBalanceAmount: entry.balanceAfter.toJSON().amount,
+      createdAt: at,
+      processedAt: at,
+    },
+    db.runner.transactionalEntityManager(),
+  );
+  await wallets.applyMovement(wallet, entry);
+  return entry;
+}
+
+/** Applies the movements in one committed run and returns their entries. */
+function applyAll(
+  walletId: string,
+  movements: ReadonlyArray<[MovementKind, string]>,
+): Promise<WalletLedgerEntry[]> {
+  return db.runner.run(async () => {
+    const wallet = await lockOrFail(walletId);
+    const entries: WalletLedgerEntry[] = [];
+    for (const [kind, amount] of movements) {
+      entries.push(await move(wallet, kind, amount));
+    }
+    return entries;
+  });
+}
+
+function openingEntryOf(fixture: OpenedWalletFixture): WalletLedgerEntry {
+  if (fixture.openingEntry === undefined) {
+    throw new Error('the fixture wallet has no opening entry');
+  }
+  return ledgerEntryFromRow(fixture.openingEntry);
+}
+
+const rows = (entries: readonly WalletLedgerEntry[]) => entries.map(ledgerEntryToRow);
+const versions = (entries: readonly WalletLedgerEntry[]) => entries.map((e) => e.walletVersion);
+
+function summaryOf(summary: LedgerSummary) {
+  return {
+    entryCount: summary.entryCount,
+    totalCredits: summary.totalCredits.toJSON(),
+    totalDebits: summary.totalDebits.toJSON(),
+  };
+}
+
+async function expectConsistent(walletId: string): Promise<void> {
+  const balances = await walletBalances(db, walletId);
+  expect(balances.stored).toBe(balances.reconstructed);
+}
+
+describe('MikroOrmLedgerReader.listEntries', () => {
+  let walletId: string;
+  let expected: WalletLedgerEntry[];
+
+  beforeAll(async () => {
+    const fixture = await openWallet(db, {
+      balance: '100.00',
+      at: new Date('2026-11-26T07:08:09.123Z'),
+    });
+    walletId = fixture.wallet.id;
+    const moved = await applyAll(walletId, [
+      ['WIN', '10.00'],
+      ['BET', '30.00'],
+      ['WIN', '5.00'],
+      ['BET', '15.00'],
+    ]);
+    expected = [openingEntryOf(fixture), ...moved];
+    // Another wallet's entries must never leak into this one's pages.
+    const other = await openWallet(db, { balance: '7.00' });
+    await applyAll(other.wallet.id, [['BET', '1.00']]);
+  });
+
+  it('returns every field of every entry, in ascending walletVersion', async () => {
+    const entries = await ledger.listEntries(walletId, { limit: 100 });
+
+    expect(rows(entries)).toEqual(rows(expected));
+    expect(versions(entries)).toEqual([1, 2, 3, 4, 5]);
+    expect(entries[0]?.createdAt.toISOString()).toBe('2026-11-26T07:08:09.123Z');
+    await expectConsistent(walletId);
+  });
+
+  it('pages strictly after afterWalletVersion, ending with an empty page', async () => {
+    const first = await ledger.listEntries(walletId, { limit: 2 });
+    const second = await ledger.listEntries(walletId, { afterWalletVersion: 2, limit: 2 });
+    const third = await ledger.listEntries(walletId, { afterWalletVersion: 4, limit: 2 });
+    const end = await ledger.listEntries(walletId, { afterWalletVersion: 5, limit: 2 });
+
+    expect(versions(first)).toEqual([1, 2]);
+    expect(versions(second)).toEqual([3, 4]);
+    expect(versions(third)).toEqual([5]);
+    expect(end).toEqual([]);
+    expect(rows([...first, ...second, ...third])).toEqual(rows(expected));
+  });
+
+  it('treats afterWalletVersion 0 as the start', async () => {
+    const page = await ledger.listEntries(walletId, { afterWalletVersion: 0, limit: 3 });
+
+    expect(versions(page)).toEqual([1, 2, 3]);
+  });
+
+  it('returns the same page on every call', async () => {
+    const page = { afterWalletVersion: 1, limit: 3 };
+
+    const first = await ledger.listEntries(walletId, page);
+    const again = await ledger.listEntries(walletId, page);
+
+    expect(rows(again)).toEqual(rows(first));
+    expect(versions(first)).toEqual([2, 3, 4]);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    'refuses the limit %p with RangeError',
+    async (limit) => {
+      await expect(ledger.listEntries(walletId, { limit })).rejects.toBeInstanceOf(RangeError);
+    },
+  );
+
+  it.each([-1, 2.5, Number.NaN])(
+    'refuses the afterWalletVersion %p with RangeError',
+    async (afterWalletVersion) => {
+      await expect(
+        ledger.listEntries(walletId, { afterWalletVersion, limit: 10 }),
+      ).rejects.toBeInstanceOf(RangeError);
+    },
+  );
+
+  it('returns an empty list for a wallet without entries and for an unknown id', async () => {
+    const { wallet } = await openEmptyWallet(db);
+
+    expect(await ledger.listEntries(wallet.id, { limit: 10 })).toEqual([]);
+    expect(await ledger.listEntries(newId(), { limit: 10 })).toEqual([]);
+  });
+
+  it.each(['not-a-uuid', '', "' OR 1=1 --"])(
+    'returns an empty list for the malformed id %p without querying',
+    async (id) => {
+      // A query would fail with 22P02 and abort the transaction; the follow-up SELECT proves none ran.
+      const entries = await db.runner.run(async () => {
+        const found = await ledger.listEntries(id, { limit: 10 });
+        await db.runner.transactionalEntityManager().execute('SELECT 1');
+        return found;
+      });
+
+      expect(entries).toEqual([]);
+    },
+  );
+});
+
+describe('MikroOrmLedgerReader.summarize', () => {
+  it('reports zero entries and both totals as 0.00 for a wallet without entries', async () => {
+    const { wallet } = await openEmptyWallet(db);
+
+    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+      entryCount: 0,
+      totalCredits: { amount: '0.00', currency: 'BRL' },
+      totalDebits: { amount: '0.00', currency: 'BRL' },
+    });
+  });
+
+  it('sums credits only', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await applyAll(wallet.id, [
+      ['WIN', '25.50'],
+      ['WIN', '0.01'],
+    ]);
+
+    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+      entryCount: 3,
+      totalCredits: { amount: '125.51', currency: 'BRL' },
+      totalDebits: { amount: '0.00', currency: 'BRL' },
+    });
+    await expectConsistent(wallet.id);
+  });
+
+  it('sums credits and debits apart, and their difference is the stored balance', async () => {
+    const { wallet } = await openWallet(db, { balance: '100.00' });
+    await applyAll(wallet.id, [
+      ['BET', '30.00'],
+      ['WIN', '12.34'],
+      ['BET', '0.34'],
+    ]);
+
+    const summary = await ledger.summarize(wallet.id, 'BRL');
+
+    expect(summaryOf(summary)).toEqual({
+      entryCount: 4,
+      totalCredits: { amount: '112.34', currency: 'BRL' },
+      totalDebits: { amount: '30.34', currency: 'BRL' },
+    });
+    const { stored } = await walletBalances(db, wallet.id);
+    expect(summary.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(stored);
+    expect(stored).toBe('82.00');
+    await expectConsistent(wallet.id);
+  });
+
+  it('builds the totals in the currency it receives', async () => {
+    const { wallet } = await openWallet(db, { balance: '3.00', currency: 'USD' });
+
+    const summary = await ledger.summarize(wallet.id, 'USD');
+
+    expect(summary.totalCredits.equals(Money.from({ amount: '3.00', currency: 'USD' }))).toBe(true);
+    expect(summary.totalDebits.equals(Money.zero('USD'))).toBe(true);
+  });
+
+  it.each(['not-a-uuid', '', "' OR 1=1 --"])(
+    'reports zero for the malformed id %p without querying',
+    async (id) => {
+      const summary = await db.runner.run(async () => {
+        const found = await ledger.summarize(id, 'BRL');
+        await db.runner.transactionalEntityManager().execute('SELECT 1');
+        return found;
+      });
+
+      expect(summaryOf(summary)).toEqual({
+        entryCount: 0,
+        totalCredits: { amount: '0.00', currency: 'BRL' },
+        totalDebits: { amount: '0.00', currency: 'BRL' },
+      });
+    },
+  );
+
+  it('reports zero for an unknown id', async () => {
+    expect((await ledger.summarize(newId(), 'BRL')).entryCount).toBe(0);
+  });
+});
+
+describe('MikroOrmLedgerReader inside a run', () => {
+  it('sees the entries written earlier in the same transaction', async () => {
+    const { wallet: opened } = await openWallet(db, { balance: '50.00' });
+
+    const seen = await db.runner.run(async () => {
+      const wallet = await lockOrFail(opened.id);
+      await move(wallet, 'BET', '20.00');
+      const entries = await ledger.listEntries(opened.id, { limit: 10 });
+      const summary = await ledger.summarize(opened.id, 'BRL');
+      return { versions: versions(entries), summary: summaryOf(summary) };
+    });
+
+    expect(seen).toEqual({
+      versions: [1, 2],
+      summary: {
+        entryCount: 2,
+        totalCredits: { amount: '50.00', currency: 'BRL' },
+        totalDebits: { amount: '20.00', currency: 'BRL' },
+      },
+    });
+    await expectConsistent(opened.id);
+  });
+});
