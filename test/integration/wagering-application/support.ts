@@ -39,7 +39,7 @@ export function brl(amount: string): Money {
 // ---- ports ---------------------------------------------------------------------------------
 
 export interface LogLine {
-  level: 'info' | 'warn' | 'error';
+  level: 'debug' | 'info' | 'warn' | 'error';
   fields: LogFields;
   message: string;
 }
@@ -47,6 +47,10 @@ export interface LogLine {
 /** Keeps every line in memory, in order. */
 export class CapturingLogger implements ApplicationLogger {
   readonly lines: LogLine[] = [];
+
+  debug(fields: LogFields, message: string): void {
+    this.lines.push({ level: 'debug', fields, message });
+  }
 
   info(fields: LogFields, message: string): void {
     this.lines.push({ level: 'info', fields, message });

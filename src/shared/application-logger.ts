@@ -5,6 +5,7 @@ export type LogFields = Readonly<Record<string, unknown>>;
  * keys. The correlationId is added by the implementation, not passed here.
  */
 export interface ApplicationLogger {
+  debug(fields: LogFields, message: string): void;
   info(fields: LogFields, message: string): void;
   warn(fields: LogFields, message: string): void;
   error(fields: LogFields, message: string): void;

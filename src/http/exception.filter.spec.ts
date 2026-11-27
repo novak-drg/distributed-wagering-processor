@@ -481,6 +481,35 @@ describe('toErrorResponse', () => {
     expect(toErrorResponse(SECRET).log).toEqual({ errorName: 'string' });
   });
 
+  it.each([
+    [
+      'a transient failure',
+      new TransientFailureError('LOCK_TIMEOUT', '55P03'),
+      { errorName: 'TransientFailureError', code: '55P03', reason: 'LOCK_TIMEOUT' },
+    ],
+    [
+      'a persistence error',
+      new PersistenceError({
+        code: '23514',
+        constraint: 'wallets_balance_check',
+        table: 'wallets',
+      }),
+      { errorName: 'PersistenceError', code: '23514', constraint: 'wallets_balance_check' },
+    ],
+    [
+      'a domain error',
+      new InsufficientFundsError(SECRET),
+      { errorName: 'InsufficientFundsError', code: 'INSUFFICIENT_FUNDS' },
+    ],
+    ['an unknown error', new Error(SECRET), { errorName: 'Error' }],
+  ])('logs exactly the safe fields of %s, with its stack frames', (_label, error, expected) => {
+    const { stack, ...fields } = toErrorResponse(error).log ?? {};
+
+    expect(fields).toEqual(expected);
+    expect(typeof stack).toBe('string');
+    expect(JSON.stringify(fields)).not.toContain(SECRET);
+  });
+
   it('treats a framework exception it does not know as an unexpected error', () => {
     const { result, log } = toErrorResponse(new BadRequestException(SECRET));
     expect(result.status).toBe(500);
