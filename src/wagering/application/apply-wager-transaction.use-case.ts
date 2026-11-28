@@ -228,9 +228,8 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
 
   /**
    * The SQL transaction once the wallet has a free slot, or what recover makes of the error once it
-   * rolled back. A request from the API that would wait in line first looks its key up in a short
-   * transaction of its own, so a request already decided still answers without waiting. A queue
-   * delivery waits in line directly: its inbox row must be the first write of the transaction.
+   * rolled back. A run that would wait in line first reads, in a short transaction of its own, the
+   * answer it may already have, so a request already decided still answers without waiting.
    */
   private async run(
     tx: WagerTransaction,
@@ -238,12 +237,10 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     delivery: InboxMessage | undefined,
   ): Promise<ApplyWagerTransactionOutcome> {
     try {
-      if (delivery === undefined && !this.admission.hasFreeSlot(tx.walletId)) {
-        const decided = await this.runner.run(() =>
-          this.transactions.findByIdempotencyKey(tx.idempotencyKey),
-        );
+      if (!this.admission.hasFreeSlot(tx.walletId)) {
+        const decided = await this.decidedBeforeLine(tx, delivery);
         if (decided !== undefined) {
-          return await this.underSameKey(decided, tx, delivery, this.clock.now());
+          return decided;
         }
       }
       return await this.admission.run(tx.walletId, () =>
@@ -252,6 +249,37 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     } catch (error) {
       return await this.recover(error, tx);
     }
+  }
+
+  /**
+   * What a run answers without joining the line, read without writing: from the API, the stored
+   * transaction under its key; from the queue, its inbox row when it holds another payload or is
+   * processed. Each answer is final: a stored transaction keeps its key and payload hash, an inbox
+   * row its payload hash, and a processed row never changes. Undefined when the run still has to be
+   * decided in line, where a queue delivery's inbox row stays the first write of its transaction.
+   */
+  private async decidedBeforeLine(
+    tx: WagerTransaction,
+    delivery: InboxMessage | undefined,
+  ): Promise<ApplyWagerTransactionOutcome | undefined> {
+    if (delivery === undefined) {
+      const stored = await this.runner.run(() =>
+        this.transactions.findByIdempotencyKey(tx.idempotencyKey),
+      );
+      return stored === undefined
+        ? undefined
+        : await this.underSameKey(stored, tx, delivery, this.clock.now());
+    }
+    const stored = await this.runner.run(() =>
+      this.inbox.find(delivery.consumerName, delivery.messageId),
+    );
+    if (stored === undefined) {
+      return undefined;
+    }
+    if (stored.payloadHash !== delivery.payloadHash) {
+      return MESSAGE_ID_CONFLICT;
+    }
+    return stored.isProcessed() ? DUPLICATE_DELIVERY : undefined;
   }
 
   /** The body of the SQL transaction, in the statement order the schema demands. */

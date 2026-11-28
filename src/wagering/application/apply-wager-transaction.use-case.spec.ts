@@ -643,13 +643,14 @@ describe('ApplyWagerTransactionUseCase and the wallet admission', () => {
 
   /**
    * One slot per wallet, held by a first request whose lockById waits until release() is called.
-   * The key lookups find `found.byKey`, set by the test once the slot is held.
+   * The key lookups find `found.byKey` and the inbox lookups `found.inboxRow`, set by the test once
+   * the slot is held.
    */
   async function slotHeld(waitTimeoutMs = 60_000) {
     const calls: string[] = [];
     const observed: [HistogramName, number][] = [];
     const lines: LoggedLine[] = [];
-    const found: { byKey?: WagerTransaction } = {};
+    const found: { byKey?: WagerTransaction; inboxRow?: InboxMessage } = {};
     let held: () => void = () => {};
     const holding = new Promise<void>((resolve) => {
       held = resolve;
@@ -678,7 +679,8 @@ describe('ApplyWagerTransactionUseCase and the wallet admission', () => {
         findByProviderAndExternalId: async () => undefined,
       }),
       inbox: stub<InboxRepository>('inbox', calls, {
-        insertIfAbsent: async () => true,
+        insertIfAbsent: async () => found.inboxRow === undefined,
+        find: async () => found.inboxRow,
         markProcessed: async () => {},
       }),
       admission: { slotsPerWallet: 1, waitTimeoutMs },
@@ -733,21 +735,82 @@ describe('ApplyWagerTransactionUseCase and the wallet admission', () => {
     expect(waits[0]?.[1]).toBeGreaterThanOrEqual(0);
   });
 
-  it('puts a queue delivery in line directly, so its inbox row is the first write of its transaction', async () => {
-    const held = await slotHeld();
+  /** The inbox row of message-1 for `cmd`, as an earlier delivery left it. */
+  function inboxRowOf(
+    cmd: SubmitWagerTransactionCommand,
+    row: { payloadHash?: string; processed: boolean },
+  ): InboxMessage {
+    return InboxMessage.rehydrate({
+      messageId: 'message-1',
+      consumerName: 'wager-transactions-consumer',
+      payloadHash: row.payloadHash ?? computePayloadHash(cmd),
+      receivedAt: NOW,
+      ...(row.processed ? { processedAt: NOW } : {}),
+    });
+  }
 
-    const delivery = held.subject.execute(command(), QUEUE);
-    await until(() => held.calls.includes('metrics.increment:wallet_lock_contentions_total'));
+  it.each([
+    [
+      'processed',
+      { processed: true },
+      { type: 'DUPLICATE_DELIVERY' } as const,
+      ['metrics.increment:duplicate_deliveries_total'],
+    ],
+    [
+      'holding another payload',
+      { payloadHash: 'f'.repeat(64), processed: false },
+      { type: 'MESSAGE_ID_CONFLICT' } as const,
+      [],
+    ],
+  ])(
+    'answers a queue delivery whose inbox row is %s from a read of its own, without joining the line',
+    async (_label, row, expected, counted) => {
+      const cmd = command();
+      const held = await slotHeld();
+      held.found.inboxRow = inboxRowOf(cmd, row);
 
-    expect(held.calls.slice(held.start)).toEqual([
-      'metrics.increment:wallet_lock_contentions_total',
-    ]);
-    held.release();
-    await held.first;
-    await delivery;
-    const afterLine = held.calls.slice(held.calls.indexOf('runner.run', held.start));
-    expect(afterLine.slice(0, 2)).toEqual(['runner.run', 'inbox.insertIfAbsent']);
-  });
+      const outcome = await held.subject.execute(cmd, QUEUE);
+
+      expect(outcome).toEqual(expected);
+      expect(held.calls.slice(held.start)).toEqual([
+        'runner.run',
+        'inbox.find',
+        ...counted,
+        'logger.info',
+        'metrics.observe',
+      ]);
+      expect(held.observed.filter(([name]) => name === 'wallet_lock_wait_seconds')).toEqual([]);
+      held.release();
+      await held.first;
+    },
+  );
+
+  it.each([
+    ['no inbox row', undefined],
+    ['an inbox row not processed', { processed: false }],
+  ])(
+    'lets a queue delivery with %s wait in line, where its inbox row is the first write of its transaction',
+    async (_label, row) => {
+      const cmd = command();
+      const held = await slotHeld();
+      held.found.inboxRow = row === undefined ? undefined : inboxRowOf(cmd, row);
+
+      const delivery = held.subject.execute(cmd, QUEUE);
+      await until(() => held.calls.includes('metrics.increment:wallet_lock_contentions_total'));
+
+      expect(held.calls.slice(held.start)).toEqual([
+        'runner.run',
+        'inbox.find',
+        'metrics.increment:wallet_lock_contentions_total',
+      ]);
+      held.release();
+      await held.first;
+      expect(await delivery).toEqual({ type: 'WALLET_NOT_FOUND' });
+      const lineRead = held.calls.indexOf('runner.run', held.start);
+      const afterLine = held.calls.slice(held.calls.indexOf('runner.run', lineRead + 1));
+      expect(afterLine.slice(0, 2)).toEqual(['runner.run', 'inbox.insertIfAbsent']);
+    },
+  );
 
   it('fails a request that waited in line past the timeout as LOCK_TIMEOUT, through the failure path of a lock timeout', async () => {
     const held = await slotHeld(20);
