@@ -11,6 +11,7 @@ import {
 import { newId, openWallet } from '../integration/support/fixtures.ts';
 import { markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
+import type { HeldCall } from '../integration/support/proxies.ts';
 import { type WagerMessage, wagerMessage } from '../integration/support/wager-messages.ts';
 import { waitForWaitersFrom } from './support/database-sessions.ts';
 import { expectFinalConsistency } from './support/final-consistency.ts';
@@ -36,6 +37,8 @@ const EXIT_TIMEOUT_MS = 20_000;
 const EXIT_INTERVAL_MS = 25;
 /** The long polls open at the SIGTERM (up to 5 s each), well within the drain (10 s). */
 const POLLS_END_TIMEOUT_MS = 8_000;
+/** Once the lock is released, the first message commits and sends its ack in milliseconds. */
+const ACK_HELD_TIMEOUT_MS = 5_000;
 /** The stop_grace_period of the compose services: past it, the container gets a SIGKILL. */
 const STOP_GRACE_PERIOD_MS = 45_000;
 /** The 5 s lock timeout of the instances, with room for a slow machine. */
@@ -135,8 +138,9 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
 
     beforeAll(async () => {
       // The 30 s visibility of the application's queue. With the 5 s default, the message waiting
-      // up to the 5 s lock timeout outlives its visibility, and the long poll of another loop of
-      // the same instance receives it again while it is still being handled.
+      // up to the 5 s lock timeout, or with its ack held until the long polls end, outlives its
+      // visibility, and the long poll of another loop of the same instance receives it again
+      // while it is still being handled.
       env = await createProcessEnv({ visibilityTimeoutSeconds: 30 });
     });
 
@@ -198,6 +202,32 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       const instance = await env.start('instance-1');
       await waitForWaitersFrom(env.db, holder.pid, ['instance-1']);
       return instance;
+    }
+
+    /**
+     * Holds the first ack of `instance` on the file's queue at its proxy, before the broker sees
+     * it. The returned function resolves with the held call once the ack came.
+     */
+    function holdFirstAck(instance: Instance): () => Promise<HeldCall> {
+      const proxy = env.proxies.get(instance.name);
+      if (proxy === undefined) {
+        throw new Error(`no proxy in front of ${instance.name}`);
+      }
+      let held: HeldCall | undefined;
+      void proxy
+        .hold({
+          action: 'DeleteMessage',
+          when: 'before-forward',
+          queueName: env.queues.names.queue,
+        })
+        .held.then((call) => {
+          held = call;
+        });
+      return () =>
+        pollUntil(`${instance.name}: its first ack held`, async () => held, {
+          timeoutMs: ACK_HELD_TIMEOUT_MS,
+          intervalMs: EXIT_INTERVAL_MS,
+        });
     }
 
     async function exitWithin(instance: Instance, exit: Promise<number>): Promise<number> {
@@ -323,6 +353,11 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       groups.push(group);
       const [m1, m2, m3] = group.messages as [WagerMessage, WagerMessage, WagerMessage];
       const first = await firstWaitingOnTheLock();
+      // The other loops' long polls (up to 5 s) began with the wait for the lock (5 s lock timeout),
+      // so the lock is released without waiting for them. What waits for them is the ack of the
+      // first message, which alone makes the message behind it receivable: the proxy holds it,
+      // before the broker sees it, until no receive is open.
+      const ackHeld = holdFirstAck(first);
 
       const signalledAt = performance.now();
       const exit = first.terminate();
@@ -334,6 +369,12 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         status: 503,
         readiness: 'shutting_down',
       });
+      // The shutdown began with the first message still waiting: let it finish within the drain.
+      await releaseLock();
+      // Wall clock, as the times of the instance's log.
+      const releasedAt = Date.now();
+      const ack = await ackHeld();
+      const ackHeldAt = performance.now();
       // The other loops' long polls end without starting again. Once none is open, nothing of this
       // instance takes the message behind the first when the first is acked.
       await pollUntil(
@@ -341,8 +382,8 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         async () => (receivesOpen(first.name) === 0 ? true : undefined),
         { timeoutMs: POLLS_END_TIMEOUT_MS, intervalMs: EXIT_INTERVAL_MS },
       );
-      // The shutdown began with the first message still waiting: let it finish within the drain.
-      await releaseLock();
+      ack.release();
+      const ackHeldMs = performance.now() - ackHeldAt;
       const code = await exitWithin(first, exit);
       const stop = { code, tookMs: performance.now() - signalledAt };
 
@@ -366,6 +407,10 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       expect(handledAt).toBeLessThan(consumerStoppedAt);
       // The two others were never received: they wait on the queue, visible.
       expect(await env.queues.counts('queue')).toEqual({ visible: 2, notVisible: 0 });
+      // From the start of the handling (its line's time minus its duration) to the release.
+      const handled = first.logs[handledAt];
+      const lockWaitMs =
+        releasedAt - (Date.parse(String(handled?.time)) - Number(handled?.durationMs));
 
       await env.waitForCallsOfDeadInstances();
       const second = await env.start('instance-2');
@@ -373,7 +418,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       await expectGroupAppliedOnce(group);
       await expectConsistent(groups);
       console.info(
-        `graceful shutdown, message finished: SIGTERM to readiness 503 in ${Math.round(notReadyMs)} ms, to exit in ${Math.round(stop.tookMs)} ms`,
+        `graceful shutdown, message finished: SIGTERM to readiness 503 in ${Math.round(notReadyMs)} ms, lock released ${Math.round(lockWaitMs)} ms into the handling, ack held ${Math.round(ackHeldMs)} ms until no receive was open, to exit in ${Math.round(stop.tookMs)} ms`,
       );
     });
 
@@ -454,6 +499,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
           async () => (health.answers.length >= HEALTH_ANSWERS_BEFORE_SIGNAL ? true : undefined),
           { timeoutMs: CONNECTION_END_TIMEOUT_MS, intervalMs: EXIT_INTERVAL_MS },
         );
+        const sentAt = performance.now();
         const answer = betConnection.request('POST', '/wagering/transactions', {
           json: {
             providerId: PROVIDER,
@@ -474,6 +520,8 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         // The HTTP server closes right after the workers stop, with the bet still waiting.
         await first.waitForLog('workers stopped', (line) => line.msg === 'workers stopped');
         await releaseLock();
+        // No shorter than the bet's wait for the lock, which its 5 s lock timeout would end.
+        const lockWaitMs = performance.now() - sentAt;
         const bet = await answer;
         // A pool reuses the connection of the bet for its next requests, while it stays open.
         const afterBet = askReadiness(betConnection, stopClients.signal);
@@ -528,7 +576,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         await env.start('instance-2');
         await expectConsistent(groups);
         console.info(
-          `graceful shutdown, HTTP bet in progress with keep-alive clients: SIGTERM to exit in ${Math.round(tookMs)} ms, ${health.answers.length} readiness answers`,
+          `graceful shutdown, HTTP bet in progress with keep-alive clients: lock released ${Math.round(lockWaitMs)} ms after the bet was sent, SIGTERM to exit in ${Math.round(tookMs)} ms, ${health.answers.length} readiness answers`,
         );
       } finally {
         stopClients.abort();
