@@ -2,13 +2,11 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
 import { loadConfig } from './config/env.schema.ts';
-import { installEscapedErrorHandlers } from './observability/logging/escaped-error.ts';
 import {
-  type AppLogger,
-  createLogger,
-  drainLogs,
-  flushLogs,
-} from './observability/logging/logger.ts';
+  ESCAPED_ERROR_MESSAGE,
+  installEscapedErrorHandlers,
+} from './observability/logging/escaped-error.ts';
+import { type AppLogger, createLogger, flushLogs } from './observability/logging/logger.ts';
 import { NestLogger } from './observability/logging/nest-logger.ts';
 import { logStartupFailure } from './observability/logging/startup-failure.ts';
 import { startTracing } from './observability/tracing/tracing.ts';
@@ -23,13 +21,12 @@ let logger: AppLogger | undefined;
 // An error nothing caught leaves through the safe fields, not in the runtime's own format, which
 // may carry the text of a driver error. Before the logger exists (no valid configuration yet) the
 // line is the one of a failed start.
-installEscapedErrorHandlers(process, {
-  logger: () => logger,
-  fallback: logStartupFailure,
-  flush: flushLogs,
-  drain: drainLogs,
-  exit: (code) => process.exit(code),
-});
+installEscapedErrorHandlers(
+  process,
+  (error, fields) =>
+    logger === undefined ? logStartupFailure(error) : logger.fatal(fields, ESCAPED_ERROR_MESSAGE),
+  (code) => process.exit(code),
+);
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig(process.env);
