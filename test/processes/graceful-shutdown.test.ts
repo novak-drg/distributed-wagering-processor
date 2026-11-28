@@ -1,17 +1,29 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
-import { CURRENCY, holdWalletLocks, type LockHolder } from '../integration/api/support.ts';
-import { openWallet } from '../integration/support/fixtures.ts';
+import {
+  CURRENCY,
+  GAME,
+  holdWalletLocks,
+  IDEMPOTENCY_KEY,
+  type LockHolder,
+  PROVIDER,
+  ROUND,
+} from '../integration/api/support.ts';
+import { newId, openWallet } from '../integration/support/fixtures.ts';
+import { markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
 import { type WagerMessage, wagerMessage } from '../integration/support/wager-messages.ts';
 import { waitForWaitersFrom } from './support/database-sessions.ts';
 import { expectFinalConsistency } from './support/final-consistency.ts';
 import { type Instance, killAllInstances, SIGNALS_ARE_DELIVERED } from './support/instances.ts';
+import { KeepAliveConnection } from './support/keep-alive-connection.ts';
 import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
 
 // A real SIGTERM to an instance whose consumer holds three messages of one group, the first of
 // them waiting for a wallet lock the test holds: the instance finishes or retries the message in
 // progress, gives the rest of the group back, stops its workers before the application closes, and
-// the next instance applies each message once.
+// the next instance applies each message once. And a SIGTERM while an HTTP bet waits for a lock and
+// keep-alive clients keep reusing their connections: the bet gets its answer, the server ends
+// those connections, and the process exits.
 
 setDefaultTimeout(120_000);
 
@@ -28,6 +40,16 @@ const STOP_GRACE_PERIOD_MS = 30_000;
 const RETRY_TIMEOUT_MS = 15_000;
 /** A redelivery after a retry waits for the 1 s backoff of the message in front. */
 const HANDLED_TIMEOUT_MS = 20_000;
+/** 100.00 minus the HTTP bet. */
+const BALANCE_AFTER_HTTP_BET = '90.00';
+/** The long poll in progress (up to 5 s) ends before the first receive that fails. */
+const RECEIVE_FAILED_TIMEOUT_MS = 15_000;
+const RECEIVE_FAILED_INTERVAL_MS = 25;
+/** How often a keep-alive client asks for readiness, as a load balancer's health check does. */
+const READINESS_INTERVAL_MS = 150;
+const HEALTH_ANSWERS_BEFORE_SIGNAL = 3;
+/** Time for the server to end a connection after its last answer. */
+const CONNECTION_END_TIMEOUT_MS = 5_000;
 
 const SHUTDOWN_LINES = new Set([
   'workers stopping',
@@ -45,6 +67,60 @@ interface Stop {
   readonly code: number;
   /** From the signal to the exit of the process. */
   readonly tookMs: number;
+}
+
+interface HttpBet {
+  readonly walletId: string;
+  readonly externalTransactionId: string;
+}
+
+/** One readiness answer seen by a keep-alive client. */
+interface ReadinessAnswer {
+  readonly status: number;
+  readonly readiness: unknown;
+  readonly connection: string | undefined;
+}
+
+interface ReadinessChecks {
+  /** The answers so far, in order. */
+  readonly answers: readonly ReadinessAnswer[];
+  /** Resolves once the checks ended: the connection ended or the checks were stopped. */
+  readonly done: Promise<void>;
+}
+
+/**
+ * Asks for readiness on `connection` every READINESS_INTERVAL_MS until the connection ends or
+ * `stop` is aborted.
+ */
+function askReadiness(connection: KeepAliveConnection, stop: AbortSignal): ReadinessChecks {
+  const answers: ReadinessAnswer[] = [];
+  const done = (async () => {
+    while (!connection.closed && !stop.aborted) {
+      try {
+        const response = await connection.request('GET', '/health/ready');
+        answers.push({
+          status: response.status,
+          readiness: response.body.status,
+          connection: response.headers.connection,
+        });
+      } catch {
+        // The server ended the connection before answering.
+        return;
+      }
+      // The pause of a health check between two requests; it orders nothing.
+      await Bun.sleep(READINESS_INTERVAL_MS);
+    }
+  })();
+  return { answers, done };
+}
+
+/** Resolves true once the connection ended, false if it is still open after `timeoutMs`. */
+async function endsWithin(connection: KeepAliveConnection, timeoutMs: number): Promise<boolean> {
+  return pollUntil(
+    'the keep-alive connection ended',
+    async () => (connection.closed ? true : undefined),
+    { timeoutMs, intervalMs: EXIT_INTERVAL_MS },
+  ).catch(() => false);
 }
 
 // Measured on Windows: Bun's kill('SIGTERM') ends the child at once, without running any handler,
@@ -201,15 +277,25 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       const messages = groups.flatMap((group) => group.messages);
       await expectFinalConsistency(env, {
         appliedMessageIds: messages.map((message) => message.messageId),
-        transactions: messages.map((message) => ({
-          providerId: message.data.providerId,
-          externalTransactionId: message.data.externalTransactionId,
-        })),
-        balances: Object.fromEntries(groups.map((group) => [group.walletId, EXPECTED_BALANCE])),
+        transactions: [
+          ...messages.map((message) => ({
+            providerId: message.data.providerId,
+            externalTransactionId: message.data.externalTransactionId,
+          })),
+          ...httpBets.map((bet) => ({
+            providerId: PROVIDER,
+            externalTransactionId: bet.externalTransactionId,
+          })),
+        ],
+        balances: {
+          ...Object.fromEntries(groups.map((group) => [group.walletId, EXPECTED_BALANCE])),
+          ...Object.fromEntries(httpBets.map((bet) => [bet.walletId, BALANCE_AFTER_HTTP_BET])),
+        },
       });
     }
 
     const groups: Group[] = [];
+    const httpBets: HttpBet[] = [];
 
     it('finishes the message in progress, gives the rest of its group back, and the next instance applies each once', async () => {
       await noInstanceRunning();
@@ -304,6 +390,124 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       console.info(
         `graceful shutdown, message retried: SIGTERM to exit in ${Math.round(stop.tookMs)} ms`,
       );
+    });
+
+    it('answers the HTTP bet in progress, ends the keep-alive connections clients keep reusing, and exits with 0', async () => {
+      await noInstanceRunning();
+      const { wallet } = await openWallet(env.db, { balance: OPENING_BALANCE });
+      const first = await env.start('instance-1');
+      // From here on its receives fail at once: the consumer waits between attempts instead of in a
+      // long poll (up to 5 s), so it stops at once and the HTTP server closes while the bet still
+      // waits for the lock (5 s lock timeout).
+      const proxy = env.proxies.get(first.name);
+      if (proxy === undefined) {
+        throw new Error(`no proxy in front of ${first.name}`);
+      }
+      proxy.set('ReceiveMessage', 'fail');
+      await pollUntil(
+        `${first.name}: a receive failed`,
+        async () =>
+          proxy.callsOf('ReceiveMessage').some((call) => call.mode === 'fail') ? true : undefined,
+        { timeoutMs: RECEIVE_FAILED_TIMEOUT_MS, intervalMs: RECEIVE_FAILED_INTERVAL_MS },
+      );
+
+      const holder = await holdWalletLocks(env.db.orm, [wallet.id]);
+      lock = holder;
+      const externalTransactionId = `ext-${newId()}`;
+      const key = `${PROVIDER}:${externalTransactionId}`;
+      markSensitiveText(key);
+      const betConnection = await KeepAliveConnection.open(first.baseUrl);
+      const healthConnection = await KeepAliveConnection.open(first.baseUrl);
+      const stopClients = new AbortController();
+      try {
+        const health = askReadiness(healthConnection, stopClients.signal);
+        // Before the signal the health check already reuses its connection, as a load balancer's.
+        await pollUntil(
+          `the health check answered ${HEALTH_ANSWERS_BEFORE_SIGNAL} times on its connection`,
+          async () => (health.answers.length >= HEALTH_ANSWERS_BEFORE_SIGNAL ? true : undefined),
+          { timeoutMs: CONNECTION_END_TIMEOUT_MS, intervalMs: EXIT_INTERVAL_MS },
+        );
+        const answer = betConnection.request('POST', '/wagering/transactions', {
+          json: {
+            providerId: PROVIDER,
+            externalTransactionId,
+            playerId: wallet.playerId,
+            walletId: wallet.id,
+            roundId: ROUND,
+            gameId: GAME,
+            kind: 'BET',
+            money: STAKE,
+          },
+          headers: { [IDEMPOTENCY_KEY]: key },
+        });
+        await waitForWaitersFrom(env.db, holder.pid, [first.name]);
+
+        const signalledAt = performance.now();
+        const exit = first.terminate();
+        // The HTTP server closes right after the workers stop, with the bet still waiting.
+        await first.waitForLog('workers stopped', (line) => line.msg === 'workers stopped');
+        await releaseLock();
+        const bet = await answer;
+        // A pool reuses the connection of the bet for its next requests, while it stays open.
+        const afterBet = askReadiness(betConnection, stopClients.signal);
+        const code = await exitWithin(first, exit);
+        const tookMs = performance.now() - signalledAt;
+
+        expect(code).toBe(0);
+        expect(tookMs).toBeLessThan(STOP_GRACE_PERIOD_MS);
+        // The bet got its normal answer, told to close its connection.
+        expect(bet).toMatchObject({
+          status: 200,
+          headers: { connection: 'close' },
+          body: { status: 'PROCESSED', idempotentReplay: false },
+        });
+        // The server ended both connections: nothing more was answered on the bet's one, and the
+        // health check saw only readiness answers until its connection ended.
+        expect(await endsWithin(betConnection, CONNECTION_END_TIMEOUT_MS)).toBe(true);
+        expect(await endsWithin(healthConnection, CONNECTION_END_TIMEOUT_MS)).toBe(true);
+        expect({
+          bet: betConnection.endedByServer,
+          health: healthConnection.endedByServer,
+        }).toEqual({ bet: true, health: true });
+        await Promise.all([afterBet.done, health.done]);
+        expect(afterBet.answers).toEqual([]);
+        expect(health.answers.length).toBeGreaterThanOrEqual(HEALTH_ANSWERS_BEFORE_SIGNAL);
+        expect(
+          health.answers.filter(
+            (seen) =>
+              !(seen.status === 200 && seen.readiness === 'ok') &&
+              !(seen.status === 503 && seen.readiness === 'shutting_down'),
+          ),
+        ).toEqual([]);
+
+        // The HTTP server closed after the workers stopped and before the last hook, in time.
+        const messages = first.logs.map((line) => line.msg);
+        const stopped = messages.indexOf('workers stopped');
+        const closing = messages.indexOf('http server closing');
+        const hook = messages.indexOf('shutdown hook executed');
+        expect(stopped).toBeGreaterThanOrEqual(0);
+        expect(closing).toBeGreaterThan(stopped);
+        expect(hook).toBeGreaterThan(closing);
+        expect(
+          Number(first.withMessage('http server closing')[0]?.requestsInProgress),
+        ).toBeGreaterThanOrEqual(1);
+        expect(first.withMessage('http server drain timed out')).toEqual([]);
+        expect(first.withMessage('shutdown hook executed')[0]?.signal).toBe('SIGTERM');
+        expect(first.stderr()).toBe('');
+        expect(first.rawStdout).toEqual([]);
+
+        httpBets.push({ walletId: wallet.id, externalTransactionId });
+        await env.waitForCallsOfDeadInstances();
+        await env.start('instance-2');
+        await expectConsistent(groups);
+        console.info(
+          `graceful shutdown, HTTP bet in progress with keep-alive clients: SIGTERM to exit in ${Math.round(tookMs)} ms, ${health.answers.length} readiness answers`,
+        );
+      } finally {
+        stopClients.abort();
+        betConnection.destroy();
+        healthConnection.destroy();
+      }
     });
   },
 );
