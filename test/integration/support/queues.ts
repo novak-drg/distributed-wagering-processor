@@ -20,7 +20,10 @@ import { integrationConfig } from './env.ts';
 export type TestQueueRole = 'queue' | 'dlq' | 'events';
 
 export interface TestQueuesOptions {
-  /** maxReceiveCount of the redrive policy, and SQS_MAX_RECEIVE_COUNT in `env`. Defaults to 5. */
+  /**
+   * SQS_MAX_RECEIVE_COUNT in `env`, the consumer's limit; the redrive policy of the wager queue gets
+   * redriveMaxReceiveCount of it. Defaults to 5.
+   */
   readonly maxReceiveCount?: number;
   /**
    * VisibilityTimeout of the wager queue and its DLQ, set after the bootstrap gave them the

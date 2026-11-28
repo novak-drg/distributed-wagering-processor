@@ -51,25 +51,34 @@ describe('bootstrapQueues', () => {
     }
   });
 
-  it('redrives the wager queue to its DLQ after maxReceiveCount receives, and nothing else', async () => {
+  it('redrives the wager queue to its DLQ after twice the consumer limit of receives, and nothing else', async () => {
     const dlqArn = (await attributesOf(queues.urls.dlq)).QueueArn;
     const policy = JSON.parse((await attributesOf(queues.urls.queue)).RedrivePolicy ?? '{}');
 
-    expect(policy).toEqual({ deadLetterTargetArn: dlqArn, maxReceiveCount: MAX_RECEIVE_COUNT });
+    // The consumer dead-letters at MAX_RECEIVE_COUNT with a reason; the broker only well past it.
+    expect(policy).toEqual({ deadLetterTargetArn: dlqArn, maxReceiveCount: 2 * MAX_RECEIVE_COUNT });
     expect(await attributesOf(queues.urls.dlq)).not.toContainKey('RedrivePolicy');
     expect(await attributesOf(queues.urls.events)).not.toContainKey('RedrivePolicy');
   });
 
-  it('converges the queues on a second run instead of failing', async () => {
+  it('converges the queues on a second run instead of failing, and a repeated run changes nothing', async () => {
     const logger = createLogger({ logLevel: 'silent', serviceName: 'test' });
     const config = integrationConfig({ ...queues.env, SQS_MAX_RECEIVE_COUNT: '7' });
+    const before = await attributesOf(queues.urls.queue);
 
     const again = await bootstrapQueues(client, config, logger);
 
     expect(again.events.url).toBe(queues.urls.events);
     const policy = JSON.parse((await attributesOf(queues.urls.queue)).RedrivePolicy ?? '{}');
-    expect(policy.maxReceiveCount).toBe(7);
-    await bootstrapQueues(client, integrationConfig(queues.env), logger);
+    expect(policy.maxReceiveCount).toBe(14);
+    for (let run = 0; run < 2; run += 1) {
+      await bootstrapQueues(client, integrationConfig(queues.env), logger);
+      const after = await attributesOf(queues.urls.queue);
+      expect(JSON.parse(after.RedrivePolicy ?? '{}')).toEqual(
+        JSON.parse(before.RedrivePolicy ?? '{}'),
+      );
+      expect(after.VisibilityTimeout).toBe(before.VisibilityTimeout);
+    }
   });
 
   it('refuses an events queue name without .fifo before any call', async () => {
