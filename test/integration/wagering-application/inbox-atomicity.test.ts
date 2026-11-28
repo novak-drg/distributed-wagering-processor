@@ -349,7 +349,8 @@ describe('inbox', () => {
           return inserted;
         },
       };
-      const harness = createHarness(db, { inbox });
+      // Every delivery runs at once: the one holding the inbox row and the others blocked on it.
+      const harness = createHarness(db, { inbox, walletSlots: SIMULTANEOUS });
 
       const outcomes = await Promise.all(
         Array.from({ length: SIMULTANEOUS }, () =>

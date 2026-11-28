@@ -345,9 +345,10 @@ describe('with every connection of the request pool waiting for a wallet lock', 
   beforeAll(async () => {
     // A database of its own, so the application's are the only gauge sessions in it.
     own = await createTestDatabase();
-    // The production time limit.
+    // The production time limit. One wallet may take every connection: the pool is meant to run out.
     const app = await startApp(integrationConfig({ DATABASE_NAME: own.name, ...queues.env }), {
       logs,
+      walletSlots: POOL_MAX_CONNECTIONS,
     });
     ctx = {
       db: own,

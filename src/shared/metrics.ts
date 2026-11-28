@@ -11,7 +11,8 @@ export type CounterName =
   | 'outbox_events_published_total'
   | 'outbox_publish_retries_total'
   | 'pending_reference_retries_total'
-  | 'pending_references_resolved_total';
+  | 'pending_references_resolved_total'
+  | 'wallet_lock_contentions_total';
 
 /** Histograms the application observes into. Every value is in seconds. */
 export type HistogramName =

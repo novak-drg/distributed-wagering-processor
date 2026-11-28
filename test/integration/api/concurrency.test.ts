@@ -45,7 +45,8 @@ let ctx: ApiContext;
 let observer: MikroORM;
 
 beforeAll(async () => {
-  ctx = await startApi();
+  // The same bet is proven with SAME_BET_WAITERS sessions of one wallet on its row lock at once.
+  ctx = await startApi({ walletSlots: SAME_BET_WAITERS });
   observer = await createObserver(ctx.db);
 });
 

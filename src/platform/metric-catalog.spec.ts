@@ -16,7 +16,7 @@ const histograms = Object.entries(HISTOGRAMS);
 const definitions: [string, MetricDefinition][] = [...counters, ...histograms];
 
 describe('the metric catalog', () => {
-  it('has the twelve counters and the four histograms the application records', () => {
+  it('has the thirteen counters and the four histograms the application records', () => {
     expect(counters.map(([name]) => name)).toEqual([
       'wager_transactions_total',
       'idempotency_conflicts_total',
@@ -30,6 +30,7 @@ describe('the metric catalog', () => {
       'outbox_publish_retries_total',
       'pending_reference_retries_total',
       'pending_references_resolved_total',
+      'wallet_lock_contentions_total',
     ]);
     expect(histograms.map(([name]) => name)).toEqual([
       'wager_transaction_processing_seconds',

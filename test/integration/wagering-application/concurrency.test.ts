@@ -286,7 +286,8 @@ describe('section 13, item 1: the same bet 50 times in parallel', () => {
     async () => {
       for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
         const probe = lockProbe(WAITERS);
-        const harness = createHarness(db, { wallets: probe.wallets });
+        // The lock holder and WAITERS sessions blocked behind it: that many runs of one wallet at once.
+        const harness = createHarness(db, { wallets: probe.wallets, walletSlots: WAITERS + 1 });
         const wallet = await newWallet(db, '100.00');
         const bet = command(wallet);
 

@@ -5,6 +5,7 @@ import { Test } from '@nestjs/testing';
 import { AppModule } from '../../../src/app.module.ts';
 import type { AppConfig } from '../../../src/config/env.schema.ts';
 import {
+  DEFAULT_TRANSACTION_RUNNER_OPTIONS,
   TRANSACTION_RUNNER_OPTIONS,
   type TransactionRunnerOptions,
 } from '../../../src/database/mikro-orm-transaction-runner.ts';
@@ -12,6 +13,7 @@ import { AUTHENTICATOR, type Authenticator } from '../../../src/http/auth/authen
 import { createLogger, LOGGER } from '../../../src/observability/logging/logger.ts';
 import { GAUGE_READ_TIMEOUT_MS } from '../../../src/observability/metrics/gauges.ts';
 import { PrometheusMetrics } from '../../../src/platform/prometheus-metrics.ts';
+import { WALLET_ADMISSION_OPTIONS } from '../../../src/wagering/application/wallet-admission.ts';
 import {
   DEFAULT_WORKERS_OPTIONS,
   WORKERS_OPTIONS,
@@ -97,6 +99,8 @@ export interface StartAppOptions {
   readonly workers?: WorkersOptions;
   /** Replaces GAUGE_READ_TIMEOUT_MS, the time each gauge source gets per scrape. */
   readonly gaugeReadTimeoutMs?: number;
+  /** Runs of one wallet that may hold a connection at once; the application's number by default. */
+  readonly walletSlots?: number;
 }
 
 export interface RunningApp {
@@ -131,6 +135,12 @@ export async function startApp(
   }
   if (options.gaugeReadTimeoutMs !== undefined) {
     builder = builder.overrideProvider(GAUGE_READ_TIMEOUT_MS).useValue(options.gaugeReadTimeoutMs);
+  }
+  if (options.walletSlots !== undefined) {
+    builder = builder.overrideProvider(WALLET_ADMISSION_OPTIONS).useValue({
+      slotsPerWallet: options.walletSlots,
+      waitTimeoutMs: DEFAULT_TRANSACTION_RUNNER_OPTIONS.lockTimeoutMs,
+    });
   }
   // Always overridden: the application's own default starts every worker.
   builder = builder

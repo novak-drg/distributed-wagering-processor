@@ -21,6 +21,7 @@ import type {
 } from './apply-wager-transaction.contract.ts';
 import { ApplyWagerTransactionUseCase } from './apply-wager-transaction.use-case.ts';
 import { computePayloadHash } from './payload-hash.ts';
+import type { WalletAdmissionOptions } from './wallet-admission.ts';
 
 // Commands refused before any I/O: the ports below record every call and fail it, so a refused
 // command must throw InvalidCommandError without touching any of them. Metrics and the logger only
@@ -99,6 +100,7 @@ interface Ports {
   inbox?: InboxRepository;
   observed?: [HistogramName, number][];
   lines?: LoggedLine[];
+  admission?: WalletAdmissionOptions;
 }
 
 function useCase(calls: string[], ports: Ports = {}): ApplyWagerTransactionUseCase {
@@ -119,6 +121,7 @@ function useCase(calls: string[], ports: Ports = {}): ApplyWagerTransactionUseCa
     },
     metrics: recordingMetrics(calls, ports.observed),
     logger: recordingLogger(calls, ports.lines ?? []),
+    admission: ports.admission ?? { slotsPerWallet: 4, waitTimeoutMs: 5_000 },
   });
 }
 
@@ -609,5 +612,148 @@ describe('ApplyWagerTransactionUseCase and the wallet lock', () => {
       'logger.info',
       'metrics.observe',
     ]);
+  });
+});
+
+describe('ApplyWagerTransactionUseCase and the wallet admission', () => {
+  const API: ApplyContext = { correlationId: 'correlation-1' };
+  const QUEUE: ApplyContext = {
+    correlationId: 'correlation-2',
+    inbox: { consumerName: 'wager-transactions-consumer', messageId: 'message-1' },
+  };
+
+  /** Lets pending immediates and promise jobs run until `done` holds. */
+  async function until(done: () => boolean): Promise<void> {
+    for (let turn = 0; turn < 100 && !done(); turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(done()).toBe(true);
+  }
+
+  /**
+   * One slot per wallet, held by a first request whose lockById waits until release() is called.
+   * The key lookups find `found.byKey`, set by the test once the slot is held.
+   */
+  async function slotHeld(waitTimeoutMs = 60_000) {
+    const calls: string[] = [];
+    const observed: [HistogramName, number][] = [];
+    const lines: LoggedLine[] = [];
+    const found: { byKey?: WagerTransaction } = {};
+    let held: () => void = () => {};
+    const holding = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locks = 0;
+    const subject = useCase(calls, {
+      runner: passingRunner(calls),
+      observed,
+      lines,
+      wallets: stub<WalletRepository>('wallets', calls, {
+        lockById: async () => {
+          locks += 1;
+          if (locks === 1) {
+            held();
+            await released;
+          }
+          return undefined;
+        },
+      }),
+      transactions: stub<WagerTransactionRepository>('transactions', calls, {
+        findByIdempotencyKey: async () => found.byKey,
+        findByProviderAndExternalId: async () => undefined,
+      }),
+      inbox: stub<InboxRepository>('inbox', calls, {
+        insertIfAbsent: async () => true,
+        markProcessed: async () => {},
+      }),
+      admission: { slotsPerWallet: 1, waitTimeoutMs },
+    });
+    const first = subject.execute(
+      command({ idempotencyKey: 'provider-a:first', externalTransactionId: 'first' }),
+      API,
+    );
+    await holding;
+    return { subject, calls, observed, lines, found, release, first, start: calls.length };
+  }
+
+  it('answers a request from the API already decided from a read of its own, without joining the line', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+    const held = await slotHeld();
+    held.found.byKey = row;
+
+    const outcome = await held.subject.execute(cmd, API);
+
+    expect(outcome).toEqual({ type: 'RESULT', transaction: row, idempotentReplay: true });
+    expect(held.calls.slice(held.start)).toEqual([
+      'runner.run',
+      'transactions.findByIdempotencyKey',
+      'metrics.increment:wager_transactions_total',
+      'logger.info',
+      'metrics.observe',
+    ]);
+    held.release();
+    await held.first;
+  });
+
+  it('lets a request from the API not decided yet wait in line, and runs it once the slot is free', async () => {
+    const held = await slotHeld();
+
+    const second = held.subject.execute(command(), API);
+    await until(() => held.calls.includes('metrics.increment:wallet_lock_contentions_total'));
+
+    expect(held.calls.slice(held.start)).toEqual([
+      'runner.run',
+      'transactions.findByIdempotencyKey',
+      'metrics.increment:wallet_lock_contentions_total',
+    ]);
+    const waitsBefore = held.observed.filter(([name]) => name === 'wallet_lock_wait_seconds');
+    expect(waitsBefore).toEqual([]);
+
+    held.release();
+    await held.first;
+    expect(await second).toEqual({ type: 'WALLET_NOT_FOUND' });
+    const waits = held.observed.filter(([name]) => name === 'wallet_lock_wait_seconds');
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.[1]).toBeGreaterThanOrEqual(0);
+  });
+
+  it('puts a queue delivery in line directly, so its inbox row is the first write of its transaction', async () => {
+    const held = await slotHeld();
+
+    const delivery = held.subject.execute(command(), QUEUE);
+    await until(() => held.calls.includes('metrics.increment:wallet_lock_contentions_total'));
+
+    expect(held.calls.slice(held.start)).toEqual([
+      'metrics.increment:wallet_lock_contentions_total',
+    ]);
+    held.release();
+    await held.first;
+    await delivery;
+    const afterLine = held.calls.slice(held.calls.indexOf('runner.run', held.start));
+    expect(afterLine.slice(0, 2)).toEqual(['runner.run', 'inbox.insertIfAbsent']);
+  });
+
+  it('fails a request that waited in line past the timeout as LOCK_TIMEOUT, through the failure path of a lock timeout', async () => {
+    const held = await slotHeld(20);
+
+    const error = await held.subject.execute(command(), API).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toBeInstanceOf(TransientFailureError);
+    expect(error).toMatchObject({ reason: 'LOCK_TIMEOUT', code: '55P03' });
+    expect(held.lines.map((line) => line.message)).toEqual(['wager transaction failed']);
+    expect(held.lines[0]?.fields).toMatchObject({ reason: 'LOCK_TIMEOUT', code: '55P03' });
+    const waits = held.observed.filter(([name]) => name === 'wallet_lock_wait_seconds');
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.[1]).toBeGreaterThanOrEqual(0.015);
+    held.release();
+    await held.first;
   });
 });

@@ -75,6 +75,10 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     help: `Pending-reference transactions the worker decided, by resulting status. ${PER_INSTANCE}`,
     labels: ['status'],
   },
+  wallet_lock_contentions_total: {
+    help: `Requests that had to wait for their wallet: they waited in this instance's line for it, every slot of the wallet being taken. ${PER_INSTANCE}`,
+    labels: [],
+  },
 };
 
 export const HISTOGRAMS: Readonly<Record<HistogramName, HistogramDefinition>> = {
@@ -94,7 +98,7 @@ export const HISTOGRAMS: Readonly<Record<HistogramName, HistogramDefinition>> = 
     buckets: LAG_BUCKETS_SECONDS,
   },
   wallet_lock_wait_seconds: {
-    help: `Time to acquire a wallet's row lock (SELECT ... FOR UPDATE), round trip included. ${PER_INSTANCE}`,
+    help: `Time a request waited for its wallet, one observation per wait: in this instance's line for the wallet when every slot of it was taken, and for its row lock (SELECT ... FOR UPDATE), round trip included. ${PER_INSTANCE}`,
     labels: [],
     buckets: LATENCY_BUCKETS_SECONDS,
   },

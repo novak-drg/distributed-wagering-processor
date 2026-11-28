@@ -30,6 +30,7 @@ import type {
 } from './apply-wager-transaction.contract.ts';
 import { computePayloadHash } from './payload-hash.ts';
 import { settledMovement, WagerTransactionSettlement } from './wager-transaction-settlement.ts';
+import { WalletAdmission, type WalletAdmissionOptions } from './wallet-admission.ts';
 
 const IDEMPOTENCY_CONFLICT: ApplyWagerTransactionOutcome = { type: 'IDEMPOTENCY_CONFLICT' };
 const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
@@ -99,6 +100,8 @@ export interface ApplyWagerTransactionDependencies {
   readonly ids: IdGenerator;
   readonly metrics: Metrics;
   readonly logger: ApplicationLogger;
+  /** How many runs of one wallet may hold a connection at once in this instance. */
+  readonly admission: WalletAdmissionOptions;
 }
 
 /**
@@ -130,6 +133,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   private readonly metrics: Metrics;
   private readonly logger: ApplicationLogger;
   private readonly settlement: WagerTransactionSettlement;
+  private readonly admission: WalletAdmission;
 
   constructor(dependencies: ApplyWagerTransactionDependencies) {
     this.runner = dependencies.runner;
@@ -142,6 +146,11 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     this.metrics = dependencies.metrics;
     this.logger = dependencies.logger;
     this.settlement = new WagerTransactionSettlement(this.transactions, this.ids);
+    // A wait in line is a wait for the wallet, like a wait for its row lock.
+    this.admission = new WalletAdmission(dependencies.admission, {
+      queued: () => this.metrics.increment('wallet_lock_contentions_total'),
+      waited: (seconds) => this.metrics.observe('wallet_lock_wait_seconds', seconds),
+    });
   }
 
   async execute(
@@ -223,14 +232,29 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     return tx;
   }
 
-  /** The SQL transaction, or what recover makes of the error once it rolled back. */
+  /**
+   * The SQL transaction once the wallet has a free slot, or what recover makes of the error once it
+   * rolled back. A request from the API that would wait in line first looks its key up in a short
+   * transaction of its own, so a request already decided still answers without waiting. A queue
+   * delivery waits in line directly: its inbox row must be the first write of the transaction.
+   */
   private async run(
     tx: WagerTransaction,
     context: ApplyContext,
     delivery: InboxMessage | undefined,
   ): Promise<ApplyWagerTransactionOutcome> {
     try {
-      return await this.runner.run(() => this.apply(tx, context, delivery));
+      if (delivery === undefined && !this.admission.hasFreeSlot(tx.walletId)) {
+        const decided = await this.runner.run(() =>
+          this.transactions.findByIdempotencyKey(tx.idempotencyKey),
+        );
+        if (decided !== undefined) {
+          return await this.underSameKey(decided, tx, delivery, this.clock.now());
+        }
+      }
+      return await this.admission.run(tx.walletId, () =>
+        this.runner.run(() => this.apply(tx, context, delivery)),
+      );
     } catch (error) {
       return await this.recover(error, tx);
     }

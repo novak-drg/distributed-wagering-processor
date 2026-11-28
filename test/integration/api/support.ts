@@ -76,6 +76,7 @@ export class ApiClient {
 export interface ApiContextOptions {
   transactionRunnerOptions?: TransactionRunnerOptions;
   authenticator?: Authenticator;
+  walletSlots?: number;
 }
 
 /**
