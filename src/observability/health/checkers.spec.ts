@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { HEALTH_APPLICATION_NAME, healthPoolOptions } from './checkers.ts';
+import { GetQueueUrlCommand, type SQSClient } from '@aws-sdk/client-sqs';
+import { HEALTH_APPLICATION_NAME, healthPoolOptions, SqsChecker } from './checkers.ts';
 
 const CONNECTION = {
   host: 'db.internal',
@@ -33,5 +34,27 @@ describe('healthPoolOptions', () => {
 
   it.each([0, -1, 1.5, Number.NaN])('refuses a timeout of %p', (timeoutMs) => {
     expect(() => healthPoolOptions(CONNECTION, timeoutMs)).toThrow(RangeError);
+  });
+});
+
+describe('SqsChecker', () => {
+  it('passes the signal of the check to every GetQueueUrl call', async () => {
+    const calls: { name: string | undefined; abortSignal: AbortSignal | undefined }[] = [];
+    const client = {
+      send: async (command: GetQueueUrlCommand, options?: { abortSignal?: AbortSignal }) => {
+        calls.push({ name: command.input.QueueName, abortSignal: options?.abortSignal });
+        return {};
+      },
+    } as unknown as SQSClient;
+    const controller = new AbortController();
+
+    await new SqsChecker(client, ['wager.fifo', 'dlq.fifo', 'events.fifo']).check(
+      controller.signal,
+    );
+
+    expect(calls.map((call) => call.name)).toEqual(['wager.fifo', 'dlq.fifo', 'events.fifo']);
+    for (const call of calls) {
+      expect(call.abortSignal).toBe(controller.signal);
+    }
   });
 });

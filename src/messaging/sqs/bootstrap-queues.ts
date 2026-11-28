@@ -13,6 +13,13 @@ import { createSqsClient } from './sqs.client.ts';
 
 const VISIBILITY_TIMEOUT_SECONDS = 30;
 
+/**
+ * How long the DLQ keeps a message: 14 days, the most SQS allows. A message that ran out of
+ * attempts leaves no row in the database and is redriven by hand, so it must outlive the default
+ * 4 days (a long weekend plus a slow reaction).
+ */
+const DLQ_MESSAGE_RETENTION_SECONDS = 14 * 24 * 60 * 60;
+
 /** The most receives SQS accepts as the maxReceiveCount of a RedrivePolicy. */
 const SQS_REDRIVE_MAX_RECEIVE_COUNT = 1000;
 
@@ -107,7 +114,10 @@ export async function bootstrapQueues(
     ContentBasedDeduplication: 'false',
     VisibilityTimeout: String(VISIBILITY_TIMEOUT_SECONDS),
   };
-  const dlq = await ensureFifoQueue(client, logger, wagerDlqName, attributes);
+  const dlq = await ensureFifoQueue(client, logger, wagerDlqName, {
+    ...attributes,
+    MessageRetentionPeriod: String(DLQ_MESSAGE_RETENTION_SECONDS),
+  });
   const queue = await ensureFifoQueue(client, logger, wagerQueueName, {
     ...attributes,
     RedrivePolicy: JSON.stringify({

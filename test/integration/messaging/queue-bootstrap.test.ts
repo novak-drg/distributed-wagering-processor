@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import {
+  CreateQueueCommand,
+  DeleteQueueCommand,
   GetQueueAttributesCommand,
   GetQueueUrlCommand,
   QueueDoesNotExist,
@@ -59,6 +61,59 @@ describe('bootstrapQueues', () => {
     expect(policy).toEqual({ deadLetterTargetArn: dlqArn, maxReceiveCount: 2 * MAX_RECEIVE_COUNT });
     expect(await attributesOf(queues.urls.dlq)).not.toContainKey('RedrivePolicy');
     expect(await attributesOf(queues.urls.events)).not.toContainKey('RedrivePolicy');
+  });
+
+  it('keeps the messages of the DLQ for 14 days, the SQS maximum, and the other queues for the default', async () => {
+    const fourteenDays = String(14 * 24 * 60 * 60);
+
+    expect((await attributesOf(queues.urls.dlq)).MessageRetentionPeriod).toBe(fourteenDays);
+    for (const role of ['queue', 'events'] as const) {
+      expect((await attributesOf(queues.urls[role])).MessageRetentionPeriod).toBe('345600');
+    }
+  });
+
+  it('gives a DLQ created before without the retention its 14 days on the next run', async () => {
+    const prefix = `it-${randomUUID().slice(0, 8)}`;
+    const env = {
+      ...queues.env,
+      SQS_WAGER_QUEUE_NAME: `${prefix}-wager-transactions.fifo`,
+      SQS_WAGER_DLQ_NAME: `${prefix}-wager-transactions-dlq.fifo`,
+      SQS_EVENTS_QUEUE_NAME: `${prefix}-wager-events.fifo`,
+    };
+    const logger = createLogger({ logLevel: 'silent', serviceName: 'test' });
+    const { QueueUrl: oldDlqUrl } = await client.send(
+      new CreateQueueCommand({
+        QueueName: env.SQS_WAGER_DLQ_NAME,
+        Attributes: {
+          FifoQueue: 'true',
+          ContentBasedDeduplication: 'false',
+          VisibilityTimeout: '30',
+        },
+      }),
+    );
+    try {
+      expect((await attributesOf(oldDlqUrl ?? '')).MessageRetentionPeriod).toBe('345600');
+
+      const bootstrapped = await bootstrapQueues(client, integrationConfig(env), logger);
+
+      expect(bootstrapped.dlq.url).toBe(oldDlqUrl ?? '');
+      expect((await attributesOf(bootstrapped.dlq.url)).MessageRetentionPeriod).toBe(
+        String(14 * 24 * 60 * 60),
+      );
+    } finally {
+      for (const name of [
+        env.SQS_WAGER_QUEUE_NAME,
+        env.SQS_WAGER_DLQ_NAME,
+        env.SQS_EVENTS_QUEUE_NAME,
+      ]) {
+        const { QueueUrl } = await client
+          .send(new GetQueueUrlCommand({ QueueName: name }))
+          .catch(() => ({ QueueUrl: undefined }));
+        if (QueueUrl) {
+          await client.send(new DeleteQueueCommand({ QueueUrl }));
+        }
+      }
+    }
   });
 
   it('converges the queues on a second run instead of failing, and a repeated run changes nothing', async () => {

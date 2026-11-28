@@ -2,9 +2,12 @@ import { Inject, Injectable, type OnModuleDestroy } from '@nestjs/common';
 import { safeErrorFieldsWithoutStack } from '../../shared/error-fields.ts';
 import { type AppLogger, LOGGER } from '../logging/logger.ts';
 
-/** Resolves when the dependency is reachable and rejects otherwise. */
+/**
+ * Resolves when the dependency is reachable and rejects otherwise. The signal aborts when the check
+ * timeout expires, so a checker that can cancel its calls does not leave them running.
+ */
 export interface DependencyChecker {
-  check(): Promise<void>;
+  check(signal: AbortSignal): Promise<void>;
 }
 
 export const POSTGRES_CHECKER = Symbol('POSTGRES_CHECKER');
@@ -68,14 +71,16 @@ export class HealthService implements OnModuleDestroy {
 
   private async run(name: string, checker: DependencyChecker): Promise<CheckStatus> {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new CheckTimeoutError(`timed out after ${this.timeoutMs}ms`)),
-        this.timeoutMs,
-      );
+      timer = setTimeout(() => {
+        const error = new CheckTimeoutError(`timed out after ${this.timeoutMs}ms`);
+        controller.abort(error);
+        reject(error);
+      }, this.timeoutMs);
     });
     try {
-      await Promise.race([checker.check(), timeout]);
+      await Promise.race([checker.check(controller.signal), timeout]);
       return 'up';
     } catch (error) {
       this.logger.warn({ dependency: name, ...failureFields(error) }, 'readiness check failed');

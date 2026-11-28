@@ -66,6 +66,39 @@ describe('HealthService.readiness', () => {
     expect(elapsed).toBeLessThan(1000);
   });
 
+  it('aborts the signal given to a checker when the timeout expires', async () => {
+    let received: AbortSignal | undefined;
+    const slow: DependencyChecker = {
+      check: (signal) => {
+        received = signal;
+        return new Promise<void>(() => {});
+      },
+    };
+    const service = new HealthService(up, slow, 30, logger);
+
+    expect(received).toBeUndefined();
+    const report = await service.readiness();
+
+    expect(report.checks.sqs).toBe('down');
+    expect(received?.aborted).toBe(true);
+    expect(received?.reason).toMatchObject({ name: 'CheckTimeoutError' });
+  });
+
+  it('leaves the signal of a checker that answered in time unaborted', async () => {
+    const signals: AbortSignal[] = [];
+    const quick: DependencyChecker = {
+      check: async (signal) => {
+        signals.push(signal);
+      },
+    };
+    const service = new HealthService(quick, quick, 30, logger);
+
+    await service.readiness();
+
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+  });
+
   it('runs both checks in parallel', async () => {
     const slow: DependencyChecker = {
       check: () => new Promise((resolve) => setTimeout(resolve, 100)),
