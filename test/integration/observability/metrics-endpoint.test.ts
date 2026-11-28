@@ -184,6 +184,8 @@ describe('GET /metrics', () => {
       wager_transaction_processing_seconds_count: 1,
       wallet_lock_wait_seconds_count: 1,
     };
+    // A key already stored answers before the wallet lock.
+    const oneRunWithoutLock = { wager_transaction_processing_seconds_count: 1 };
     const start = await scrape(ctx.app.baseUrl);
 
     // Opening a wallet takes no lock and does not run the apply use case.
@@ -203,7 +205,7 @@ describe('GET /metrics', () => {
     expect([replay.status, replay.body.idempotentReplay]).toEqual([200, true]);
     expect(replayChanges).toEqual({
       [seriesName('wager_transactions_total', { status: 'PROCESSED', replay: 'true' })]: 1,
-      ...oneRun,
+      ...oneRunWithoutLock,
     });
 
     ctx.secretAmounts.add('11.00');
@@ -212,7 +214,7 @@ describe('GET /metrics', () => {
     expect(conflict.status).toBe(409);
     expect(conflictChanges).toEqual({
       [seriesName('idempotency_conflicts_total', { conflict: 'IDEMPOTENCY_KEY' })]: 1,
-      ...oneRun,
+      ...oneRunWithoutLock,
     });
 
     const [rejected, rejectedChanges] = await step(() => submit(ctx, bet(ctx, wallet, '1000.00')));
@@ -245,7 +247,7 @@ describe('GET /metrics', () => {
 
     const all = changes(start, await scrape(ctx.app.baseUrl));
     expect(all.wager_transaction_processing_seconds_count).toBe(5);
-    expect(all.wallet_lock_wait_seconds_count).toBe(6);
+    expect(all.wallet_lock_wait_seconds_count).toBe(4);
   });
 
   it('records a lock conflict as a wait above 50 ms', async () => {

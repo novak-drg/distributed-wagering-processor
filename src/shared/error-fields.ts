@@ -88,3 +88,9 @@ export function safeErrorFields(error: unknown): Record<string, unknown> {
   }
   return fields;
 }
+
+/** `safeErrorFields` without the stack: for a line a person reads or one that repeats on every probe. */
+export function safeErrorFieldsWithoutStack(error: unknown): Record<string, unknown> {
+  const { stack: _stack, ...fields } = safeErrorFields(error);
+  return fields;
+}

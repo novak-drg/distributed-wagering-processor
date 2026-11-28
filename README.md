@@ -12,12 +12,12 @@ O repositório contém:
 - a correção com várias instâncias, provada com processos de verdade: três instâncias sobre o mesmo banco e as mesmas filas, um processo morto por `SIGKILL` depois do commit e antes do ack, o publisher da outbox morto, o reinício com consistência final e, no Linux, o `SIGTERM` real (`bun run test:processes`);
 - três diferenciais opcionais: teste de carga (`bun run test:load`), OpenTelemetry com dashboard (profile `observability`) e autenticação por Keycloak (profile `auth`). Os dois profiles não mudam o `docker compose up` padrão, que sobe a API aberta e sem tracing.
 
-As decisões técnicas, as alternativas descartadas e as limitações estão em [`ARCHITECTURE.md`](ARCHITECTURE.md).
+As decisões técnicas, as alternativas descartadas e as limitações estão em [`ARCHITECTURE.md`](ARCHITECTURE.md). Para saber o que é o núcleo que o enunciado exige e o que é opcional, veja o mapa no começo dele, em "Núcleo obrigatório e partes opcionais".
 
 ## Pré-requisitos
 
 - Docker com Compose v2.
-- Bun 1.4.x, apenas para rodar lint, typecheck, testes, o teste de carga e as ferramentas (`sqs:send-example`, `ledger:check`, `auth:token`) no host. Rode `bun install --frozen-lockfile` uma vez depois do clone.
+- Bun 1.4.x, apenas para rodar lint, typecheck, testes, o teste de carga e as ferramentas (`sqs:send-example`, `ledger:check`, `dlq:redrive`, `auth:token`) no host. Rode `bun install --frozen-lockfile` uma vez depois do clone.
 
 ## Como subir
 
@@ -226,7 +226,22 @@ Há uma transação só para `demo-bet-2` e o saldo caiu uma vez (para `950.00`)
 
 **6. Confira os livros.** Com as duas apostas aplicadas, `docker compose exec app bun run ledger:check` sai com código `0`.
 
-Opções de `sqs:send-example`: `--wallet` e `--player` são obrigatórios; `--kind` (`BET`, `WIN`, `LOSS`, `REFUND` ou `ROLLBACK`, padrão `BET`), `--amount` (padrão `25.00`), `--currency` (padrão `BRL`), `--provider` (padrão `provider-a`), `--external` (padrão `demo-<uuid>`), `--reference` (o `externalTransactionId` da transação referenciada), `--round`, `--game` e `--repeat` (de 1 a 10, padrão 1). A `idempotencyKey` é `{provider}:{external}`. Uma opção desconhecida é recusada. Para ver o worker de referências, envie primeiro um reembolso de uma aposta que ainda não chegou (`--kind REFUND --external demo-refund-1 --reference demo-late-bet`): o `GET` da transação responde `PENDING_REFERENCE`. Depois envie a aposta (`--external demo-late-bet`): na tentativa seguinte do worker (segundos), o reembolso passa a `PROCESSED`. Se a aposta nunca chegar, a transação é rejeitada com `REFERENCE_NOT_FOUND` depois de cerca de 18,5 minutos.
+Opções de `sqs:send-example`: `--wallet` e `--player` são obrigatórios; `--kind` (`BET`, `WIN`, `LOSS`, `REFUND` ou `ROLLBACK`, padrão `BET`), `--amount` (padrão `25.00`), `--currency` (padrão `BRL`), `--provider` (padrão `provider-a`), `--external` (padrão `demo-<uuid>`), `--reference` (o `externalTransactionId` da transação referenciada), `--round`, `--game` e `--repeat` (de 1 a 10, padrão 1). A `idempotencyKey` é `{provider}:{external}`. Uma opção desconhecida é recusada. Para ver o worker de referências, envie primeiro um reembolso de uma aposta que ainda não chegou (`--kind REFUND --external demo-refund-1 --reference demo-late-bet`): o `GET` da transação responde `PENDING_REFERENCE`. Depois envie a aposta (`--external demo-late-bet`): na tentativa seguinte do worker (segundos), o reembolso passa a `PROCESSED`. Se a aposta nunca chegar, a transação é rejeitada com `REFERENCE_NOT_FOUND` depois de cerca de 18,5 minutos. As linhas `pending reference handled` dessa transação saem com o mesmo `correlationId` que a ferramenta imprimiu ao enviar o reembolso.
+
+**7. Devolva as mensagens da DLQ.** Uma mensagem vai para a DLQ (`wager-transactions-dlq.fifo`) quando o consumidor a recusa de vez, como uma aposta para uma carteira que não existe (`WALLET_NOT_FOUND`), ou quando ela esgota as tentativas por falhas transitórias, como numa queda longa do banco. Para ver o comando funcionar sem derrubar o banco, ponha uma mensagem na DLQ com uma aposta para uma carteira que não existe (qualquer UUID no formato serve):
+
+```bash
+docker compose exec app bun run sqs:send-example -- --wallet 01a22042-0000-7000-8000-000000000001 --player 01a21bf3-3c06-707e-a1ce-84da5368bd3d --external demo-dlq-1
+```
+
+Em poucos segundos a mensagem está na DLQ (`sqs_queue_messages{queue="wager-transactions-dlq.fifo",state="visible"}` vale 1 em `/metrics`). Com a DLQ vazia, o comando abaixo imprime `{"moved":0,"reasons":{}}`; com essa mensagem nela:
+
+```bash
+docker compose exec app bun run --silent dlq:redrive -- --limit 10
+# {"moved":1,"reasons":{"WALLET_NOT_FOUND":1}}
+```
+
+A ferramenta move no máximo `--limit` mensagens (padrão 10), e nunca mais do que a DLQ tinha no começo. Ela não escolhe por motivo: como a carteira continua sem existir, o erro é permanente, e o consumidor manda a mensagem de volta à DLQ (`queue_messages_dead_lettered_total{reason="WALLET_NOT_FOUND"}` sobe). O caso em que o redrive resolve é o de uma mensagem que esgotou as tentativas por falha transitória (o banco fora do ar durante todo o limite, cerca de 8,5 minutos): corrigida a causa, o consumidor a aplica uma vez só, e a saída mostra `"RETRIES_EXHAUSTED":1`. A saída é uma linha JSON, sem corpo, key, valor nem jogador; o código de saída é `0` (terminou), `1` (falhou) ou `2` (argumento ou configuração inválidos). O que a ferramenta garante e o que não garante está em "Devolver mensagens da DLQ" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 **Reversão de uma aposta já liquidada.** Devolver (`REFUND`) uma aposta que já tem prêmio (`WIN`) pagaria a rodada duas vezes, o prêmio e a aposta, então a API rejeita o reembolso. Para corrigir, desfaça o prêmio com um `ROLLBACK` da `WIN` e reembolse depois. A regra e o que continua aceito estão em "Reversão de uma `BET` liquidada" em [`ARCHITECTURE.md`](ARCHITECTURE.md). O exemplo usa a carteira do passo 1 (troque o `walletId` pelo `id` da sua); cada transação tem a sua `Idempotency-Key` e o seu `externalTransactionId`, e o corpo aponta a transação revertida em `referenceExternalTransactionId`:
 
@@ -404,21 +419,21 @@ Pré-requisitos: `bun install --frozen-lockfile` e PostgreSQL e MiniStack de pé
 
 Não rode junto com `bun run test:integration` nem com `bun run test:processes`: três instâncias abrem até 60 conexões e o PostgreSQL tem 100.
 
-O plano padrão roda, para cada grupo de instâncias (uma e três), quatro cenários em laço fechado (cada cliente manda um pedido, espera a resposta e manda o próximo): carteiras distintas (vazão), uma carteira quente (disputa pela trava), uma mistura com replays, conflitos de idempotência e reversão disputada, e a entrada pela fila. Cada bloco roda três repetições de 8 s de janela com 2 s de aquecimento. O `--quick` roda uma repetição de 4 s por bloco.
+O plano padrão roda, para cada grupo de instâncias (uma e três), cinco cenários em laço fechado (cada cliente manda um pedido, espera a resposta e manda o próximo): carteiras distintas (vazão), uma carteira quente (disputa pela trava), uma carteira quente ao lado de carteiras frias (o efeito sobre as outras carteiras da instância), uma mistura com replays, conflitos de idempotência e reversão disputada, e a entrada pela fila. Cada bloco roda três repetições de 8 s de janela com 2 s de aquecimento. O `--quick` roda uma repetição de 4 s por bloco.
 
-| Opção                                  | Efeito                                                          |
-| -------------------------------------- | --------------------------------------------------------------- |
-| `--quick`                              | uma repetição, janela de 4 s, aquecimento de 2 s, 500 mensagens |
-| `--scenarios distinct,hot,mixed,queue` | roda só os cenários listados                                    |
-| `--instances 1,3`                      | grupos de instâncias (cada um de 1 a 3)                         |
-| `--concurrency <n>`                    | clientes de cada bloco HTTP (de 1 a 64)                         |
-| `--duration`, `--warmup`               | janela medida e aquecimento, em segundos                        |
-| `--repetitions`, `--messages`          | repetições por bloco e mensagens por repetição da fila          |
-| `--seed <n>`                           | semente das escolhas do cenário misto                           |
-| `--log-level info\|warn`               | nível de log das instâncias (padrão `info`, o do Compose)       |
-| `--out <pasta>`                        | onde gravar o relatório (padrão `load-results`)                 |
+| Opção                                           | Efeito                                                          |
+| ----------------------------------------------- | --------------------------------------------------------------- |
+| `--quick`                                       | uma repetição, janela de 4 s, aquecimento de 2 s, 500 mensagens |
+| `--scenarios distinct,hot,hot-cold,mixed,queue` | roda só os cenários listados                                    |
+| `--instances 1,3`                               | grupos de instâncias (cada um de 1 a 3)                         |
+| `--concurrency <n>`                             | clientes de cada bloco HTTP (de 1 a 64)                         |
+| `--duration`, `--warmup`                        | janela medida e aquecimento, em segundos                        |
+| `--repetitions`, `--messages`                   | repetições por bloco e mensagens por repetição da fila          |
+| `--seed <n>`                                    | semente das escolhas do cenário misto                           |
+| `--log-level info\|warn`                        | nível de log das instâncias (padrão `info`, o do Compose)       |
+| `--out <pasta>`                                 | onde gravar o relatório (padrão `load-results`)                 |
 
-Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os quatro cenários, uma e três instâncias) leva de cerca de 1 min 15 s a 2 min 15 s, conforme a carga da máquina. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 527 s (cerca de 9 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
+Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os cinco cenários, uma e três instâncias) levou 105 s numa medição, e leva mais com a máquina ocupada. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 617 s (cerca de 10 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
 
 Cada execução grava `load-results/<data>-<id>/` (ignorada pelo git) com `report.md` (ambiente, metodologia, tabela-resumo e uma seção por bloco), `report.json` (os mesmos dados) e `instances/<nome>.log` (a saída de cada instância). No fim de cada repetição o comando espera o sistema ficar quieto e confere, no banco da execução: saldo igual ao ledger, cadeia de versões sem buraco, nenhum débito duplicado, nenhum saldo negativo, outbox publicada, livros de partidas dobradas fechados e o que cada cliente viu contra o que ficou gravado. O código de saída é `0` se tudo passou, `1` se alguma conferência falhou ou um bloco não rodou, `2` para argumento inválido e `130` se foi interrompido. A execução **nunca falha por ser lenta**: não há meta de desempenho, só de corretude.
 
@@ -439,35 +454,36 @@ Se instâncias da aplicação ficaram vivas (um processo `bun` com `instance-mai
 
 ## Scripts
 
-| Script                        | O que faz                                                                                                      |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `bun run start`               | Inicia a aplicação (`src/main.ts`).                                                                            |
-| `bun run dev`                 | Inicia a aplicação com `--watch`.                                                                              |
-| `bun run lint`                | Roda o Biome (lint e formatação) sem alterar arquivos.                                                         |
-| `bun run lint:fix`            | Roda o Biome aplicando as correções possíveis.                                                                 |
-| `bun run format`              | Formata o código com o Biome.                                                                                  |
-| `bun run typecheck`           | Verifica os tipos com `tsc --noEmit`.                                                                          |
-| `bun run test`                | Testes unitários (`src/**/*.spec.ts` e `test/load/**/*.spec.ts`), sem infraestrutura.                          |
-| `bun run test:integration`    | Testes de integração (`test/integration`), exigem a infraestrutura rodando.                                    |
-| `bun run test:processes`      | Testes com processos de verdade (`test/processes`), exigem PostgreSQL e SQS rodando.                           |
-| `bun run test:keycloak`       | Testes ponta a ponta de autenticação (`test/keycloak`), exigem PostgreSQL, SQS e o Keycloak do profile `auth`. |
-| `bun run test:load`           | Teste de carga (ver "Teste de carga"); `-- --quick` roda o plano reduzido.                                     |
-| `bun run check`               | Lint, typecheck e testes unitários em sequência.                                                               |
-| `bun run db:migrate`          | Aplica as migrations pendentes.                                                                                |
-| `bun run db:rollback`         | Reverte a última migration aplicada.                                                                           |
-| `bun run db:status`           | Lista migrations executadas e pendentes.                                                                       |
-| `bun run sqs:bootstrap`       | Cria as três filas (transações, DLQ e eventos) ou converge os atributos das que existem (idempotente).         |
-| `bun run sqs:send-example`    | Envia uma mensagem de exemplo para a fila de transações (ver "Ver a fila funcionando").                        |
-| `bun run ledger:check`        | Confere os livros de partidas dobradas; sai com `0`, `1` ou `2` (ver "Livros de partidas dobradas").           |
-| `bun run setup`               | `db:migrate` seguido de `sqs:bootstrap`.                                                                       |
-| `bun run infra:up`            | Sobe só PostgreSQL e SQS via Compose.                                                                          |
-| `bun run infra:down`          | Derruba o Compose e remove os volumes.                                                                         |
-| `bun run auth:up`             | Sobe o Keycloak e a aplicação em modo `oidc` (profile `auth`).                                                 |
-| `bun run auth:down`           | `docker compose --profile auth down`: derruba o projeto inteiro (ver "Autenticação com Keycloak").             |
-| `bun run auth:token`          | Imprime um token de acesso de um provedor do realm (`-- --client provider-a`).                                 |
-| `bun run observability:up`    | Sobe três instâncias com tracing e o profile `observability` (Grafana, Prometheus, Tempo e coletor).           |
-| `bun run observability:down`  | Derruba o projeto inteiro, réplicas incluídas (ver "Observabilidade").                                         |
-| `bun run observability:check` | Confere o profile de ponta a ponta: Grafana, alvos, traces e consultas do dashboard.                           |
+| Script                        | O que faz                                                                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bun run start`               | Inicia a aplicação (`src/main.ts`).                                                                                                                    |
+| `bun run dev`                 | Inicia a aplicação com `--watch`.                                                                                                                      |
+| `bun run lint`                | Roda o Biome (lint e formatação) sem alterar arquivos.                                                                                                 |
+| `bun run lint:fix`            | Roda o Biome aplicando as correções possíveis.                                                                                                         |
+| `bun run format`              | Formata o código com o Biome.                                                                                                                          |
+| `bun run typecheck`           | Verifica os tipos com `tsc --noEmit`.                                                                                                                  |
+| `bun run test`                | Testes unitários (`src/**/*.spec.ts` e `test/load/**/*.spec.ts`), sem infraestrutura.                                                                  |
+| `bun run test:integration`    | Testes de integração (`test/integration`), exigem a infraestrutura rodando.                                                                            |
+| `bun run test:processes`      | Testes com processos de verdade (`test/processes`), exigem PostgreSQL e SQS rodando.                                                                   |
+| `bun run test:keycloak`       | Testes ponta a ponta de autenticação (`test/keycloak`), exigem PostgreSQL, SQS e o Keycloak do profile `auth`.                                         |
+| `bun run test:load`           | Teste de carga (ver "Teste de carga"); `-- --quick` roda o plano reduzido.                                                                             |
+| `bun run check`               | Lint, typecheck e testes unitários em sequência.                                                                                                       |
+| `bun run db:migrate`          | Aplica as migrations pendentes.                                                                                                                        |
+| `bun run db:rollback`         | Reverte a última migration aplicada.                                                                                                                   |
+| `bun run db:status`           | Lista migrations executadas e pendentes.                                                                                                               |
+| `bun run sqs:bootstrap`       | Cria as três filas (transações, DLQ e eventos) ou converge os atributos das que existem (idempotente).                                                 |
+| `bun run sqs:send-example`    | Envia uma mensagem de exemplo para a fila de transações (ver "Ver a fila funcionando").                                                                |
+| `bun run ledger:check`        | Confere os livros de partidas dobradas; sai com `0`, `1` ou `2` (ver "Livros de partidas dobradas").                                                   |
+| `bun run dlq:redrive`         | Devolve à fila de transações as mensagens da DLQ, na ordem dela; `-- --limit <n>` (padrão 10). Sai com `0`, `1` ou `2` (ver "Ver a fila funcionando"). |
+| `bun run setup`               | `db:migrate` seguido de `sqs:bootstrap`.                                                                                                               |
+| `bun run infra:up`            | Sobe só PostgreSQL e SQS via Compose.                                                                                                                  |
+| `bun run infra:down`          | Derruba o Compose e remove os volumes.                                                                                                                 |
+| `bun run auth:up`             | Sobe o Keycloak e a aplicação em modo `oidc` (profile `auth`).                                                                                         |
+| `bun run auth:down`           | `docker compose --profile auth down`: derruba o projeto inteiro (ver "Autenticação com Keycloak").                                                     |
+| `bun run auth:token`          | Imprime um token de acesso de um provedor do realm (`-- --client provider-a`).                                                                         |
+| `bun run observability:up`    | Sobe três instâncias com tracing e o profile `observability` (Grafana, Prometheus, Tempo e coletor).                                                   |
+| `bun run observability:down`  | Derruba o projeto inteiro, réplicas incluídas (ver "Observabilidade").                                                                                 |
+| `bun run observability:check` | Confere o profile de ponta a ponta: Grafana, alvos, traces e consultas do dashboard.                                                                   |
 
 Os scripts que rodam no host leem as variáveis de ambiente do processo (Bun carrega o `.env` automaticamente). Para uso local: `cp .env.example .env`. Sem o `.env`, o script termina com um erro de configuração que lista as variáveis ausentes.
 
@@ -480,7 +496,9 @@ bun install --frozen-lockfile
 bun run test
 ```
 
-Eles cobrem a configuração, os health checks e o modelo de domínio (`Money`, `Wallet`, ledger, transações, política de referência, hash do payload, eventos, inbox e outbox), os mappers e as funções de apoio da persistência, os esquemas e apresentadores da API, o autenticador OIDC, a classificação das mensagens da fila, o consumidor, o publisher da outbox, o worker de referências, o laço dos workers e a ferramenta de exemplo, o catálogo e a serialização das métricas, o rastreamento e as partes puras do teste de carga (estatística, laço fechado, relatório), além do `src/architecture.spec.ts`, que confere as fronteiras de import das camadas.
+Eles cobrem a configuração, os health checks e o modelo de domínio (`Money`, `Wallet`, ledger, transações, política de referência, hash do payload, eventos, inbox e outbox), os mappers e as funções de apoio da persistência, os esquemas e apresentadores da API, o autenticador OIDC, a classificação das mensagens da fila, o consumidor, o publisher da outbox, o worker de referências, o laço dos workers e as ferramentas de exemplo e de redrive, o catálogo e a serialização das métricas, o rastreamento e as partes puras do teste de carga (estatística, laço fechado, relatório), além do `src/architecture.spec.ts`, que confere as fronteiras de import das camadas.
+
+Os scripts de teste passam `--timeout` (10 s no `bun run test`, 60 s no `test:integration`, 120 s no `test:processes` e 60 s no `test:keycloak`), e o prazo vale também para os hooks. É nos scripts porque o `bunfig.toml` do Bun 1.4 não aceita prazo de teste. Um arquivo rodado direto, com `bun test <arquivo>`, usa o padrão de 5 s, salvo o que ele fixa com `setDefaultTimeout`.
 
 Integração, contra PostgreSQL e SQS reais em containers:
 
@@ -491,7 +509,7 @@ bun run setup
 bun run test:integration
 ```
 
-Os testes de integração usam as portas publicadas do Compose (`POSTGRES_HOST_PORT` e `SQS_HOST_PORT`, se definidas). Os testes de persistência, de casos de uso, de API e de mensageria criam um banco próprio para cada arquivo de teste (`wagering_test_...`), aplicam as migrations nele e o apagam no fim, então o usuário do banco precisa poder criar bancos (o do Compose pode) e o banco `wagering` não é alterado por eles. Os que usam o SQS criam filas próprias, com nome único, e as removem ao final: não tocam nas filas do projeto. Entre eles estão os de partidas dobradas (`test/integration/double-entry`: nenhum caminho de escrita deixa os livros abertos, também sob concorrência), os de `/metrics` e de logs (`test/integration/observability`) e os de rastreamento (`test/integration/tracing`).
+Os testes de integração usam as portas publicadas do Compose (`POSTGRES_HOST_PORT` e `SQS_HOST_PORT`, se definidas). Os testes de persistência, de casos de uso, de API e de mensageria criam um banco próprio para cada arquivo de teste (`wagering_test_...`), aplicam as migrations nele e o apagam no fim, então o usuário do banco precisa poder criar bancos (o do Compose pode) e o banco `wagering` não é alterado por eles. Os que usam o SQS criam filas próprias, com nome único, e as removem ao final: não tocam nas filas do projeto. Entre eles estão os de partidas dobradas (`test/integration/double-entry`: nenhum caminho de escrita deixa os livros abertos, também sob concorrência), os de `/metrics` e de logs (`test/integration/observability`), os de rastreamento (`test/integration/tracing`) e o do PostgreSQL caindo e voltando com os três workers rodando (`test/integration/workers`).
 
 **Varredura de logs.** `bun run test:integration` e `bun run test:processes` carregam `test/integration/support/log-sweep.ts`: toda linha de log escrita durante a suíte é conferida no fim, e o resultado aparece como `log sweep: N lines checked, M leaks`. Um jogador, uma key, um valor ou um saldo de teste que apareça num log faz a suíte falhar.
 
@@ -502,7 +520,7 @@ bun run infra:up
 bun run test:processes
 ```
 
-Os testes de `test/processes` sobem a aplicação real em processos separados (três ao mesmo tempo, em vários cenários), matam processos com `SIGKILL` em pontos escolhidos (depois do commit e antes do ack, com o lote de eventos preso) e conferem que as carteiras terminam iguais ao ledger. Exigem só o PostgreSQL e o SQS do Compose no ar (`bun run infra:up`): cada arquivo cria o seu banco e as suas filas, como os de integração, e os apaga ao final. Não rode `bun run test:processes` junto com `bun run test:integration` na mesma máquina: três instâncias abrem até 60 conexões (20 de pool cada), o que, com as dos testes, fica perto do limite de 100 do PostgreSQL. A execução inteira leva cerca de 49 s no Windows, onde o resumo do Bun traz 22 testes em 7 arquivos: 17 passam e 5 são pulados (os de `SIGTERM` gracioso). No Linux (o CI) são 20 testes em 7 arquivos: 19 passam e 1 é pulado (o teste só do Windows, que confere que o `SIGTERM` ali não é gracioso).
+Os testes de `test/processes` sobem a aplicação real em processos separados (três ao mesmo tempo, em vários cenários), matam processos com `SIGKILL` em pontos escolhidos (depois do commit e antes do ack, com o lote de eventos preso) e conferem que as carteiras terminam iguais ao ledger. Exigem só o PostgreSQL e o SQS do Compose no ar (`bun run infra:up`): cada arquivo cria o seu banco e as suas filas, como os de integração, e os apaga ao final. Não rode `bun run test:processes` junto com `bun run test:integration` na mesma máquina: três instâncias abrem até 60 conexões (20 de pool cada), o que, com as dos testes, fica perto do limite de 100 do PostgreSQL. A execução inteira leva cerca de 49 s no Windows, onde o resumo do Bun traz 23 testes em 7 arquivos: 18 passam e 5 são pulados (os de `SIGTERM` gracioso). No Linux (o CI) são 21 testes em 7 arquivos: 20 passam e 1 é pulado (o teste só do Windows, que confere que o `SIGTERM` ali não é gracioso).
 
 O `SIGTERM` gracioso só é testado no Linux (o CI): no Windows o Bun encerra o processo filho na hora, e esses testes aparecem como pulados. Para ver o encerramento gracioso numa máquina Windows, use o Compose (`docker compose stop app`). Como cada teste funciona, o que prova e o que não cobre está em "Várias instâncias e falhas, com processos" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -559,7 +577,7 @@ src/
   wallet/                    domain, application, http e infrastructure: carteira, ledger de partidas dobradas, abertura, consultas e reconciliação
   wagering/                  domain, application, http, messaging e infrastructure: transações, política de referência, casos de uso, entrada pela fila e worker de referências
   workers/                   opções e WorkersModule: inicia e para o consumidor, o publisher da outbox e o worker de referências
-  tools/                     send-example-message, check-ledger, get-token e check-observability
+  tools/                     send-example-message, redrive-dlq, check-ledger, get-token e check-observability
   architecture.spec.ts       confere as fronteiras de import das camadas
   observability/
     logging/                 pino, adaptador de logger do Nest, correlation id, middleware HTTP

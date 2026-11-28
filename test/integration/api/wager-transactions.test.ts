@@ -648,6 +648,40 @@ describe('POST /wagering/transactions: invalid requests', () => {
     expect([once.status, once.body.status]).toEqual([200, 'PROCESSED']);
   });
 
+  it('reads an Idempotency-Key sent with spaces around it as the key without them', async () => {
+    const submission = bet(ctx, wallet, '1.00');
+    const port = Number(new URL(ctx.app.baseUrl).port);
+
+    // Written by hand: the spaces are on the wire, whatever a client library would do with them.
+    const padded = await sendRaw(port, rawSubmission(submission.body, [`  ${submission.key}  `]));
+    const plain = await submit(ctx, submission);
+
+    expect([padded.status, padded.body.status, padded.body.idempotentReplay]).toEqual([
+      200,
+      'PROCESSED',
+      false,
+    ]);
+    expect(plain.status).toBe(200);
+    expect(plain.body).toEqual({ ...padded.body, idempotentReplay: true });
+  });
+
+  it('accepts an Idempotency-Key that ends in "à", whose UTF-8 bytes end in U+00A0 once read as latin1', async () => {
+    const submission = bet(ctx, wallet, '1.00');
+    const port = Number(new URL(ctx.app.baseUrl).port);
+    const request = rawSubmission(submission.body, [`${submission.key}-à`]);
+
+    const first = await sendRaw(port, request);
+    const again = await sendRaw(port, request);
+
+    expect([first.status, first.body.status, first.body.idempotentReplay]).toEqual([
+      200,
+      'PROCESSED',
+      false,
+    ]);
+    expect(again.status).toBe(200);
+    expect(again.body).toEqual({ ...first.body, idempotentReplay: true });
+  });
+
   const invalid: [string, JsonBody, string][] = [
     ['OPENING', { kind: 'OPENING' }, 'kind'],
     ['an unknown kind', { kind: 'BONUS' }, 'kind'],

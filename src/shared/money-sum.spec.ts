@@ -33,11 +33,12 @@ function fromUntyped(input: unknown): MoneySum {
 }
 
 describe('MoneySum construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only from, zero and fromMoney build one
       new MoneySum(1n, 'BRL');
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 

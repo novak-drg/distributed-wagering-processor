@@ -13,6 +13,7 @@ import type {
 import type { RetryPendingReferencesReport } from '../../../src/wagering/application/retry-pending-references.contract.ts';
 import { RetryPendingReferencesUseCase } from '../../../src/wagering/application/retry-pending-references.use-case.ts';
 import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../../src/wagering/domain/wager-transaction-repository.ts';
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { ReconcileWalletUseCase } from '../../../src/wallet/application/reconcile-wallet.use-case.ts';
@@ -21,10 +22,16 @@ import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persist
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import type { TestDatabase } from '../support/database.ts';
 import {
+  brl,
   CapturingLogger,
+  command,
+  createHarness,
   expectWalletIntact,
+  FixedClock,
   type Harness,
+  newWallet,
   ScriptedIdGenerator,
+  type WalletRef,
 } from '../wagering-application/support.ts';
 
 // The reference retry worker built from the real repositories over a test database, as one
@@ -67,20 +74,20 @@ export function createWorker(db: TestDatabase, options: WorkerOptions): Worker {
   const transactions = new MikroOrmWagerTransactionRepository(runner);
   const metrics = new InMemoryMetrics();
   const logger = new CapturingLogger();
-  const worker = new RetryPendingReferencesUseCase(
+  const worker = new RetryPendingReferencesUseCase({
     runner,
-    options.wallets?.(wallets) ?? wallets,
-    options.transactions?.(transactions) ?? transactions,
-    new MikroOrmOutboxRepository(runner),
-    options.clock,
-    new ScriptedIdGenerator(),
+    wallets: options.wallets?.(wallets) ?? wallets,
+    transactions: options.transactions?.(transactions) ?? transactions,
+    outbox: new MikroOrmOutboxRepository(runner),
+    clock: options.clock,
+    ids: new ScriptedIdGenerator(),
     metrics,
     logger,
-    {
+    options: {
       maxAttempts: options.maxAttempts ?? TEST_MAX_ATTEMPTS,
       batchSize: options.batchSize ?? 20,
     },
-  );
+  });
   return { worker, metrics, logger };
 }
 
@@ -212,4 +219,69 @@ export async function holdWalletLock(
       await holding;
     },
   };
+}
+
+export interface WaitingChain {
+  readonly wallet: WalletRef;
+  /** A WIN that waited once for its BET, which has arrived since: due at start + 3 000. */
+  readonly win: WagerTransaction;
+  /** A ROLLBACK of that WIN, which found it waiting once: due at start + 3 010, right after it. */
+  readonly rollback: WagerTransaction;
+  /** A REFUND of another wallet whose BET has arrived: due at start + 3 010 too, after the ROLLBACK. */
+  readonly other: WagerTransaction;
+  readonly otherWallet: WalletRef;
+}
+
+/**
+ * Two transactions of one wallet where the second depends on the first, both at their last attempt
+ * (the retry limit of the workers that see them must be 1), plus one transaction of another wallet.
+ * Settled in order, the WIN is PROCESSED and then the ROLLBACK undoes it.
+ */
+export async function waitingChain(db: TestDatabase, start: Date): Promise<WaitingChain> {
+  const clock = new FixedClock(start);
+  const arrivals = createHarness(db, { clock });
+  const wallet = await newWallet(db, '100.00');
+  const otherWallet = await newWallet(db, '100.00');
+  const betId = `ext-bet-${Bun.randomUUIDv7()}`;
+  const winId = `ext-win-${Bun.randomUUIDv7()}`;
+  const otherBetId = `ext-bet-${Bun.randomUUIDv7()}`;
+  const win = await arrive(
+    arrivals,
+    command(wallet, {
+      kind: WagerTransactionKind.Win,
+      externalTransactionId: winId,
+      referenceExternalTransactionId: betId,
+      money: brl('10.00'),
+    }),
+  );
+  clock.set(at(start, 10));
+  const rollback = await arrive(
+    arrivals,
+    command(wallet, {
+      kind: WagerTransactionKind.Rollback,
+      referenceExternalTransactionId: winId,
+      money: brl('10.00'),
+    }),
+  );
+  // One retry each before the BET arrives: the WIN, then the ROLLBACK, which finds it waiting.
+  for (const offset of [1_000, 1_010]) {
+    const retry = createWorker(db, { clock: new FixedClock(at(start, offset)), maxAttempts: 1 });
+    expect(await retry.worker.runOnce()).toEqual(report({ examined: 1, rescheduled: 1 }));
+  }
+  clock.set(at(start, 2_000));
+  await arrive(arrivals, command(wallet, { externalTransactionId: betId, money: brl('25.00') }));
+  clock.set(at(start, 2_010));
+  const other = await arrive(
+    arrivals,
+    command(otherWallet, {
+      kind: WagerTransactionKind.Refund,
+      referenceExternalTransactionId: otherBetId,
+      money: brl('10.00'),
+    }),
+  );
+  await arrive(
+    arrivals,
+    command(otherWallet, { externalTransactionId: otherBetId, money: brl('10.00') }),
+  );
+  return { wallet, win, rollback, other, otherWallet };
 }

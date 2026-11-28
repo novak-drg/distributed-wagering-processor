@@ -43,6 +43,7 @@ import {
 const BET_STATEMENTS = [
   'START',
   'SELECT',
+  'SELECT wager_transactions',
   'SELECT wallets',
   'SELECT wager_transactions',
   'SELECT wager_transactions',
@@ -174,7 +175,7 @@ describe('a bet over HTTP', () => {
       ).toEqual([]);
       expect(childrenOf(tracing.spans(), statement)).toEqual([]);
     }
-    expect(statements[2]?.attributes).toEqual({
+    expect(statements[3]?.attributes).toEqual({
       'db.system.name': 'postgresql',
       'db.operation.name': 'SELECT',
       'db.collection.name': 'wallets',
@@ -296,7 +297,7 @@ describe('a bet waiting for the wallet lock', () => {
     const server = await serverSpanOf(caller);
     const statements = childrenOf(tracing.spans(), onlyChild(server, 'db transaction'));
     expect(namesOf(statements)).toEqual(BET_STATEMENTS);
-    const lockedRead = statements[2] as ReadableSpan;
+    const lockedRead = statements[3] as ReadableSpan;
     expect(lockedRead.name).toBe('SELECT wallets');
     // Started before PostgreSQL showed it waiting, ended after the release began: the whole wait.
     expect(durationMs(lockedRead)).toBeGreaterThanOrEqual(releasedAt.perf - waitSeenAt);
@@ -348,8 +349,14 @@ describe('a bet whose lock wait runs out', () => {
     expect(transaction.status).toEqual({ code: SpanStatusCode.ERROR });
     expect(transaction.attributes).toEqual({ 'error.type': 'LOCK_TIMEOUT' });
     const statements = childrenOf(tracing.spans(), transaction);
-    expect(namesOf(statements)).toEqual(['START', 'SELECT', 'SELECT wallets', 'ROLLBACK']);
-    const lockedRead = statements[2] as ReadableSpan;
+    expect(namesOf(statements)).toEqual([
+      'START',
+      'SELECT',
+      'SELECT wager_transactions',
+      'SELECT wallets',
+      'ROLLBACK',
+    ]);
+    const lockedRead = statements[3] as ReadableSpan;
     expect(lockedRead.status).toEqual({ code: SpanStatusCode.ERROR });
     expect(lockedRead.attributes['error.type']).toBe('55P03');
     expect(durationMs(lockedRead)).toBeGreaterThanOrEqual(LOCK_TIMEOUT_MS - 1);

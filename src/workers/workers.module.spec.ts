@@ -178,4 +178,19 @@ describe('worker passes', () => {
     expect(await pendingReferencesPass(examining(19), 20)()).toBe('IDLE');
     expect(await pendingReferencesPass(examining(0), 20)()).toBe('IDLE');
   });
+
+  it('hands the stop request of the loop to the reference worker', async () => {
+    const received: (AbortSignal | undefined)[] = [];
+    const worker = {
+      runOnce: async (stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport> => {
+        received.push(stopRequested);
+        return { examined: 0, processed: 0, rejected: 0, rescheduled: 0, failed: 0, skipped: 0 };
+      },
+    };
+    const stop = new AbortController();
+
+    await pendingReferencesPass(worker, 20)(stop.signal);
+
+    expect(received).toEqual([stop.signal]);
+  });
 });

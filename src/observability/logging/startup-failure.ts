@@ -1,6 +1,6 @@
 import pino, { type DestinationStream } from 'pino';
 import { ConfigError } from '../../config/env.schema.ts';
-import { safeErrorFields } from '../../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../../shared/error-fields.ts';
 
 export const STARTUP_FAILURE_MESSAGE = 'application failed to start';
 
@@ -13,8 +13,7 @@ export function startupFailureFields(error: unknown): Record<string, unknown> {
   if (error instanceof ConfigError) {
     return { errorName: error.name, problems: [...error.problems] };
   }
-  const { stack: _stack, ...fields } = safeErrorFields(error);
-  return fields;
+  return safeErrorFieldsWithoutStack(error);
 }
 
 /**

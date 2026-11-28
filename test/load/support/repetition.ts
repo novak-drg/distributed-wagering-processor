@@ -16,7 +16,12 @@ import {
   scrapeAll,
 } from './metrics.ts';
 import { QUIET_LIMITS, waitForOutboxPublished, waitForQuiet } from './quiet.ts';
-import type { CheckResult, OutboxGaugeSample, RepetitionReport } from './report.ts';
+import type {
+  CheckResult,
+  HotClientsReport,
+  OutboxGaugeSample,
+  RepetitionReport,
+} from './report.ts';
 import { summarize } from './stats.ts';
 import {
   type ClientAnswer,
@@ -424,6 +429,38 @@ export interface HttpRepetitionPlan {
   readonly request: (worker: number, iteration: number) => Promise<RequestRecord>;
   /** The scenario's own checks (its oracle), run once the system is quiet. */
   readonly verify: (metrics: WindowMetrics) => Promise<readonly CheckResult[]>;
+  /**
+   * Clients on a hot wallet, driven in the same window as the others and reported apart (the
+   * hot-cold scenario); `request` is then the cold wallets' clients alone.
+   */
+  readonly hot?: {
+    readonly concurrency: number;
+    /** One request of hot client `worker`, numbered from 0; never throws. */
+    readonly request: (worker: number, iteration: number) => Promise<RequestRecord>;
+  };
+}
+
+/** What the hot wallet's clients measured in a window. */
+export function hotClientsReportOf(
+  concurrency: number,
+  loop: ClosedLoopResult,
+  expectedStatuses: ReadonlySet<number>,
+): HotClientsReport {
+  return {
+    concurrency,
+    throughputPerSecond: loop.completedInWindow / (loop.windowMs / 1000),
+    latency: summarize(loop.samplesMs),
+    byStatus: loop.byStatus,
+    byCode: loop.byCode,
+    errorRate: errorRateOf(loop.byStatus, expectedStatuses) ?? Number.NaN,
+    completedInWindow: loop.completedInWindow,
+    inFlightAtEnd: loop.inFlightAtEnd,
+  };
+}
+
+/** The window checks of the hot wallet's clients, named apart from the others'. */
+export function hotWindowChecks(loop: ClosedLoopResult): CheckResult[] {
+  return windowChecks(loop).map((check) => ({ ...check, name: `${check.name} (hot wallet)` }));
 }
 
 /** Throws when an instance of the context is not running: the repetition cannot run. */
@@ -647,9 +684,9 @@ export async function finishRepetition(end: RepetitionEnd): Promise<RepetitionRe
 }
 
 /**
- * One repetition of an HTTP scenario: the closed loop with the database counters and the CPU read
- * at the edges of the window and the /metrics from its opening, then finishRepetition over the
- * window.
+ * One repetition of an HTTP scenario: the closed loop (a second one beside it for the plan's hot
+ * clients) with the database counters and the CPU read at the edges of the window and the /metrics
+ * from its opening, then finishRepetition over the window.
  */
 export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<RepetitionReport> {
   const { context } = plan;
@@ -669,12 +706,19 @@ export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<Repet
     gaugesEndDelayMs: warmupMs + durationMs,
   });
   try {
-    const loop = await runClosedLoop({
-      concurrency: plan.concurrency,
-      warmupMs,
-      durationMs,
-      request: plan.request,
-    });
+    const { hot } = plan;
+    // Started in the same tick, so both windows open and close together.
+    const [loop, hotLoop] = await Promise.all([
+      runClosedLoop({ concurrency: plan.concurrency, warmupMs, durationMs, request: plan.request }),
+      hot === undefined
+        ? undefined
+        : runClosedLoop({
+            concurrency: hot.concurrency,
+            warmupMs,
+            durationMs,
+            request: hot.request,
+          }),
+    ]);
     const [windowStart, windowEnd, cpuFrom, cpuTo] = await Promise.all([
       atStart.result(),
       atEnd.result(),
@@ -705,8 +749,14 @@ export async function runHttpRepetition(plan: HttpRepetitionPlan): Promise<Repet
         generatorCpuPercent: loop.generatorCpuPercent,
         cpu: cpuReportOf(instances, cpuFrom, cpuTo),
         sqlCommitsPerSecond: commitsPerSecond(windowStart, windowEnd),
+        ...(hot === undefined || hotLoop === undefined
+          ? {}
+          : { hot: hotClientsReportOf(hot.concurrency, hotLoop, plan.expectedStatuses) }),
       },
-      loadChecks: windowChecks(loop),
+      loadChecks: [
+        ...windowChecks(loop),
+        ...(hotLoop === undefined ? [] : hotWindowChecks(hotLoop)),
+      ],
       walletIds: plan.walletIds,
       metrics,
       verify: plan.verify,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import type { InboxMessage } from '../../messaging/domain/inbox-message.ts';
+import { InboxMessage } from '../../messaging/domain/inbox-message.ts';
 import type { InboxRepository } from '../../messaging/domain/inbox-repository.ts';
 import type { OutboxRepository } from '../../messaging/domain/outbox-repository.ts';
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
@@ -103,22 +103,23 @@ interface Ports {
 
 function useCase(calls: string[], ports: Ports = {}): ApplyWagerTransactionUseCase {
   let sequence = 0;
-  return new ApplyWagerTransactionUseCase(
-    ports.runner ?? untouchable<TransactionRunner>('runner', calls),
-    ports.wallets ?? untouchable<WalletRepository>('wallets', calls),
-    ports.transactions ?? untouchable<WagerTransactionRepository>('transactions', calls),
-    ports.inbox ?? untouchable<InboxRepository>('inbox', calls),
-    untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date(NOW) },
-    {
+  return new ApplyWagerTransactionUseCase({
+    runner: ports.runner ?? untouchable<TransactionRunner>('runner', calls),
+    wallets: ports.wallets ?? untouchable<WalletRepository>('wallets', calls),
+    transactions:
+      ports.transactions ?? untouchable<WagerTransactionRepository>('transactions', calls),
+    inbox: ports.inbox ?? untouchable<InboxRepository>('inbox', calls),
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: {
       next: () => {
         sequence += 1;
         return `id-${sequence}`;
       },
     },
-    recordingMetrics(calls, ports.observed),
-    recordingLogger(calls, ports.lines ?? []),
-  );
+    metrics: recordingMetrics(calls, ports.observed),
+    logger: recordingLogger(calls, ports.lines ?? []),
+  });
 }
 
 /** A runner that records its call and runs the work, as one SQL transaction would. */
@@ -468,10 +469,28 @@ describe('ApplyWagerTransactionUseCase when only the lookup by provider pair fin
     expect(byProvider.outcome).toEqual(byKey.outcome);
     expect(byProvider.processed).toEqual([NOW]);
     expect(byKey.processed).toEqual([NOW]);
-    // The same calls, but the lookup by provider pair that only the second one makes.
-    expect(
-      byProvider.calls.filter((call) => call !== 'transactions.findByProviderAndExternalId'),
-    ).toEqual(byKey.calls);
+    // The same calls, but the lock and the two lookups under it that only the second one makes.
+    const answered = [
+      'inbox.markProcessed',
+      'metrics.increment:wager_transactions_total',
+      'logger.info',
+      'metrics.observe',
+    ];
+    expect(byKey.calls).toEqual([
+      'runner.run',
+      'inbox.insertIfAbsent',
+      'transactions.findByIdempotencyKey',
+      ...answered,
+    ]);
+    expect(byProvider.calls).toEqual([
+      'runner.run',
+      'inbox.insertIfAbsent',
+      'transactions.findByIdempotencyKey',
+      'wallets.lockById',
+      'transactions.findByIdempotencyKey',
+      'transactions.findByProviderAndExternalId',
+      ...answered,
+    ]);
   });
 
   it('writes no failure line on an outcome', async () => {
@@ -483,6 +502,112 @@ describe('ApplyWagerTransactionUseCase when only the lookup by provider pair fin
 
     expect(lines.map((line) => [line.level, line.message])).toEqual([
       ['info', 'wager transaction handled'],
+    ]);
+  });
+});
+
+describe('ApplyWagerTransactionUseCase and the wallet lock', () => {
+  it('answers a replay found by key before the lock, without taking it', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+
+    const { outcome, calls } = await lookups(cmd, { byKey: row });
+
+    expect(outcome).toEqual({ type: 'RESULT', transaction: row, idempotentReplay: true });
+    expect(calls).toEqual([
+      'runner.run',
+      'transactions.findByIdempotencyKey',
+      'metrics.increment:wager_transactions_total',
+      'logger.info',
+      'metrics.observe',
+    ]);
+  });
+
+  it('answers a key used with another payload as a conflict before the lock, without taking it', async () => {
+    const cmd = command();
+
+    const { outcome, calls } = await lookups(cmd, {
+      byKey: stored(cmd, cmd.idempotencyKey, 'f'.repeat(64)),
+    });
+
+    expect(outcome).toEqual({ type: 'IDEMPOTENCY_CONFLICT' });
+    expect(calls).toEqual([
+      'runner.run',
+      'transactions.findByIdempotencyKey',
+      'metrics.increment:idempotency_conflicts_total',
+      'logger.info',
+      'metrics.observe',
+    ]);
+  });
+
+  it('reads the key again under the lock when the read before it finds nothing', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+    // The original commits while this request waits for the lock.
+    const reads = [undefined, row];
+    const calls: string[] = [];
+
+    const outcome = await useCase(calls, {
+      runner: passingRunner(calls),
+      wallets: stub<WalletRepository>('wallets', calls, { lockById: async () => undefined }),
+      transactions: stub<WagerTransactionRepository>('transactions', calls, {
+        findByIdempotencyKey: async () => reads.shift(),
+      }),
+    }).execute(cmd, { correlationId: 'correlation-1' });
+
+    expect(outcome).toEqual({ type: 'RESULT', transaction: row, idempotentReplay: true });
+    expect(calls).toEqual([
+      'runner.run',
+      'transactions.findByIdempotencyKey',
+      'wallets.lockById',
+      'transactions.findByIdempotencyKey',
+      'metrics.increment:wager_transactions_total',
+      'logger.info',
+      'metrics.observe',
+    ]);
+  });
+
+  it('reads the key only under the lock for a delivery evaluated again', async () => {
+    const cmd = command();
+    const row = stored(cmd, cmd.idempotencyKey, computePayloadHash(cmd));
+    const calls: string[] = [];
+    // An earlier delivery of this message ended without effect.
+    const unprocessed = InboxMessage.rehydrate({
+      messageId: 'message-1',
+      consumerName: 'wager-transactions-consumer',
+      payloadHash: computePayloadHash(cmd),
+      receivedAt: NOW,
+    });
+
+    const outcome = await useCase(calls, {
+      runner: passingRunner(calls),
+      wallets: stub<WalletRepository>('wallets', calls, { lockById: async () => undefined }),
+      transactions: stub<WagerTransactionRepository>('transactions', calls, {
+        findByIdempotencyKey: async () => row,
+      }),
+      inbox: stub<InboxRepository>('inbox', calls, {
+        insertIfAbsent: async () => false,
+        find: async () => unprocessed,
+        markProcessed: async () => {},
+      }),
+    }).execute(cmd, {
+      correlationId: 'correlation-1',
+      inbox: { consumerName: 'wager-transactions-consumer', messageId: 'message-1' },
+    });
+
+    expect(outcome).toEqual({ type: 'RESULT', transaction: row, idempotentReplay: true });
+    // Copies of it meet on the lock, where the inbox row is read again before the key.
+    expect(calls).toEqual([
+      'runner.run',
+      'inbox.insertIfAbsent',
+      'inbox.find',
+      'wallets.lockById',
+      'inbox.find',
+      'transactions.findByIdempotencyKey',
+      'inbox.markProcessed',
+      'metrics.increment:wager_transactions_total',
+      'logger.info',
+      'metrics.observe',
     ]);
   });
 });

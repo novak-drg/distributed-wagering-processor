@@ -104,6 +104,7 @@ function transactions(
     findById: unexpected,
     findByIdempotencyKey: unexpected,
     findDuePendingReferences: unexpected,
+    claimPendingReference: unexpected,
     findByProviderAndExternalId: async () => found,
     findReversalState: async (referenceTransactionId) => {
       reads.reversalLookups?.push(referenceTransactionId);

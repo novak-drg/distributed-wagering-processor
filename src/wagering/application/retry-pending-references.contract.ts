@@ -1,4 +1,8 @@
 export interface RetryPendingReferencesReport {
+  /**
+   * Due transactions the pass evaluated. The later ones of a wallet whose earlier candidate was
+   * left unresolved wait for the next pass and are not counted.
+   */
   readonly examined: number;
   readonly processed: number;
   readonly rejected: number;
@@ -10,10 +14,12 @@ export interface RetryPendingReferencesReport {
 export interface RetryPendingReferences {
   /**
    * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
-   * failure, and PendingReferencesStalledError when not one of the due transactions could be
-   * recorded.
+   * failure of the database itself (not on a lock timeout, deadlock or serialization failure of one
+   * transaction, which waits for the next pass), and PendingReferencesStalledError when not one of
+   * the due transactions could be recorded. Once `stopRequested` is aborted, it evaluates no other
+   * candidate and returns what it did so far.
    */
-  runOnce(): Promise<RetryPendingReferencesReport>;
+  runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport>;
 }
 
 /**

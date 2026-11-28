@@ -3,7 +3,7 @@ import { MikroORM } from '@mikro-orm/postgresql';
 import { type AppConfig, ConfigError, loadConfig } from '../config/env.schema.ts';
 import { buildMikroOrmOptions } from '../database/mikro-orm.config.ts';
 import { MikroOrmTransactionRunner } from '../database/mikro-orm-transaction-runner.ts';
-import { safeErrorFields } from '../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
 import type { MoneySum } from '../shared/money-sum.ts';
 import {
   checkLedgerBooks,
@@ -112,8 +112,7 @@ export function failureFields(error: unknown): Record<string, unknown> {
     // ConfigError messages list variable names and rules only.
     return { errorName: error.name, reason: error.message };
   }
-  const { stack: _stack, ...fields } = safeErrorFields(error);
-  return fields;
+  return safeErrorFieldsWithoutStack(error);
 }
 
 /** Where the command writes: the books line to `out`, a failure line to `err`. */

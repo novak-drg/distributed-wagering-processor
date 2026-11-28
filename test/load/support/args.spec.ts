@@ -19,7 +19,10 @@ function problemsOf(argv: readonly string[]): readonly string[] {
   throw new Error('the arguments were accepted');
 }
 
-/** The default plan: distinct with 1 and 32 clients on one instance, 64 clients on more. */
+/**
+ * The default plan: distinct with 1 and 32 clients on one instance, 64 clients on more; hot-cold
+ * with 4 and 64 clients everywhere.
+ */
 const plan: PlanConcurrency = (scenario, instances) => {
   if (scenario === 'queue') {
     return undefined;
@@ -27,13 +30,16 @@ const plan: PlanConcurrency = (scenario, instances) => {
   if (scenario === 'distinct') {
     return instances === 1 ? [1, 32] : [64];
   }
+  if (scenario === 'hot-cold') {
+    return [4, 64];
+  }
   return instances === 1 ? [32] : [64];
 };
 
 describe('parseLoadArgs', () => {
   test('defaults without arguments', () => {
     expect(parseLoadArgs([])).toEqual({
-      scenarios: ['distinct', 'hot', 'mixed', 'queue'],
+      scenarios: ['distinct', 'hot', 'hot-cold', 'mixed', 'queue'],
       instanceGroups: [1, 3],
       durationSeconds: 8,
       warmupSeconds: 2,
@@ -113,7 +119,7 @@ describe('parseLoadArgs', () => {
       ]),
     ).toEqual([
       'unknown option --bogus',
-      '--scenarios has unknown scenarios (known: distinct, hot, mixed, queue)',
+      '--scenarios has unknown scenarios (known: distinct, hot, hot-cold, mixed, queue)',
       '--instances must list whole numbers from 1 to 3',
       '--duration must be a whole number from 1 to 3600',
       '--concurrency must be a whole number from 1 to 64',
@@ -163,23 +169,29 @@ describe('planBlocks', () => {
       { scenario: 'distinct', instances: 1, concurrency: 1 },
       { scenario: 'distinct', instances: 1, concurrency: 32 },
       { scenario: 'hot', instances: 1, concurrency: 32 },
+      { scenario: 'hot-cold', instances: 1, concurrency: 4 },
+      { scenario: 'hot-cold', instances: 1, concurrency: 64 },
       { scenario: 'mixed', instances: 1, concurrency: 32 },
       { scenario: 'queue', instances: 1 },
       { scenario: 'distinct', instances: 3, concurrency: 64 },
       { scenario: 'hot', instances: 3, concurrency: 64 },
+      { scenario: 'hot-cold', instances: 3, concurrency: 4 },
+      { scenario: 'hot-cold', instances: 3, concurrency: 64 },
       { scenario: 'mixed', instances: 3, concurrency: 64 },
       { scenario: 'queue', instances: 3 },
     ]);
   });
 
-  test('--concurrency removes the 1-client block and sets every HTTP block', () => {
+  test('--concurrency removes the 1-client and baseline blocks and sets every HTTP block', () => {
     expect(planBlocks(parseLoadArgs(['--concurrency', '16']), plan)).toEqual([
       { scenario: 'distinct', instances: 1, concurrency: 16 },
       { scenario: 'hot', instances: 1, concurrency: 16 },
+      { scenario: 'hot-cold', instances: 1, concurrency: 16 },
       { scenario: 'mixed', instances: 1, concurrency: 16 },
       { scenario: 'queue', instances: 1 },
       { scenario: 'distinct', instances: 3, concurrency: 16 },
       { scenario: 'hot', instances: 3, concurrency: 16 },
+      { scenario: 'hot-cold', instances: 3, concurrency: 16 },
       { scenario: 'mixed', instances: 3, concurrency: 16 },
       { scenario: 'queue', instances: 3 },
     ]);

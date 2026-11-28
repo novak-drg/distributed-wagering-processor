@@ -1,13 +1,15 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import type { MikroORM } from '@mikro-orm/postgresql';
-import { TransientFailureError } from '../../../src/shared/errors.ts';
+import type { RetryPendingReferencesReport } from '../../../src/wagering/application/retry-pending-references.contract.ts';
 import { FailureCode } from '../../../src/wagering/domain/failure-code.ts';
 import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
+import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
+  bound,
   brl,
   command,
   createHarness,
@@ -33,6 +35,7 @@ import {
   linesOf,
   report,
   runnerOver,
+  waitingChain,
   waitingCount,
 } from './support.ts';
 
@@ -132,11 +135,11 @@ describe('a transaction waiting for its reference', () => {
         'WalletBalanceChanged',
       ]);
       const [waiting, processed, changed] = events.map((event) => event.payload);
-      expect(waiting?.correlationId).toBe(ARRIVAL.correlationId);
-      // A correlation id of the resolution, shared by its events, and no causation.
-      const correlationId = processed?.correlationId;
-      expect(correlationId).not.toBe(ARRIVAL.correlationId);
-      expect(changed?.correlationId).toBe(correlationId);
+      // The resolution carries the correlation id of the request that stored it, and no causation.
+      const { correlationId } = ARRIVAL;
+      for (const event of [waiting, processed, changed]) {
+        expect(event?.correlationId).toBe(correlationId);
+      }
       for (const event of [processed, changed]) {
         expect(event).not.toHaveProperty('causationId');
         expect(event?.occurredAt).toBe(at(T0, 1_000).toISOString());
@@ -166,6 +169,45 @@ describe('a transaction waiting for its reference', () => {
         },
       ]);
       expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00', '75.00']);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'gets a correlation id of its own for a row that has none, as one stored before the column existed',
+    async () => {
+      const { clock, arrivals, worker, logger } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refund = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Refund, 'ext-bet-8'),
+      );
+      const correlationOf = async () =>
+        (
+          await db.sql<{ correlation_id: string | null }>(
+            'SELECT correlation_id FROM wager_transactions WHERE id = ?',
+            [refund.id],
+          )
+        )[0]?.correlation_id;
+      expect(await correlationOf()).toBe(ARRIVAL.correlationId);
+      await db.sql('UPDATE wager_transactions SET correlation_id = NULL WHERE id = ?', [refund.id]);
+      clock.set(at(T0, 500));
+      await arrive(arrivals, bet(wallet, 'ext-bet-8'));
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+
+      const [, processed, changed] = (await eventsOf(db, refund.id)).map((event) => event.payload);
+      const correlationId = processed?.correlationId;
+      expect(correlationId).toEqual(expect.any(String));
+      expect(correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(changed?.correlationId).toBe(correlationId);
+      expect(
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.correlationId),
+      ).toEqual([correlationId]);
+      // Never written after the insert, so the resolution leaves the column as it found it.
+      expect(await correlationOf()).toBeNull();
       await expectReconciled(db, wallet.id);
     },
     TIMEOUT_MS,
@@ -224,7 +266,7 @@ describe('a transaction waiting for its reference', () => {
         failureCode: 'REFERENCE_NOT_FOUND',
         rejectedAt: at(T0, 7_000).toISOString(),
       });
-      expect(events[1]?.payload.correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(events[1]?.payload.correlationId).toBe(ARRIVAL.correlationId);
       expect(await ledgerOf(db, wallet.id)).toHaveLength(1);
 
       clock.set(at(T0, 3_600_000));
@@ -244,11 +286,10 @@ describe('a transaction waiting for its reference', () => {
         ['info', 'RESCHEDULED', 2, undefined],
         ['info', 'REJECTED', 2, 'REFERENCE_NOT_FOUND'],
       ]);
-      // Three resolutions, three correlation ids.
+      // Three resolutions, each with the correlation id of the request.
       expect(
-        new Set(linesOf(logger, 'pending reference handled').map((l) => l.fields.correlationId))
-          .size,
-      ).toBe(3);
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.correlationId),
+      ).toEqual([ARRIVAL.correlationId, ARRIVAL.correlationId, ARRIVAL.correlationId]);
       expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00']);
       await expectReconciled(db, wallet.id);
     },
@@ -438,7 +479,7 @@ describe('one pass', () => {
   );
 
   it(
-    'stops at a transient failure, with nothing written and no attempt counted',
+    'goes past a transaction whose wallet stays locked: the others are settled, it stays due with no attempt counted',
     async () => {
       const clock = new FixedClock(T0);
       const arrivals = createHarness(db, { clock });
@@ -448,48 +489,146 @@ describe('one pass', () => {
         runner: runnerOver(db.orm, 200),
       });
       const locked = await newWallet(db, '100.00');
-      const free = await newWallet(db, '100.00');
+      const free = [await newWallet(db, '100.00'), await newWallet(db, '100.00')];
+      // Due first, so a pass meets the locked wallet before the others.
       const blocked = await arrive(
         arrivals,
         reversal(locked, WagerTransactionKind.Refund, 'ext-bet-5a'),
       );
-      clock.set(at(T0, 10));
-      const behind = await arrive(
-        arrivals,
-        reversal(free, WagerTransactionKind.Refund, 'ext-bet-5b'),
-      );
-      clock.set(at(T0, 20));
-      await arrive(arrivals, bet(locked, 'ext-bet-5a'));
-      await arrive(arrivals, bet(free, 'ext-bet-5b'));
-
-      clock.set(at(T0, 1_010));
-      const holder = await holdWalletLock(observer, locked.id);
-      let failure: unknown;
-      try {
-        failure = await worker.runOnce().then(
-          () => undefined,
-          (error: unknown) => error,
+      const behind: WagerTransaction[] = [];
+      for (const [index, wallet] of free.entries()) {
+        clock.set(at(T0, 10 * (index + 1)));
+        behind.push(
+          await arrive(
+            arrivals,
+            reversal(wallet, WagerTransactionKind.Refund, `ext-bet-5${index}`),
+          ),
         );
+      }
+      clock.set(at(T0, 50));
+      await arrive(arrivals, bet(locked, 'ext-bet-5a'));
+      for (const [index, wallet] of free.entries()) {
+        await arrive(arrivals, bet(wallet, `ext-bet-5${index}`));
+      }
+
+      clock.set(at(T0, 1_020));
+      const holder = await holdWalletLock(observer, locked.id);
+      let pass: RetryPendingReferencesReport;
+      try {
+        pass = await worker.runOnce();
       } finally {
         await holder.release();
       }
 
-      expect(failure).toBeInstanceOf(TransientFailureError);
-      expect((failure as TransientFailureError).reason).toBe('LOCK_TIMEOUT');
+      expect(pass).toEqual(report({ examined: 3, processed: 2 }));
+      expect(await storedTransaction(db, blocked.id)).toMatchObject({
+        status: 'PENDING_REFERENCE',
+        attempts: 0,
+        nextAttemptAt: at(T0, 1_000).toISOString(),
+      });
+      expect(await eventsOf(db, blocked.id)).toHaveLength(1);
+      for (const waiting of behind) {
+        expect(await storedTransaction(db, waiting.id)).toMatchObject({ status: 'PROCESSED' });
+      }
       expect(counter(metrics, 'transient_failures_total', { reason: 'LOCK_TIMEOUT' })).toBe(1);
-      // The pass stopped at the first one: the one behind it, on a free wallet, was not touched.
-      for (const waiting of [blocked, behind]) {
+      const deferred = linesOf(logger, 'pending reference resolution deferred');
+      expect(deferred).toEqual([
+        {
+          level: 'warn',
+          message: 'pending reference resolution deferred',
+          fields: expect.objectContaining({
+            transactionId: blocked.id,
+            walletId: locked.id,
+            providerId: blocked.providerId,
+            step: 'SETTLE',
+            errorName: 'TransientFailureError',
+            reason: 'LOCK_TIMEOUT',
+            code: '55P03',
+          }),
+        },
+      ]);
+      expect(
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.transactionId),
+      ).toEqual(behind.map((waiting) => waiting.id));
+      expectNothingSensitive(logger, [locked.playerId, '25.00', '100.00']);
+
+      // Once the wallet is free, the next pass settles it.
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+      for (const wallet of [locked, ...free]) {
+        await expectReconciled(db, wallet.id);
+      }
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'after a lock timeout leaves the rest of that wallet to the next pass, so a chain of the wallet resolves in order',
+    async () => {
+      const { wallet, win, rollback, other, otherWallet } = await waitingChain(db, T0);
+      // Another session holds the wallet just past the lock wait of the WIN's run, then lets go:
+      // by the time the pass reaches the ROLLBACK the wallet is free.
+      const holder = await holdWalletLock(observer, wallet.id);
+      let released = false;
+      const letGo = async (): Promise<void> => {
+        if (!released) {
+          released = true;
+          await holder.release();
+        }
+      };
+      const { worker, logger } = createWorker(db, {
+        clock: new FixedClock(at(T0, 3_010)),
+        runner: runnerOver(db.orm, 200),
+        maxAttempts: 1,
+        wallets: (real): WalletRepository => ({
+          ...bound(real),
+          lockById: async (id) => {
+            try {
+              return await real.lockById(id);
+            } catch (error) {
+              await letGo();
+              throw error;
+            }
+          },
+        }),
+      });
+      let pass: RetryPendingReferencesReport;
+      try {
+        pass = await worker.runOnce();
+      } finally {
+        await letGo();
+      }
+
+      // The WIN was put off, the ROLLBACK of the same wallet not evaluated, the other wallet settled.
+      expect(pass).toEqual(report({ examined: 2, processed: 1 }));
+      expect(
+        linesOf(logger, 'pending reference resolution deferred').map((l) => l.fields.transactionId),
+      ).toEqual([win.id]);
+      expect(
+        linesOf(logger, 'pending reference handled').map((l) => l.fields.transactionId),
+      ).toEqual([other.id]);
+      for (const waiting of [win, rollback]) {
         expect(await storedTransaction(db, waiting.id)).toMatchObject({
           status: 'PENDING_REFERENCE',
-          attempts: 0,
-          nextAttemptAt: at(T0, waiting === blocked ? 1_000 : 1_010).toISOString(),
+          attempts: 1,
         });
       }
-      expect(logger.lines).toEqual([]);
 
       expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 2 }));
-      await expectReconciled(db, locked.id);
-      await expectReconciled(db, free.id);
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PROCESSED',
+        failureCode: null,
+        referenceTransactionId: win.id,
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [expect.any(String), 'DEBIT'],
+        [win.id, 'CREDIT'],
+        [rollback.id, 'DEBIT'],
+      ]);
+      await expectReconciled(db, wallet.id);
+      await expectReconciled(db, otherWallet.id);
     },
     TIMEOUT_MS,
   );

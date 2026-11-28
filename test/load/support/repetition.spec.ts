@@ -9,6 +9,8 @@ import {
   clientAnswerOf,
   errorRateOf,
   externalTransactionIdOf,
+  hotClientsReportOf,
+  hotWindowChecks,
   idempotencyKeyOf,
   metricsNotRead,
   networkErrorName,
@@ -277,6 +279,49 @@ describe('windowChecks', () => {
     const checks = windowChecks(loop(0, 0));
     expect(checks.map((check) => check.passed)).toEqual([false, false]);
     expect(checks[1]?.detail).toStartWith('not exercised: ');
+  });
+
+  test('the hot wallet clients have their own window checks, named apart', () => {
+    expect(hotWindowChecks(loop(10, 4))).toEqual([
+      {
+        name: 'requests in the window (hot wallet)',
+        passed: true,
+        detail:
+          '10 started in the window (latency and outcomes), 10 finished in it (throughput), 0 in flight at its end, 10 sent',
+      },
+      {
+        name: 'requests answered as expected (hot wallet)',
+        passed: false,
+        detail:
+          '4 of 10 requests started in the window had the success their operation expects; at least 50% required',
+      },
+    ]);
+  });
+
+  test("the hot wallet clients' report keeps their requests apart: rate, latency, statuses, codes", () => {
+    const hot = hotClientsReportOf(
+      60,
+      {
+        ...loop(4, 3),
+        windowMs: 2000,
+        samplesMs: Float64Array.from([10, 20, 30, 5000]),
+        byStatus: { '200': 3, '503': 1 },
+        byCode: { TEMPORARILY_UNAVAILABLE: 1 },
+        completedInWindow: 3,
+        inFlightAtEnd: 1,
+      },
+      new Set([200]),
+    );
+    expect(hot).toEqual({
+      concurrency: 60,
+      throughputPerSecond: 1.5,
+      latency: { count: 4, p50: 20, p95: 5000, p99: 5000, max: 5000, mean: 1265 },
+      byStatus: { '200': 3, '503': 1 },
+      byCode: { TEMPORARILY_UNAVAILABLE: 1 },
+      errorRate: 0.25,
+      completedInWindow: 3,
+      inFlightAtEnd: 1,
+    });
   });
 
   test('only 200 PROCESSED is the success of a new BET', () => {

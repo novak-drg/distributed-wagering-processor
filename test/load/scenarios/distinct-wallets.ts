@@ -28,14 +28,14 @@ import {
   storedTransactionsOf,
   unknownOutcomesResolved,
 } from '../support/verify.ts';
-import type { Scenario } from './scenario.ts';
+import type { Scenario, ScenarioContext } from './scenario.ts';
 
 // Throughput without contention: client w only uses wallets 4w to 4w + 3, in turn, so no two
 // requests are ever in flight on the same wallet. Every request is a new BET of 1.00.
 
-const WALLETS_PER_CLIENT = 4;
+export const WALLETS_PER_CLIENT = 4;
 const INITIAL_BALANCE = '1000000.00';
-const BET_AMOUNT = '1.00';
+export const BET_AMOUNT = '1.00';
 const ROUND_ID = 'round-distinct';
 const GAME_ID = 'game-load';
 const EXPECTED_STATUSES: ReadonlySet<number> = new Set([200]);
@@ -75,6 +75,39 @@ export function expectedBalances(
     }
   }
   return new Map([...balances].map(([walletId, balance]) => [walletId, balance.toJSON().amount]));
+}
+
+/**
+ * The oracle of BETs of 1.00, once the system is quiet: the unknown outcomes looked up, every BET
+ * PROCESSED, the answers against the database, nothing stored that was not sent, and each
+ * wallet's balance.
+ */
+export async function verifyBets(
+  context: ScenarioContext,
+  wallets: readonly LoadWallet[],
+  sent: readonly SentBet[],
+): Promise<CheckResult[]> {
+  const api = liveApi(context);
+  const answers = sent.map((bet) => bet.answer);
+  const unknown = answers
+    .filter((answer) => !KNOWN_OUTCOME_STATUSES.has(answer.status))
+    .map((answer) => answer.externalTransactionId);
+  const resolved =
+    api === undefined || unknown.length === 0
+      ? new Map<string, ResolvedOutcome>()
+      : await resolveOutcomes(api, context.providerId, unknown);
+  const walletIds = wallets.map((wallet) => wallet.id);
+  const stored = await storedTransactionsOf(context.db, walletIds);
+  return [
+    unknownOutcomesResolved(answers, resolved),
+    betsAsExpected(answers, resolved),
+    answersMatchDatabase(answers, stored, resolved),
+    noTransactionNotSent(new Set(answers.map((answer) => answer.key)), stored),
+    balancesMatchClient(
+      expectedBalances(wallets, sent, resolved),
+      await storedBalances(context.db, walletIds),
+    ),
+  ];
 }
 
 export const distinctWallets: Scenario = {
@@ -127,38 +160,14 @@ export const distinctWallets: Scenario = {
       return { ...requestRecordOf(answer), succeeded: answeredProcessed(answer) };
     };
 
-    const walletIds = wallets.map((wallet) => wallet.id);
-    const verify = async (): Promise<CheckResult[]> => {
-      const api = liveApi(context);
-      const answers = sent.map((bet) => bet.answer);
-      const unknown = answers
-        .filter((answer) => !KNOWN_OUTCOME_STATUSES.has(answer.status))
-        .map((answer) => answer.externalTransactionId);
-      const resolved =
-        api === undefined || unknown.length === 0
-          ? new Map<string, ResolvedOutcome>()
-          : await resolveOutcomes(api, context.providerId, unknown);
-      const stored = await storedTransactionsOf(context.db, walletIds);
-      return [
-        unknownOutcomesResolved(answers, resolved),
-        betsAsExpected(answers, resolved),
-        answersMatchDatabase(answers, stored, resolved),
-        noTransactionNotSent(new Set(answers.map((answer) => answer.key)), stored),
-        balancesMatchClient(
-          expectedBalances(wallets, sent, resolved),
-          await storedBalances(context.db, walletIds),
-        ),
-      ];
-    };
-
     return runHttpRepetition({
       context,
       repetition,
       concurrency,
       expectedStatuses: EXPECTED_STATUSES,
-      walletIds,
+      walletIds: wallets.map((wallet) => wallet.id),
       request,
-      verify,
+      verify: () => verifyBets(context, wallets, sent),
     });
   },
 };

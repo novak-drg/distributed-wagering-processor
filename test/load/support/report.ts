@@ -30,6 +30,21 @@ export interface OutboxGaugeSample {
   readonly oldestAgeSeconds: number;
 }
 
+/** The clients on the hot wallet of a hot-cold repetition, in the same window as the others. */
+export interface HotClientsReport {
+  readonly concurrency: number;
+  /** Requests that finished inside the window ÷ its duration. */
+  readonly throughputPerSecond: number;
+  /** Every request that started inside the window, those that ended after it included. */
+  readonly latency: LatencySummary;
+  readonly byStatus: Readonly<Record<string, number>>;
+  readonly byCode: Readonly<Record<string, number>>;
+  /** Share of unexpected statuses among those requests; NaN without any (null in report.json). */
+  readonly errorRate: number;
+  readonly completedInWindow: number;
+  readonly inFlightAtEnd: number;
+}
+
 export interface RepetitionReport {
   readonly repetition: number;
   /**
@@ -72,6 +87,11 @@ export interface RepetitionReport {
     /** The gauges read every second during the window, in order; absent when they were not read. */
     readonly gaugeSeries?: readonly OutboxGaugeSample[];
   };
+  /**
+   * Hot-cold only, when the block has clients on the hot wallet: those clients. The request
+   * numbers above are then the cold wallets' clients alone.
+   */
+  readonly hot?: HotClientsReport;
   /** Queue scenario only. */
   readonly queue?: {
     readonly sent: number;
@@ -98,6 +118,14 @@ export interface BlockReport {
   readonly p99: Spread;
   readonly errorRate: Spread;
   readonly outboxLagP99: Spread;
+  /** The same statistics of the clients on the hot wallet, when a repetition had them. */
+  readonly hot?: {
+    readonly throughput: Spread;
+    readonly p50: Spread;
+    readonly p95: Spread;
+    readonly p99: Spread;
+    readonly errorRate: Spread;
+  };
   /**
    * Why the block stopped before its last repetition (an error name and our own message, never a
    * database or broker message); absent when every repetition ran.
@@ -131,6 +159,7 @@ export interface BlockInput {
  */
 export function blockReport(input: BlockInput): BlockReport {
   const { repetitions } = input;
+  const hot = repetitions.flatMap((rep) => (rep.hot === undefined ? [] : [rep.hot]));
   return {
     scenario: input.scenario,
     instances: input.instances,
@@ -142,6 +171,17 @@ export function blockReport(input: BlockInput): BlockReport {
     p99: spreadOfPresent(repetitions.map((rep) => rep.latency.p99)),
     errorRate: spreadOfPresent(repetitions.map((rep) => rep.errorRate)),
     outboxLagP99: spreadOfPresent(repetitions.map((rep) => rep.outbox.lag.p99)),
+    ...(hot.length === 0
+      ? {}
+      : {
+          hot: {
+            throughput: spreadOfPresent(hot.map((clients) => clients.throughputPerSecond)),
+            p50: spreadOfPresent(hot.map((clients) => clients.latency.p50)),
+            p95: spreadOfPresent(hot.map((clients) => clients.latency.p95)),
+            p99: spreadOfPresent(hot.map((clients) => clients.latency.p99)),
+            errorRate: spreadOfPresent(hot.map((clients) => clients.errorRate)),
+          },
+        }),
     ...(input.failure === undefined ? {} : { failure: input.failure }),
   };
 }

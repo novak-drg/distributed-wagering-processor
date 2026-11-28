@@ -18,16 +18,18 @@ import {
 import { RetryPendingReferencesUseCase } from './retry-pending-references.use-case.ts';
 
 const NOW = new Date('2026-11-27T12:00:00.000Z');
+const WALLET_A = '0192f291-27dd-7d3f-8071-5f8685deef37';
+const WALLET_B = '0192f291-27dd-7d3f-8071-5f8685deef38';
 
 /** A REFUND waiting for its reference since a minute before NOW, so it is due. */
-function waiting(id: string): WagerTransaction {
+function waiting(id: string, walletId = WALLET_A): WagerTransaction {
   const tx = WagerTransaction.create({
     id,
     providerId: 'provider-a',
     externalTransactionId: `refund-${id}`,
     idempotencyKey: `provider-a:refund-${id}`,
     payloadHash: 'a'.repeat(64),
-    walletId: '0192f291-27dd-7d3f-8071-5f8685deef37',
+    walletId,
     playerId: 'player-1',
     roundId: 'round-1',
     gameId: 'game-1',
@@ -89,18 +91,96 @@ function build(
     get: (target, property, receiver) =>
       property === 'findDuePendingReferences' ? findDue : Reflect.get(target, property, receiver),
   });
-  const useCase = new RetryPendingReferencesUseCase(
+  const useCase = new RetryPendingReferencesUseCase({
     runner,
-    untouchable<WalletRepository>('wallets', calls),
+    wallets: untouchable<WalletRepository>('wallets', calls),
     transactions,
-    untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date(NOW) },
-    untouchable<IdGenerator>('ids', calls),
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: untouchable<IdGenerator>('ids', calls),
     metrics,
-    untouchable<ApplicationLogger>('logger', calls),
+    logger: untouchable<ApplicationLogger>('logger', calls),
     options,
-  );
+  });
   return { useCase, calls, metrics };
+}
+
+interface Pass {
+  useCase: RetryPendingReferencesUseCase;
+  /** `level:message:transactionId:step:reason` of every log line, in order. */
+  lines: string[];
+  metrics: RecordingMetrics;
+  /** The port calls of the pass, in order: `claim:<id>`, `lock:<A|B>`, `reread:<id>`, `update:<id>`. */
+  calls: string[];
+}
+
+/** The due REFUNDs of buildPass: tx-1 and tx-3 of wallet A, tx-2 of wallet B, in that order. */
+const PASS_WALLETS: Readonly<Record<string, string>> = {
+  'tx-1': WALLET_A,
+  'tx-2': WALLET_B,
+  'tx-3': WALLET_A,
+};
+
+/**
+ * A pass over three due REFUNDs whose references never arrived (PASS_WALLETS). The wallet lock fails
+ * with `lockFailures`, one per call, then succeeds; the claim succeeds except for `heldIds`, or as
+ * `claim` answers.
+ */
+function buildPass(
+  lockFailures: unknown[],
+  heldIds: readonly string[] = [],
+  claim: (id: string) => boolean = (id) => !heldIds.includes(id),
+): Pass {
+  const walletNames = new Map([
+    [WALLET_A, 'A'],
+    [WALLET_B, 'B'],
+  ]);
+  const lines: string[] = [];
+  const keep =
+    (level: string) =>
+    (fields: LogFields, message: string): void => {
+      const { transactionId, step, reason } = fields;
+      lines.push(`${level}:${message}:${String(transactionId)}:${String(step)}:${String(reason)}`);
+    };
+  const calls: string[] = [];
+  const metrics = new RecordingMetrics();
+  const useCase = new RetryPendingReferencesUseCase({
+    runner: { run: (work) => work() },
+    wallets: {
+      lockById: async (id: string) => {
+        calls.push(`lock:${walletNames.get(id)}`);
+        const failure = lockFailures.shift();
+        if (failure !== undefined) {
+          throw failure;
+        }
+        return Wallet.open({ id, playerId: 'player-1', initialBalance: Money.zero('BRL'), at: NOW })
+          .wallet;
+      },
+    } as unknown as WalletRepository,
+    transactions: {
+      findDuePendingReferences: async () =>
+        Object.entries(PASS_WALLETS).map(([id, walletId]) => waiting(id, walletId)),
+      claimPendingReference: async (id: string) => {
+        calls.push(`claim:${id}`);
+        return claim(id);
+      },
+      findById: async (id: string) => {
+        calls.push(`reread:${id}`);
+        return waiting(id, PASS_WALLETS[id]);
+      },
+      findByProviderAndExternalId: async () => undefined,
+      update: async (tx: WagerTransaction) => {
+        calls.push(`update:${tx.id}`);
+      },
+    } as unknown as WagerTransactionRepository,
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: { next: () => 'correlation-1' },
+    metrics,
+    logger: { debug: keep('debug'), info: keep('info'), warn: keep('warn'), error: keep('error') },
+    options: { maxAttempts: 10, batchSize: 3 },
+  });
+  return { useCase, lines, metrics, calls };
 }
 
 describe('RetryPendingReferencesUseCase options', () => {
@@ -169,7 +249,8 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
   });
 
   it('throws PendingReferencesStalledError when not one due transaction could be recorded', async () => {
-    const due = [waiting('tx-1'), waiting('tx-2')];
+    // Two wallets: a transaction not recorded holds the later ones of its own wallet back.
+    const due = [waiting('tx-1', WALLET_A), waiting('tx-2', WALLET_B)];
     const lines: string[] = [];
     const logger: ApplicationLogger = {
       debug: () => {},
@@ -180,21 +261,24 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
       },
     };
     const metrics = new RecordingMetrics();
-    const useCase = new RetryPendingReferencesUseCase(
-      { run: (work) => work() },
-      {
+    const useCase = new RetryPendingReferencesUseCase({
+      runner: { run: (work) => work() },
+      wallets: {
         lockById: async () => {
           throw new PersistenceError({ code: 'XX000' });
         },
       } as unknown as WalletRepository,
-      { findDuePendingReferences: async () => due } as unknown as WagerTransactionRepository,
-      untouchable<OutboxRepository>('outbox', []),
-      { now: () => new Date(NOW) },
-      { next: () => 'correlation-1' },
+      transactions: {
+        findDuePendingReferences: async () => due,
+        claimPendingReference: async () => true,
+      } as unknown as WagerTransactionRepository,
+      outbox: untouchable<OutboxRepository>('outbox', []),
+      clock: { now: () => new Date(NOW) },
+      ids: { next: () => 'correlation-1' },
       metrics,
       logger,
-      { maxAttempts: 10, batchSize: 2 },
-    );
+      options: { maxAttempts: 10, batchSize: 2 },
+    });
 
     const failure = await useCase.runOnce().then(
       () => undefined,
@@ -243,20 +327,21 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     };
     const metrics = new RecordingMetrics();
     const calls: string[] = [];
-    const useCase = new RetryPendingReferencesUseCase(
-      { run: (work) => work() },
-      { lockById: async () => wallet } as unknown as WalletRepository,
-      {
+    const useCase = new RetryPendingReferencesUseCase({
+      runner: { run: (work) => work() },
+      wallets: { lockById: async () => wallet } as unknown as WalletRepository,
+      transactions: {
         findDuePendingReferences: async () => due,
+        claimPendingReference: async () => true,
         findById: async (id: string) => rereadOf(id),
       } as unknown as WagerTransactionRepository,
-      untouchable<OutboxRepository>('outbox', calls),
-      { now: () => new Date(NOW) },
-      { next: () => 'correlation-1' },
+      outbox: untouchable<OutboxRepository>('outbox', calls),
+      clock: { now: () => new Date(NOW) },
+      ids: { next: () => 'correlation-1' },
       metrics,
       logger,
-      { maxAttempts: 10, batchSize: 2 },
-    );
+      options: { maxAttempts: 10, batchSize: 2 },
+    });
 
     const report = await useCase.runOnce();
 
@@ -275,6 +360,213 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     expect(metrics.recorded).toEqual([]);
     expect(calls).toEqual([]);
   });
+
+  it('skips a transaction another instance holds, without its wallet lock, and leaves the rest of that wallet to the next pass', async () => {
+    const { useCase, lines, metrics, calls } = buildPass([], ['tx-1']);
+
+    const report = await useCase.runOnce();
+
+    // tx-3 may reference tx-1, which the other instance may not have resolved yet.
+    expect(report).toEqual({
+      examined: 2,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 1,
+      failed: 0,
+      skipped: 1,
+    });
+    expect(calls).toEqual(['claim:tx-1', 'claim:tx-2', 'lock:B', 'reread:tx-2', 'update:tx-2']);
+    expect(lines).toEqual([
+      'debug:pending reference handled:tx-1:undefined:undefined',
+      'info:pending reference handled:tx-2:undefined:undefined',
+    ]);
+    expect(metrics.recorded).toEqual([
+      { name: 'pending_reference_retries_total', labels: undefined },
+    ]);
+  });
+
+  it('leaves the rest of the wallet to the next pass when a transaction could not be recorded, and goes on with the other wallets', async () => {
+    // Both runs of tx-1 fail with an error a new run would not fix; tx-3 of the same wallet may
+    // reference it, tx-2 of the other wallet does not.
+    const { useCase, lines, calls } = buildPass([
+      new PersistenceError({ code: 'XX000' }),
+      new PersistenceError({ code: 'XX000' }),
+    ]);
+
+    const report = await useCase.runOnce();
+
+    expect(report).toEqual({
+      examined: 2,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 1,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(calls).toEqual([
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-2',
+      'lock:B',
+      'reread:tx-2',
+      'update:tx-2',
+    ]);
+    expect(lines).toEqual([
+      'error:pending reference resolution failed:tx-1:SETTLE:undefined',
+      'error:pending reference resolution failed:tx-1:RECOVER:undefined',
+      'info:pending reference handled:tx-2:undefined:undefined',
+    ]);
+  });
+
+  it('leaves the rest of the wallet to the next pass when the recovery finds the transaction held', async () => {
+    const claims = new Map([['tx-1', [true, false]]]);
+    const { useCase, lines, calls } = buildPass(
+      [new PersistenceError({ code: 'XX000' })],
+      [],
+      (id) => claims.get(id)?.shift() ?? true,
+    );
+
+    const report = await useCase.runOnce();
+
+    expect(report).toMatchObject({ examined: 2, rescheduled: 1, skipped: 1 });
+    expect(calls).toEqual([
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-1',
+      'claim:tx-2',
+      'lock:B',
+      'reread:tx-2',
+      'update:tx-2',
+    ]);
+    expect(lines).toEqual([
+      'error:pending reference resolution failed:tx-1:SETTLE:undefined',
+      'debug:pending reference handled:tx-1:undefined:undefined',
+      'info:pending reference handled:tx-2:undefined:undefined',
+    ]);
+  });
+
+  it.each(['LOCK_TIMEOUT', 'DEADLOCK', 'SERIALIZATION_FAILURE'] as const)(
+    'leaves a transaction whose run meets %s due, unchanged, with the rest of its wallet, and goes on with the other wallets',
+    async (reason) => {
+      const failure = new TransientFailureError(reason, 'SQLSTATE');
+      const { useCase, lines, metrics, calls } = buildPass([failure]);
+
+      const report = await useCase.runOnce();
+
+      expect(report).toEqual({
+        examined: 2,
+        processed: 0,
+        rejected: 0,
+        rescheduled: 1,
+        failed: 0,
+        skipped: 0,
+      });
+      // One run for the first one: no recovery, nothing written, no attempt counted; tx-3 of the
+      // same wallet is not evaluated.
+      expect(calls).toEqual([
+        'claim:tx-1',
+        'lock:A',
+        'claim:tx-2',
+        'lock:B',
+        'reread:tx-2',
+        'update:tx-2',
+      ]);
+      expect(lines).toEqual([
+        `warn:pending reference resolution deferred:tx-1:SETTLE:${reason}`,
+        'info:pending reference handled:tx-2:undefined:undefined',
+      ]);
+      expect(metrics.recorded).toEqual([
+        { name: 'transient_failures_total', labels: { reason } },
+        { name: 'pending_reference_retries_total', labels: undefined },
+      ]);
+    },
+  );
+
+  it('leaves a transaction whose recovery meets a lock timeout due, with the rest of its wallet, and goes on with the other wallets', async () => {
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    const { useCase, lines, metrics, calls } = buildPass([
+      new PersistenceError({ code: 'XX000' }),
+      lockTimeout,
+    ]);
+
+    const report = await useCase.runOnce();
+
+    expect(report).toMatchObject({ examined: 2, rescheduled: 1 });
+    expect(calls).toEqual([
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-2',
+      'lock:B',
+      'reread:tx-2',
+      'update:tx-2',
+    ]);
+    expect(lines).toEqual([
+      'error:pending reference resolution failed:tx-1:SETTLE:undefined',
+      'warn:pending reference resolution deferred:tx-1:RECOVER:LOCK_TIMEOUT',
+      'info:pending reference handled:tx-2:undefined:undefined',
+    ]);
+    expect(metrics.recorded[0]).toEqual({
+      name: 'transient_failures_total',
+      labels: { reason: 'LOCK_TIMEOUT' },
+    });
+  });
+
+  it('evaluates no other candidate once the stop is requested, and does not count as stalled', async () => {
+    const stop = new AbortController();
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    // The stop arrives while the first candidate is in progress.
+    const { useCase, calls } = buildPass([lockTimeout], [], (id) => {
+      if (id === 'tx-1') {
+        stop.abort();
+      }
+      return true;
+    });
+
+    const report = await useCase.runOnce(stop.signal);
+
+    expect(report).toEqual({
+      examined: 1,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 0,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(calls).toEqual(['claim:tx-1', 'lock:A']);
+  });
+
+  it('throws PendingReferencesStalledError when every candidate it evaluated was put off', async () => {
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    const { useCase, calls } = buildPass([lockTimeout, lockTimeout]);
+
+    await expect(useCase.runOnce()).rejects.toBeInstanceOf(PendingReferencesStalledError);
+    expect(calls).toEqual(['claim:tx-1', 'lock:A', 'claim:tx-2', 'lock:B']);
+  });
+
+  it.each([
+    'CONNECTION',
+    'POOL_EXHAUSTED',
+    'DATABASE_UNAVAILABLE',
+    'TOO_MANY_CONNECTIONS',
+    'STATEMENT_TIMEOUT',
+    'IDLE_IN_TRANSACTION_TIMEOUT',
+  ] as const)(
+    'stops the pass at %s with the same error, before the next transaction',
+    async (reason) => {
+      const failure = new TransientFailureError(reason, 'CODE');
+      const { useCase, lines, metrics, calls } = buildPass([failure]);
+
+      await expect(useCase.runOnce()).rejects.toBe(failure);
+
+      expect(calls).toEqual(['claim:tx-1', 'lock:A']);
+      expect(lines).toEqual([]);
+      expect(metrics.recorded).toEqual([{ name: 'transient_failures_total', labels: { reason } }]);
+    },
+  );
 
   it('throws any other failure of the read as it is, without counting it', async () => {
     const failure = new PersistenceError({ code: '42P01' });

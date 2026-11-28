@@ -21,6 +21,12 @@ export interface WagerTransactionRepository {
   findUnreversedSettlements(betTransactionId: string): Promise<UnreversedSettlements>;
   /** PENDING_REFERENCE rows whose nextAttemptAt is due, oldest first. Plain read, no lock. */
   findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]>;
+  /**
+   * SELECT ... FOR NO KEY UPDATE SKIP LOCKED of the row, if it is PENDING_REFERENCE. True when the
+   * current transaction now holds its row lock; false, without waiting, when another transaction
+   * holds it or the row no longer waits. Inside a transaction only.
+   */
+  claimPendingReference(id: string): Promise<boolean>;
 }
 
 export const WAGER_TRANSACTION_REPOSITORY = Symbol('WagerTransactionRepository');

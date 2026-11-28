@@ -2,13 +2,14 @@ import { QueryOrder } from '@mikro-orm/core';
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
 import { isUniqueViolation, toPersistenceError } from '../../../database/persistence-errors.ts';
-import { assertTextArgument, isStorableText } from '../../../database/storable-text.ts';
-import { isUuid } from '../../../database/uuid.ts';
+import { assertTextArgument } from '../../../database/storable-text.ts';
 import {
   ConcurrentModificationError,
   type DuplicateTransactionConflict,
   DuplicateTransactionError,
 } from '../../../shared/errors.ts';
+import { isStorableText } from '../../../shared/storable-text.ts';
+import { isUuid } from '../../../shared/uuid.ts';
 import {
   NO_SETTLEMENTS,
   type ReversalState,
@@ -56,6 +57,11 @@ const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) 
    AND NOT EXISTS (
      SELECT 1 FROM wager_transactions r
       WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
+
+// FOR NO KEY UPDATE, not FOR UPDATE: the FOR KEY SHARE of a foreign key check does not wait for it.
+const CLAIM_PENDING_REFERENCE_SQL = `SELECT id FROM wager_transactions
+ WHERE id = ? AND status = ?
+   FOR NO KEY UPDATE SKIP LOCKED`;
 
 /**
  * WagerTransactionRepository with explicit statements, sent in the order they are called because
@@ -201,6 +207,19 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
       },
     );
     return rows.map(wagerTransactionFromRow);
+  }
+
+  async claimPendingReference(id: string): Promise<boolean> {
+    // Taken before the id check, so a claim outside a transaction always fails loudly.
+    const em = this.runner.transactionalEntityManager();
+    if (!isUuid(id)) {
+      return false;
+    }
+    const rows = await em.execute<{ id: string }[]>(CLAIM_PENDING_REFERENCE_SQL, [
+      id,
+      WagerTransactionStatus.PendingReference,
+    ]);
+    return rows.length === 1;
   }
 
   private async findOne(

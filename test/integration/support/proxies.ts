@@ -30,15 +30,15 @@ export interface SqsCall {
 export interface HoldRule {
   readonly action: 'DeleteMessage' | 'SendMessageBatch';
   /**
-   * before-forward: the broker never sees the call. after-forward: the broker answered, and the
-   * caller never learns it.
+   * before-forward: the broker does not see the call. after-forward: the broker answered, and the
+   * caller does not learn it. Either way until the call is released, if ever.
    */
   readonly when: 'before-forward' | 'after-forward';
   /** Only calls whose QueueUrl ends with "/" + queueName. */
   readonly queueName: string;
 }
 
-/** A call the proxy holds and will never answer. */
+/** A call the proxy holds and never answers, unless the test releases it. */
 export interface HeldCall {
   /** The name of the proxy that holds it: the instance it stands in front of. */
   readonly instance: string;
@@ -51,6 +51,11 @@ export interface HeldCall {
    * the call at its own deadline. It does not prove a death; the exit of the process does.
    */
   readonly callerGone: Promise<void>;
+  /**
+   * Lets the call go on: held before-forward, it is forwarded and its caller gets the broker's
+   * answer; held after-forward, its caller gets the answer held.
+   */
+  release(): void;
 }
 
 export interface Hold {
@@ -217,9 +222,8 @@ export class SqsProxy {
         headers: { 'content-type': 'application/x-amz-json-1.0' },
       });
     }
-    if (this.takeHold(call, 'before-forward', callerGone)) {
-      return new Promise<Response>(() => {});
-    }
+    // A held call waits here until it is released; one never released is never answered.
+    await this.takeHold(call, 'before-forward', callerGone);
     const url = new URL(request.url);
     // Not aborted when the caller goes away: the broker keeps a long poll of a dead caller open,
     // and can still hand it a message, so the proxy shows that call open too.
@@ -238,9 +242,7 @@ export class SqsProxy {
     }
     call.status = upstream.status;
     call.response = jsonObjectOf(new TextDecoder().decode(answer)) ?? {};
-    if (this.takeHold(call, 'after-forward', callerGone)) {
-      return new Promise<Response>(() => {});
-    }
+    await this.takeHold(call, 'after-forward', callerGone);
     const headers = new Headers(upstream.headers);
     for (const name of FRAMING_HEADERS) {
       headers.delete(name);
@@ -248,8 +250,15 @@ export class SqsProxy {
     return new Response(answer, { status: upstream.status, headers });
   }
 
-  /** True when an armed hold takes `call`. Holds whose turn was taken elsewhere are dropped. */
-  private takeHold(call: RecordedCall, when: HoldRule['when'], callerGone: Promise<void>): boolean {
+  /**
+   * Resolves at once unless an armed hold takes `call`; then when the call is released. Holds whose
+   * turn was taken elsewhere are dropped.
+   */
+  private takeHold(
+    call: RecordedCall,
+    when: HoldRule['when'],
+    callerGone: Promise<void>,
+  ): Promise<void> {
     const queueUrl = call.input.QueueUrl;
     for (const armed of this.holds) {
       if (armed.turn.taken) {
@@ -265,11 +274,12 @@ export class SqsProxy {
       ) {
         armed.turn.taken = true;
         this.holds.delete(armed);
-        armed.resolve({ instance: this.name, proxy: this, call, callerGone });
-        return true;
+        return new Promise<void>((release) => {
+          armed.resolve({ instance: this.name, proxy: this, call, callerGone, release });
+        });
       }
     }
-    return false;
+    return Promise.resolve();
   }
 }
 
@@ -294,13 +304,15 @@ export function holdFirst(proxies: Iterable<SqsProxy>, rule: HoldRule): Promise<
  * A TCP proxy to PostgreSQL that can freeze: every connection, open or new, stays open while
  * nothing flows either way, as when the server or the network goes silent. It can also black-hole
  * only the connections open now, as a failover that leaves them half-open while new ones reach the
- * new server. Point DATABASE_PORT at `port` after start().
+ * new server, or go down: every connection is closed until it comes back. Point DATABASE_PORT at
+ * `port` after start().
  */
 export class PgProxy {
   private readonly sockets = new Set<net.Socket>();
   /** Sockets whose data is dropped for good. */
   private readonly blackholed = new Set<net.Socket>();
   private frozen = false;
+  private down = false;
   private readonly server: net.Server;
   private listeningPort = 0;
 
@@ -343,6 +355,22 @@ export class PgProxy {
     }
   }
 
+  /**
+   * The server goes down: every connection open now is closed, and from now on every new one is
+   * closed as soon as it arrives, until comeBack().
+   */
+  goDown(): void {
+    this.down = true;
+    for (const socket of this.sockets) {
+      socket.destroy();
+    }
+  }
+
+  /** The server is back: new connections reach it again. */
+  comeBack(): void {
+    this.down = false;
+  }
+
   /** Closes every connection and stops listening. */
   async stop(): Promise<void> {
     for (const socket of this.sockets) {
@@ -354,6 +382,10 @@ export class PgProxy {
   }
 
   private connect(client: net.Socket): void {
+    if (this.down) {
+      client.destroy();
+      return;
+    }
     const upstream = net.connect(this.targetPort, '127.0.0.1');
     for (const socket of [client, upstream]) {
       this.sockets.add(socket);

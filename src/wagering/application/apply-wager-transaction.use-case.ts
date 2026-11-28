@@ -88,36 +88,60 @@ function assertCommandFields(command: SubmitWagerTransactionCommand): void {
   }
 }
 
+/** What the apply use case works with: the ports it reads and writes through. */
+export interface ApplyWagerTransactionDependencies {
+  readonly runner: TransactionRunner;
+  readonly wallets: WalletRepository;
+  readonly transactions: WagerTransactionRepository;
+  readonly inbox: InboxRepository;
+  readonly outbox: OutboxRepository;
+  readonly clock: Clock;
+  readonly ids: IdGenerator;
+  readonly metrics: Metrics;
+  readonly logger: ApplicationLogger;
+}
+
 /**
  * Applies a provider transaction to its wallet, from the API or from the queue. One SQL
  * transaction writes the inbox row (queue only), the transaction, the balance, the ledger entry,
- * its house counterpart and the events, or nothing. Every decision is taken with the wallet returned by lockById.
+ * its house counterpart and the events, or nothing. A key already stored answers as replay or
+ * conflict before the wallet lock; every other decision is taken with the wallet returned by
+ * lockById.
  *
  * Two instants: `createdAt` and the inbox `receivedAt` are read on receipt, before any I/O; every
  * other instant (processedAt, the ledger entry, the wallet update, the events, the inbox
  * processedAt) is read once right after lockById, so on a contended wallet it follows the lock
- * order. Nothing compares the two, so a wall clock stepping back fails no request. The reliable
- * order within a wallet is still walletVersion.
+ * order. A replay answered before the lock reads the inbox processedAt right after its lookup.
+ * Nothing compares the two, so a wall clock stepping back fails no request. The reliable order
+ * within a wallet is still walletVersion.
  *
  * The inbox row of a queue delivery is marked processed only with a RESULT, when the effect of the
  * message is recorded. A conflict or a missing wallet leaves it unprocessed, so a redelivery
  * evaluates again and reaches the same outcome instead of passing as a duplicate.
  */
 export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
+  private readonly runner: TransactionRunner;
+  private readonly wallets: WalletRepository;
+  private readonly transactions: WagerTransactionRepository;
+  private readonly inbox: InboxRepository;
+  private readonly outbox: OutboxRepository;
+  private readonly clock: Clock;
+  private readonly ids: IdGenerator;
+  private readonly metrics: Metrics;
+  private readonly logger: ApplicationLogger;
   private readonly settlement: WagerTransactionSettlement;
 
-  constructor(
-    private readonly runner: TransactionRunner,
-    private readonly wallets: WalletRepository,
-    private readonly transactions: WagerTransactionRepository,
-    private readonly inbox: InboxRepository,
-    private readonly outbox: OutboxRepository,
-    private readonly clock: Clock,
-    private readonly ids: IdGenerator,
-    private readonly metrics: Metrics,
-    private readonly logger: ApplicationLogger,
-  ) {
-    this.settlement = new WagerTransactionSettlement(transactions, ids);
+  constructor(dependencies: ApplyWagerTransactionDependencies) {
+    this.runner = dependencies.runner;
+    this.wallets = dependencies.wallets;
+    this.transactions = dependencies.transactions;
+    this.inbox = dependencies.inbox;
+    this.outbox = dependencies.outbox;
+    this.clock = dependencies.clock;
+    this.ids = dependencies.ids;
+    this.metrics = dependencies.metrics;
+    this.logger = dependencies.logger;
+    this.settlement = new WagerTransactionSettlement(this.transactions, this.ids);
   }
 
   async execute(
@@ -126,7 +150,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   ): Promise<ApplyWagerTransactionOutcome> {
     const startedAt = performance.now();
     const receivedAt = this.clock.now();
-    const tx = this.newTransaction(command, receivedAt);
+    const tx = this.newTransaction(command, context.correlationId, receivedAt);
     const delivery =
       context.inbox === undefined
         ? undefined
@@ -163,6 +187,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   /** Pure validation before any I/O: a request the domain refuses never opens a transaction. */
   private newTransaction(
     command: SubmitWagerTransactionCommand,
+    correlationId: string,
     receivedAt: Date,
   ): WagerTransaction {
     assertCommandFields(command);
@@ -182,6 +207,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
         kind: command.kind,
         money: command.money,
         referenceExternalTransactionId: command.referenceExternalTransactionId,
+        correlationId,
         createdAt: receivedAt,
       });
     } catch (error) {
@@ -225,6 +251,16 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       evaluatedAgain = true;
     }
 
+    if (!evaluatedAgain) {
+      // A request already decided answers without queueing on the wallet lock: the key and the
+      // payload hash of a stored transaction never change. Copies of a message evaluated again
+      // skip this read, so they still meet on the lock and only one of them marks the inbox row.
+      const decided = await this.transactions.findByIdempotencyKey(tx.idempotencyKey);
+      if (decided !== undefined) {
+        return this.underSameKey(decided, tx, delivery, this.clock.now());
+      }
+    }
+
     const wallet = await this.wallets.lockById(tx.walletId);
     if (evaluatedAgain && delivery !== undefined) {
       // Copies of a message evaluated again all pass the check above together and queue on the
@@ -237,8 +273,9 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     // Read right after lockById: contended runs commit in lock order, so this instant follows it.
     const appliedAt = this.clock.now();
 
-    // Read after the lock, so a copy of this request on the same wallet sees the first one
-    // committed; and even without a wallet, so a known key still answers as replay or conflict.
+    // Read under the lock, so a copy of this request on the same wallet still running at the read
+    // above is seen committed; and even without a wallet, so a known key still answers as replay
+    // or conflict.
     const existing = await this.transactions.findByIdempotencyKey(tx.idempotencyKey);
     if (existing !== undefined) {
       return this.underSameKey(existing, tx, delivery, appliedAt);

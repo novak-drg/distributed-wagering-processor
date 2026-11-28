@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
-import { assertTextArgument, isStorableText } from '../../../database/storable-text.ts';
+import { assertTextArgument } from '../../../database/storable-text.ts';
 import { ConcurrentModificationError } from '../../../shared/errors.ts';
+import { isStorableText } from '../../../shared/storable-text.ts';
 import type { InboxMessage } from '../../domain/inbox-message.ts';
 import type { InboxRepository } from '../../domain/inbox-repository.ts';
 import { inboxMessageFromRow, inboxMessageToRow } from './inbox-message.mapper.ts';

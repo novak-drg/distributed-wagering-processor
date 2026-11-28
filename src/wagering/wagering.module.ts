@@ -62,7 +62,7 @@ import { WageringPersistenceModule } from './infrastructure/persistence/wagering
         metrics: Metrics,
         logger: ApplicationLogger,
       ) =>
-        new ApplyWagerTransactionUseCase(
+        new ApplyWagerTransactionUseCase({
           runner,
           wallets,
           transactions,
@@ -72,7 +72,7 @@ import { WageringPersistenceModule } from './infrastructure/persistence/wagering
           ids,
           metrics,
           logger,
-        ),
+        }),
     },
     {
       provide: RETRY_PENDING_REFERENCES,
@@ -98,7 +98,7 @@ import { WageringPersistenceModule } from './infrastructure/persistence/wagering
         logger: ApplicationLogger,
         options: WorkersOptions,
       ) =>
-        new RetryPendingReferencesUseCase(
+        new RetryPendingReferencesUseCase({
           runner,
           wallets,
           transactions,
@@ -107,11 +107,11 @@ import { WageringPersistenceModule } from './infrastructure/persistence/wagering
           ids,
           metrics,
           logger,
-          {
+          options: {
             maxAttempts: options.pendingReferences.maxAttempts,
             batchSize: options.pendingReferences.batchSize,
           },
-        ),
+        }),
     },
     {
       provide: WAGER_TRANSACTION_QUERIES,

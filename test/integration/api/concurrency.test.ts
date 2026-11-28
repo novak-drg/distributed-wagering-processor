@@ -431,6 +431,45 @@ describe('a REFUND and a ROLLBACK of the same BET at the same time', () => {
   );
 });
 
+describe.each(['REFUND', 'ROLLBACK'])(
+  'two distinct %s of the same BET at the same time',
+  (kind) => {
+    it(
+      `reverse the BET once, on each of ${SAME_BET_ROUNDS} new wallets`,
+      async () => {
+        for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
+          const { wallet, over } = await placedBet();
+          const first = over(kind, '25.00');
+          const second = over(kind, '25.00');
+          expect(second.key).not.toBe(first.key);
+
+          const responses = await raceOnLocks([wallet], [first, second], {
+            waiting: 2,
+            blockedByHolder: 1,
+          });
+
+          expect(responses.map(outcome).sort()).toEqual([
+            '200 PROCESSED undefined',
+            '422 REJECTED REFERENCE_ALREADY_REVERSED',
+          ]);
+          expect(responses.map((response) => response.body.balance)).toEqual([
+            money('100.00'),
+            money('100.00'),
+          ]);
+          // The opening and exactly one of the two credits.
+          expect(await creditCount(wallet.id)).toBe(2);
+          expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+            balance: money('100.00'),
+            version: 3,
+          });
+          await expectWalletIntact(ctx.db, wallet.id);
+        }
+      },
+      TIMEOUT_MS,
+    );
+  },
+);
+
 describe('every wallet this file touched', () => {
   it('reconciles as consistent through the API and by SQL', async () => {
     expect(await expectEveryWalletConsistent(ctx)).toBeGreaterThan(SECTION_8_ROUNDS);

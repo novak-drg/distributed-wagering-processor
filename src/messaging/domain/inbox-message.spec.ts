@@ -13,11 +13,12 @@ const props = {
 };
 
 describe('InboxMessage construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only receive and rehydrate build one
       new InboxMessage('message-1', 'wager-consumer', 'hash-1', receivedAt);
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 

@@ -6,6 +6,7 @@ import {
   type BlockReport,
   blockReport,
   type CheckResult,
+  type HotClientsReport,
   type LoadReport,
   type RepetitionReport,
   runPassed,
@@ -837,6 +838,128 @@ describe('renderMarkdown: what each number counts', () => {
     expect(markdown).toMatch(/\| 2 \| 12998 \|[^\n]*\| 5,1 \|/);
     expect(markdown).toMatch(
       /\| 3 \| 12998 \|[^\n]*\| não recriada \(havia evento sem publicar\) \|/,
+    );
+    expect(readBack).toBe(markdown);
+  });
+});
+
+describe('renderMarkdown: a hot wallet beside cold ones', () => {
+  const hotClients = (overrides: Partial<HotClientsReport> = {}): HotClientsReport => ({
+    concurrency: 60,
+    throughputPerSecond: 93.6,
+    latency: latency(760, 640),
+    byStatus: { '200': 758, '503': 2 },
+    byCode: { TEMPORARILY_UNAVAILABLE: 2 },
+    errorRate: 2 / 760,
+    completedInWindow: 749,
+    inFlightAtEnd: 60,
+    ...overrides,
+  });
+  const baseline = blockReport({
+    scenario: 'hot-cold',
+    instances: 1,
+    concurrency: 4,
+    repetitions: [
+      repetition({ throughputPerSecond: 250.2, latency: latency(2002, 15.5) }),
+      repetition({ repetition: 2, throughputPerSecond: 245.1, latency: latency(1961, 16.2) }),
+    ],
+  });
+  const contended = blockReport({
+    scenario: 'hot-cold',
+    instances: 1,
+    concurrency: 64,
+    repetitions: [
+      repetition({
+        throughputPerSecond: 8.9,
+        latency: latency(72, 450.25),
+        byStatus: { '200': 71, '503': 1 },
+        byCode: { TEMPORARILY_UNAVAILABLE: 1 },
+        errorRate: 1 / 72,
+        transientFailures: { POOL_EXHAUSTED: 3 },
+        hot: hotClients(),
+      }),
+      repetition({
+        repetition: 2,
+        throughputPerSecond: 9.1,
+        latency: latency(74, 440.5),
+        hot: hotClients({ throughputPerSecond: 95.4, latency: latency(770, 630) }),
+      }),
+    ],
+  });
+  const markdown = renderMarkdown(report([baseline, contended], finalChecks));
+  const rowOf = (start: string): string[] => {
+    const row = markdown.split('\n').find((line) => line.startsWith(start));
+    expect(row).toBeDefined();
+    return (row as string).split(' | ');
+  };
+
+  it("gives the hot wallet's clients their own median and range in the block", () => {
+    expect(contended.hot?.throughput).toEqual({ median: 94.5, min: 93.6, max: 95.4 });
+    expect(contended.hot?.p50).toEqual({ median: 635, min: 630, max: 640 });
+    expect(contended.throughput).toEqual({ median: 9, min: 8.9, max: 9.1 });
+    expect(baseline.hot).toBeUndefined();
+  });
+
+  it('writes the cold and the hot clients of a contended block as two summary rows', () => {
+    expect(rowOf('| 1 | hot-cold | 1 | 4 |')[5]).toBe('248 (245–250)');
+    const cold = rowOf('| 2 | hot-cold: frias | 1 | 4 |');
+    expect(cold[6]).toBe('445,38 (440,50–450,25)');
+    expect(cold[10]).toBe('1');
+    const hot = rowOf('| 2 | hot-cold: quente | 1 | 60 |');
+    expect(hot[5]).toBe('95 (94–95)');
+    expect(hot[6]).toBe('635,00 (630,00–640,00)');
+    expect(hot[10]).toBe('4');
+    expect(hot.slice(11)).toEqual(['—', '—', '—', '—', '— |']);
+  });
+
+  it('puts the cold wallets beside their baseline and the hot wallet in the block', () => {
+    const cells = (label: string): string[] => rowOf(`| ${label} |`).slice(1);
+    expect(cells('frias, sem a carteira quente (linha de base)').slice(0, 4)).toEqual([
+      '1',
+      '4',
+      '248 (245–250)',
+      '15,85 (15,50–16,20)',
+    ]);
+    expect(cells('frias, com a carteira quente').slice(0, 4)).toEqual([
+      '2',
+      '4',
+      '9 (9–9)',
+      '445,38 (440,50–450,25)',
+    ]);
+    expect(cells('carteira quente')).toEqual([
+      '2',
+      '60',
+      '95 (94–95)',
+      '635,00 (630,00–640,00)',
+      '1270,00 (1260,00–1280,00)',
+      '1905,00 (1890,00–1920,00)',
+      '0,26 (0,26–0,26)',
+      '4 |',
+    ]);
+    expect(markdown).toContain('#### Clientes da carteira quente (60)');
+    expect(markdown).toContain(
+      '| 1 | 94 | 640,00 | 1280,00 | 1920,00 | 2560,00 | 760 | 749 | 60 |',
+    );
+    expect(markdown).toContain('200 × 758; 503 × 2 | TEMPORARILY_UNAVAILABLE × 2 |');
+  });
+
+  it('says where the numbers of the whole block are and what a cold 503 can come from', () => {
+    expect(markdown).toContain('**Hot-cold:** os primeiros 4 clientes de um bloco');
+    expect(markdown).toContain('ficam na linha "frias"');
+    expect(markdown).toContain('um 503 de uma fria não vem de espera pela trava dela');
+    expect(markdown).toContain('POOL_EXHAUSTED × 3');
+  });
+
+  it('says so when the run has no baseline for the cold wallets', () => {
+    const alone = renderMarkdown(report([contended], finalChecks));
+    expect(alone).toContain('Sem linha de base: nenhum bloco `hot-cold` sem carteira quente');
+    expect(alone).not.toContain('frias, sem a carteira quente');
+  });
+
+  it('writes the same text for a report read back from report.json', () => {
+    const blocks = [baseline, contended];
+    const readBack = renderMarkdown(
+      JSON.parse(JSON.stringify(report(blocks, finalChecks))) as LoadReport,
     );
     expect(readBack).toBe(markdown);
   });

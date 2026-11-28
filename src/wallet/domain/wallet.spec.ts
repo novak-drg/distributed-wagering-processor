@@ -60,11 +60,12 @@ function snapshot(wallet: Wallet) {
 }
 
 describe('Wallet construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only open and rehydrate build one
       new Wallet('wallet-1', 'player-1', 'BRL', brl('1.00'), 0, openedAt, openedAt);
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 

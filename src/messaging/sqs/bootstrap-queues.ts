@@ -8,6 +8,7 @@ import {
 } from '@aws-sdk/client-sqs';
 import { type AppConfig, loadConfig } from '../../config/env.schema.ts';
 import { type AppLogger, createLogger } from '../../observability/logging/logger.ts';
+import { startupFailureFields } from '../../observability/logging/startup-failure.ts';
 import { createSqsClient } from './sqs.client.ts';
 
 const VISIBILITY_TIMEOUT_SECONDS = 30;
@@ -102,6 +103,18 @@ export async function bootstrapQueues(
   return { queue, dlq, events };
 }
 
+/**
+ * The line a failed bootstrap prints: the problems of an invalid configuration, else the name and
+ * code of the error. Never its message, which an SDK error may fill with request details.
+ */
+export function bootstrapFailureLine(error: unknown): string {
+  return JSON.stringify({
+    level: 'error',
+    msg: 'queue bootstrap failed',
+    ...startupFailureFields(error),
+  });
+}
+
 async function main(): Promise<void> {
   let client: SQSClient | undefined;
   try {
@@ -111,14 +124,7 @@ async function main(): Promise<void> {
     await bootstrapQueues(client, config, logger);
     logger.info('queue bootstrap finished');
   } catch (error) {
-    // ConfigError messages list variable names only, so they are safe to print.
-    console.error(
-      JSON.stringify({
-        level: 'error',
-        msg: 'queue bootstrap failed',
-        reason: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    console.error(bootstrapFailureLine(error));
     process.exitCode = 1;
   } finally {
     client?.destroy();

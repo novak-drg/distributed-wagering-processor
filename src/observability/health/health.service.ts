@@ -1,5 +1,5 @@
 import { Inject, Injectable, type OnModuleDestroy } from '@nestjs/common';
-import { safeErrorFields } from '../../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../../shared/error-fields.ts';
 import { type AppLogger, LOGGER } from '../logging/logger.ts';
 
 /** Resolves when the dependency is reachable and rejects otherwise. */
@@ -30,8 +30,7 @@ class CheckTimeoutError extends Error {
  * about a dependency and would repeat on every probe.
  */
 function failureFields(error: unknown): Record<string, unknown> {
-  const { stack: _stack, ...fields } = safeErrorFields(error);
-  return fields;
+  return safeErrorFieldsWithoutStack(error);
 }
 
 @Injectable()

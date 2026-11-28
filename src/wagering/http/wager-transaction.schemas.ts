@@ -8,6 +8,7 @@ import {
   parseWith,
   storableTextSchema,
 } from '../../http/validation.ts';
+import { isBlank } from '../../shared/blank.ts';
 import type { SubmitWagerTransactionCommand } from '../application/apply-wager-transaction.contract.ts';
 import { INTERNAL_PROVIDER_ID } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
@@ -73,11 +74,26 @@ export function toSubmitWagerTransactionBody(
   return command;
 }
 
-/** An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix. */
-export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH).refine(
-  (key) => !key.startsWith(RESERVED_KEY_PREFIX),
-  `must not start with "${RESERVED_KEY_PREFIX}"`,
-);
+/** The characters the HTTP parser strips from the ends of a header value: a space and a tab. */
+const STRIPPED_AT_THE_ENDS = /^[ \t]|[ \t]$/;
+
+/**
+ * An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix and
+ * without a space or a tab at either end. The HTTP parser strips exactly those from a header value,
+ * so a key that keeps them could only come through the queue, as a different key for the same
+ * operation; refusing it makes both channels accept the same keys. Nothing else is refused at the
+ * ends: the header is read byte by byte, so a key ending in "à" (UTF-8 C3 A0) arrives ending in
+ * U+00A0 and is valid.
+ */
+export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH)
+  .refine(
+    (key) => isBlank(key) || !STRIPPED_AT_THE_ENDS.test(key),
+    'must not start or end with a space or a tab',
+  )
+  .refine(
+    (key) => !key.startsWith(RESERVED_KEY_PREFIX),
+    `must not start with "${RESERVED_KEY_PREFIX}"`,
+  );
 
 /**
  * The Idempotency-Key header, as every value received (Node's `headersDistinct`; `headers` would

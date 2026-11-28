@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
-import { isUuid } from '../../../src/database/uuid.ts';
+import { isUuid } from '../../../src/shared/uuid.ts';
 import { isWalletIdPathParam } from '../../../src/wallet/http/wallet.schemas.ts';
 import { newId } from '../support/fixtures.ts';
 import {

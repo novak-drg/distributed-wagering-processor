@@ -102,11 +102,12 @@ function pendingReferenceRefund(): WagerTransaction {
 }
 
 describe('WagerTransaction construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only create, createOpening and rehydrate build one
       new WagerTransaction({ ...props(), status: WagerTransactionStatus.Pending, attempts: 0 });
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 
@@ -151,6 +152,35 @@ describe('WagerTransaction.create', () => {
     });
     expect(tx.money.toJSON()).toEqual({ amount: '25.00', currency: 'BRL' });
   });
+
+  it('keeps the correlation id of the request that created it, which is optional', () => {
+    expect(create(WagerTransactionKind.Bet, { correlationId: 'request-1' }).correlationId).toBe(
+      'request-1',
+    );
+    expect(create(WagerTransactionKind.Bet).correlationId).toBeUndefined();
+  });
+
+  it('keeps a correlation id of 128 characters of every allowed kind', () => {
+    const correlationId = `Az09._:-${'a'.repeat(120)}`;
+
+    expect(create(WagerTransactionKind.Bet, { correlationId }).correlationId).toBe(correlationId);
+  });
+
+  it.each([
+    ['an empty one', ''],
+    ['a space', 'request 1'],
+    ['a line break', 'request-1\nforged'],
+    ['a character outside ASCII', 'requête-1'],
+    ['129 characters', 'a'.repeat(129)],
+  ])(
+    'keeps no correlation id instead of %s, and still creates the transaction',
+    (_label, correlationId) => {
+      const tx = create(WagerTransactionKind.Bet, { correlationId });
+
+      expect(tx.correlationId).toBeUndefined();
+      expect(tx.status).toBe(WagerTransactionStatus.Pending);
+    },
+  );
 
   it('refuses OPENING, which is internal', () => {
     expect(() => create(WagerTransactionKind.Opening)).toThrow(InvalidWagerTransactionError);
@@ -247,6 +277,7 @@ describe('WagerTransaction.createOpening', () => {
       gameId: 'opening',
       kind: WagerTransactionKind.Opening,
       referenceExternalTransactionId: undefined,
+      correlationId: undefined,
       createdAt: T0,
       status: WagerTransactionStatus.Processed,
       processedAt: T0,
@@ -382,7 +413,11 @@ describe('WagerTransaction.rehydrate', () => {
   it('rebuilds persisted state without revalidating it', () => {
     // create() would refuse an OPENING kind and a zero amount; rehydrate trusts the database.
     const state: WagerTransactionState = {
-      ...props({ kind: WagerTransactionKind.Opening, money: brl('0.00') }),
+      ...props({
+        kind: WagerTransactionKind.Opening,
+        money: brl('0.00'),
+        correlationId: 'request-1',
+      }),
       status: WagerTransactionStatus.PendingReference,
       referenceTransactionId: 'reference-1',
       failureCode: FailureCode.ReferenceNotFound,
@@ -396,6 +431,7 @@ describe('WagerTransaction.rehydrate', () => {
 
     expect(tx).toMatchObject({
       kind: WagerTransactionKind.Opening,
+      correlationId: 'request-1',
       status: WagerTransactionStatus.PendingReference,
       referenceTransactionId: 'reference-1',
       failureCode: FailureCode.ReferenceNotFound,

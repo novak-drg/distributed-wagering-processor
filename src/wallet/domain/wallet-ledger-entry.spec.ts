@@ -57,11 +57,12 @@ function debitProps(overrides: Partial<CreateLedgerEntryProps> = {}): CreateLedg
 }
 
 describe('WalletLedgerEntry construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only create and rehydrate build one
       new WalletLedgerEntry(creditProps());
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 

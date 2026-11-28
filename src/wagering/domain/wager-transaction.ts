@@ -1,5 +1,6 @@
 import { exponentialBackoffMs } from '../../shared/backoff.ts';
 import { isBlank } from '../../shared/blank.ts';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import {
   CurrencyMismatchError,
   InvalidTransactionStateError,
@@ -29,6 +30,8 @@ export interface CreateWagerTransactionProps {
   money: Money;
   /** Id at the provider, not the internal id. */
   referenceExternalTransactionId?: string;
+  /** Of the request that created it; a later resolution of its reference carries it too. */
+  correlationId?: string;
   createdAt: Date;
 }
 
@@ -82,6 +85,11 @@ export class WagerTransaction {
   readonly money: Money;
   /** Id at the provider, not the internal id. */
   readonly referenceExternalTransactionId: string | undefined;
+  /**
+   * Of the request that created it; undefined for the opening, for rows stored before it was kept
+   * and for one outside the format the column accepts.
+   */
+  readonly correlationId: string | undefined;
   private readonly _createdAt: Date;
   private _status: WagerTransactionStatus;
   private _referenceTransactionId: string | undefined;
@@ -104,6 +112,7 @@ export class WagerTransaction {
     this.kind = state.kind;
     this.money = state.money;
     this.referenceExternalTransactionId = state.referenceExternalTransactionId;
+    this.correlationId = state.correlationId;
     // Date is mutable: every date is stored as a private copy and returned as a copy.
     this._createdAt = new Date(state.createdAt);
     this._status = state.status;
@@ -142,7 +151,12 @@ export class WagerTransaction {
       throw new InvalidWagerTransactionError('REFUND and ROLLBACK require a reference');
     }
 
-    return new WagerTransaction({ ...props, status: WagerTransactionStatus.Pending, attempts: 0 });
+    return new WagerTransaction({
+      ...props,
+      correlationId: storableCorrelationId(props.correlationId),
+      status: WagerTransactionStatus.Pending,
+      attempts: 0,
+    });
   }
 
   /**
@@ -408,6 +422,14 @@ export class WagerTransaction {
       throw new InvalidTransactionStateError(`a ${this._status} transaction cannot change state`);
     }
   }
+}
+
+/**
+ * The correlation id when the column would keep it, otherwise none, as a row from before the column:
+ * a tracing value never fails the write of a transaction.
+ */
+function storableCorrelationId(correlationId: string | undefined): string | undefined {
+  return isCorrelationId(correlationId) ? correlationId : undefined;
 }
 
 /** REFUND and ROLLBACK always name the transaction they reverse. */

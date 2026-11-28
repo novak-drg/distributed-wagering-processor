@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
-import { isUuid } from '../../../database/uuid.ts';
 import { MoneySum } from '../../../shared/money-sum.ts';
+import { isUuid } from '../../../shared/uuid.ts';
 import type { LedgerPage, LedgerReader, LedgerSummary } from '../../domain/ledger-reader.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import { ledgerEntryFromRow } from './wallet-ledger-entry.mapper.ts';

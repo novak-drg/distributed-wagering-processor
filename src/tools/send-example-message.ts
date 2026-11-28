@@ -10,7 +10,7 @@ import { validate } from '../http/validation.ts';
 import { QueueUrls } from '../messaging/sqs/queue-urls.ts';
 import { createSqsClient, SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
 import { startTracing, stopTracing } from '../observability/tracing/tracing.ts';
-import { safeErrorFields } from '../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
 import { kindRequiresReference } from '../wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../wagering/domain/wager-transaction-kind.ts';
 import {
@@ -203,8 +203,7 @@ function failureFields(error: unknown): Record<string, unknown> {
   if (error instanceof UsageError || error instanceof ConfigError) {
     return { reason: error.message };
   }
-  const { stack: _stack, ...fields } = safeErrorFields(error);
-  return fields;
+  return safeErrorFieldsWithoutStack(error);
 }
 
 async function main(): Promise<void> {
