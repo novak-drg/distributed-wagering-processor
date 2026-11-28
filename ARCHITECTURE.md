@@ -156,7 +156,7 @@ Caminhos de teste sem prefixo estão em `test/integration/`. "+ spec" é o teste
 | §13 Concorrência 6: dois publishers         | `test/processes/outbox-crash.test.ts`                          | [§13](docs/architecture/tests.md#os-itens-da-seção-13)                 |
 | §13 Concorrência 7: estorno antes da aposta | `workers/pending-references.test.ts`                           | [§13](docs/architecture/tests.md#os-itens-da-seção-13)                 |
 | §13 Concorrência 8: reinício                | `test/processes/restart.test.ts`                               | [§13](docs/architecture/tests.md#os-itens-da-seção-13)                 |
-| §13 Invariante: saldo igual ao ledger       | `balanceEqualsLedger` em `support/database.ts`                 | [§13](docs/architecture/tests.md#os-itens-da-seção-13)                 |
+| §13 Invariante: saldo igual ao ledger       | `balanceEqualsLedger`, no `drop()` de `support/database.ts`    | [§13](docs/architecture/tests.md#os-itens-da-seção-13)                 |
 
 ## Decisões e trade-offs
 
@@ -193,7 +193,7 @@ Os casos de uso só conhecem a porta `TransactionRunner` (`run(work)`); fora de 
 
 A §8 deixa a estratégia em aberto. A otimista refaria leitura, decisão e todas as gravações a cada disputa perdida; a pessimista (`lockById`, `SELECT ... FOR UPDATE`) serializa a carteira e não perde trabalho. A `version` virou rede: `applyMovement` só atualiza se versão e saldo são os de partida, e a trigger `wallets_guard` recusa saldo que muda sem a versão subir 1.
 
-Sem a admissão (`src/wagering/application/wallet-admission.ts`), os pedidos parados na trava de uma carteira quente ocupavam o pool. Medido à parte (`--quick`, uma instância): as frias ao lado de uma quente foram de 12 para 308 req/s com a admissão, e a quente de 125 para 106. Na execução de referência, as frias ao lado da quente ficaram em 85% da vazão da linha de base com uma instância e em 95% com três ([`docs/LOAD_TEST.md`](docs/LOAD_TEST.md#a-carteira-quente-ao-lado-de-carteiras-frias)). Todas as medições: [concurrency.md](docs/architecture/concurrency.md#admissão-por-carteira).
+Sem a admissão (`src/wagering/application/wallet-admission.ts`), os pedidos parados na trava de uma carteira quente ocupavam o pool. Medido à parte (`--quick`, uma instância): as frias ao lado de uma quente foram de 12 para 308 req/s com a admissão, e a quente de 125 para 106. Na execução de referência, as frias ao lado da quente ficaram em 88% da vazão da linha de base com uma instância e em 93% com três ([`docs/LOAD_TEST.md`](docs/LOAD_TEST.md#a-carteira-quente-ao-lado-de-carteiras-frias)). Todas as medições: [concurrency.md](docs/architecture/concurrency.md#admissão-por-carteira).
 
 ### Idempotência
 
@@ -209,7 +209,7 @@ O `REFUND` de uma `BET` com `WIN` ou `LOSS` de pé é `REFERENCE_ALREADY_SETTLED
 
 Uma transação cuja referência não existe é gravada em `PENDING_REFERENCE` (202, evento `WagerTransactionPendingReference`). O worker (`RetryPendingReferencesUseCase`, em `retry-pending-references.use-case.ts`) reivindica cada vencida com `FOR NO KEY UPDATE SKIP LOCKED`, trava a carteira e decide com a mesma classe do caso de uso de aplicar (`WagerTransactionSettlement`). Na 11ª avaliação, por volta de 1111 s (cerca de 18,5 minutos), sem a referência, a transação é `REJECTED` com `REFERENCE_NOT_FOUND`. A §7.1 pede um código "que identifique a referência inexistente", então o limite rejeita só quando a referência não existe: se ela existe e ainda espera (um `ROLLBACK` cuja `WIN` espera a `BET`), o dependente espera até ela ser decidida, e a espera termina porque essa referência tem o próprio limite.
 
-O limite de 10 (`REFERENCE_RETRY_MAX_ATTEMPTS`) passa dos cerca de 8,5 minutos em que a fila ainda pode entregar a `BET` com `SQS_MAX_RECEIVE_COUNT` 10, o valor do `.env.example` e do Compose. A variável aceita de 1 a 1000: com 12 ou mais, uma `BET` ainda em retry na fila pode chegar depois que a dependente foi rejeitada. Com o banco fora, a janela da fila não corre ([Fila](#fila-classificação-dos-desfechos-e-dlq)). Detalhe: [messaging.md](docs/architecture/messaging.md#o-backoff-e-o-limite).
+O limite de 10 (`REFERENCE_RETRY_MAX_ATTEMPTS`) passa dos cerca de 8,5 minutos em que a fila ainda pode entregar a `BET` com `SQS_MAX_RECEIVE_COUNT` 10, o valor do `.env.example` e do Compose. O 10 das pendentes é uma constante do código; `SQS_MAX_RECEIVE_COUNT` é configuração e aceita de 1 a 1000: com 12 ou mais, uma `BET` ainda em retry na fila pode chegar depois que a dependente foi rejeitada. Com o banco fora, a janela da fila não corre ([Fila](#fila-classificação-dos-desfechos-e-dlq)). Detalhe: [messaging.md](docs/architecture/messaging.md#o-backoff-e-o-limite).
 
 ### Inbox, outbox e publisher
 
@@ -221,7 +221,7 @@ A regra: ack quando o desfecho está gravado ou a mensagem já foi tratada, e s�
 
 Cada instância roda 10 laços de recebimento; cada um pede uma mensagem (`MaxNumberOfMessages: 1`, espera longa de 5 s), trata e só então recebe de novo. O SQS FIFO não entrega outra mensagem do grupo enquanto uma está em voo ou no backoff, então nenhuma volta sem avaliação, e uma carteira presa segura só o seu laço (`consumer/held-wallet.test.ts`). Com o PostgreSQL fora (conexão, pool, `statement_timeout`), a mensagem recebe o backoff de sempre e o consumidor para de receber até uma transação vazia responder (logs `queue receiving paused` e `queue receiving resumed`): a queda não gasta as tentativas das mensagens (`consumer/database-outage.test.ts`). Detalhe: [messaging.md](docs/architecture/messaging.md#recebimento).
 
-O custo é uma chamada `ReceiveMessage` por mensagem (a `DeleteMessage` já era uma por mensagem). Numa fila FIFO da AWS sem o modo de alta vazão, a [cota documentada](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) é de 300 chamadas por segundo por ação, o que vira o teto de consumo por fila, perto de 300 mensagens/s somando as instâncias. O modo de alta vazão eleva a cota, e o bootstrap não o liga. O emulador não aplica cota: a carga rápida com 3 instâncias mediu 416 msg/s.
+O custo é uma chamada `ReceiveMessage` por mensagem (a `DeleteMessage` já era uma por mensagem). Numa fila FIFO da AWS sem o modo de alta vazão, a [cota documentada](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) é de 300 chamadas por segundo por ação, o que vira o teto de consumo por fila, perto de 300 mensagens/s somando as instâncias. O modo de alta vazão eleva a cota, e o bootstrap não o liga. O emulador não aplica cota; na execução de referência, a fila consumiu 226 mensagens/s com 1 instância e 276 com 3 ([`docs/LOAD_TEST.md`](docs/LOAD_TEST.md)).
 
 ### Encerramento
 
@@ -306,7 +306,7 @@ Detalhe: [domain.md](docs/architecture/domain.md#hash-do-payload).
 
 ### Status HTTP
 
-**4xx quer dizer que o desfecho está decidido: reenviar o mesmo pedido não muda nada. 5xx quer dizer que o servidor não chegou a um desfecho: reenviar com a mesma key é seguro.** A §9 exige distinguir cinco situações: payload inválido (400), conflito de idempotência (409), rejeição de negócio (422), aceite pendente (202) e falha transitória (503). A exceção é `404 WALLET_NOT_FOUND` num `POST /wagering/transactions`: não grava nada, e o mesmo pedido passa depois de a carteira existir. Todo erro da API tem o corpo `{ code, message, details?, correlationId }`, menos o 503 de `GET /health/ready`, que responde `{ status, checks }`; cada check tem prazo (`HEALTH_CHECK_TIMEOUT_MS`, 2000 ms por padrão), e o do SQS aborta as chamadas nesse prazo.
+**4xx quer dizer que o desfecho está decidido: reenviar o mesmo pedido não muda nada. 5xx quer dizer que o servidor não chegou a um desfecho: reenviar com a mesma key é seguro.** A §9 exige distinguir cinco situações: payload inválido (400), conflito de idempotência (409), rejeição de negócio (422), aceite pendente (202) e falha transitória (503). A exceção é `404 WALLET_NOT_FOUND` num `POST /wagering/transactions`: não grava nada, e o mesmo pedido passa depois de a carteira existir. Todo erro da API tem o corpo `{ code, message, details?, correlationId }`, menos o 503 de `GET /health/ready`, que responde `{ status, checks }`; cada check tem prazo de 2 s (`DEFAULT_HEALTH_CHECK_TIMEOUT_MS`, constante do código), e o do SQS aborta as chamadas nesse prazo.
 
 | Situação                                           | Status                | `code` ou corpo                            | O que o provedor deve fazer                    |
 | -------------------------------------------------- | --------------------- | ------------------------------------------ | ---------------------------------------------- |
@@ -314,7 +314,8 @@ Detalhe: [domain.md](docs/architecture/domain.md#hash-do-payload).
 | Aceite com processamento pendente                  | 202                   | `status: PENDING_REFERENCE`, sem `balance` | Consultar pelo `GET` ou reenviar.              |
 | Rejeição por regra de negócio                      | 422                   | `status: REJECTED`, `failureCode`          | Seguir o [código de falha](#códigos-de-falha). |
 | Falha permanente registrada                        | 422                   | `status: FAILED`, `INFRASTRUCTURE_FAILURE` | Contatar o operador; depois, transação nova.   |
-| Corpo inválido, campo a mais, regra do domínio     | 400                   | `INVALID_REQUEST`, com `details`           | Corrigir.                                      |
+| Corpo inválido ou campo a mais                     | 400                   | `INVALID_REQUEST`, com `details`           | Corrigir.                                      |
+| Regra do domínio (valor zero, por exemplo)         | 400                   | `INVALID_REQUEST`, sem `details`           | Corrigir.                                      |
 | JSON malformado                                    | 400                   | `MALFORMED_JSON`                           | Corrigir.                                      |
 | `Idempotency-Key` ausente ou vazia                 | 400                   | `IDEMPOTENCY_KEY_REQUIRED`                 | Enviar a key.                                  |
 | `Idempotency-Key` fora da regra                    | 400                   | `INVALID_REQUEST`                          | Corrigir.                                      |
@@ -358,8 +359,8 @@ As que mais pesam. A lista completa, com o que é medido e o que é conta do có
 - **O vencimento das pendentes usa o relógio de cada instância** (medido: uma instância 10 minutos adiantada rejeitou de 2 a 4 minutos antes).
 - **Cancelar uma rodada paga depende de dois `ROLLBACK`**: entre eles, com o da `BET` primeiro, o jogador pode apostar o prêmio e a aposta devolvida; sem o da `WIN`, fica com o prêmio; se o da `WIN` for recusado por saldo, o da `BET` continua aceito e a recusa fica gravada (inferido do código; [limitations.md](docs/architecture/limitations.md)).
 - **A contagem de recebimentos da fila ainda sobe sem avaliação** nas devoluções de um `SIGTERM`, nas entregas que uma queda do processo deixou e no recebimento em que a queda do banco foi percebida.
-- **Uma mensagem presa ocupa um dos 10 laços do consumidor**: 10 carteiras presas ao mesmo tempo param o recebimento da instância até as travas soltarem ou as esperas estourarem; as outras instâncias seguem (conta do código).
-- **A admissão não isola as carteiras por completo**: cinco carteiras quentes esgotam o pool de 20 de uma instância (medido: com 5 presas, uma aposta de carteira fria levou 1.756 ms; com tráfego nas 5, as frias caíram de 287 para 73 req/s).
+- **Uma mensagem presa ocupa um dos 10 laços do consumidor**: 10 carteiras presas ao mesmo tempo param o recebimento da instância até as travas soltarem ou as esperas estourarem; as outras instâncias seguem (com 3 instâncias, 40 presas deixaram as livres em p50 de 0,84 s e máximo de 5 s; 12 não mudaram nada).
+- **A admissão não isola as carteiras por completo**: cinco carteiras quentes esgotam o pool de 20 de uma instância (medido: com 5 presas, uma aposta de carteira fria levou de 1,7 s a 4,7 s, conforme a trava durasse 2 s ou 7 s; com tráfego nas 5, as frias caíram de 287 para 73 req/s).
 - **A espera pela trava não é limitada a 5 s**: chega a ~10 s, e um pedido HTTP pode somar ~15 s com a fila da carteira ([timeouts](docs/architecture/concurrency.md#timeouts-por-transação)).
 - **Com o banco sem responder, o encerramento pode passar dos 45 s do Compose** (com ele respondendo, o pior caso somado é ~34 s), e o `SIGKILL` que vem é recuperado como uma queda ([encerramento](docs/architecture/messaging.md#encerramento-sigterm)).
 - **A ordem dos eventos de uma carteira não é garantida com mais de um publisher**; quem os consome precisa usar `eventId` e `walletVersion`.
@@ -370,7 +371,7 @@ As que mais pesam. A lista completa, com o que é medido e o que é conta do có
 
 ### Testes
 
-Três suítes. Unidade (`bun run test`: `src`, `tools` e `test/load`, sem infraestrutura); integração (`bun run test:integration`: `test/integration`, contra o PostgreSQL e o MiniStack reais do Compose); e processos (`bun run test:processes`: `test/processes`, cada instância é um processo do Bun com o `src/main.ts` real, e as mortes são `SIGKILL` de verdade). No Windows, a unidade tem 2785 testes em 116 arquivos, a integração 1386 em 106 arquivos, e os processos 24 em 7 arquivos, com 18 passando e 6 pulados: os que dependem de o `SIGTERM` chegar ao processo, o que o Bun não faz no Windows. No Linux os de processos são 22, com 21 passando e 1 pulado. `bun run test:keycloak` roda à parte, contra o Keycloak do profile `auth`. Integração e processos passam por uma [varredura dos logs](docs/architecture/observability.md#a-varredura-de-logs-das-suítes) contra dado sensível. O que cada suíte prova e o que não prova: [tests.md](docs/architecture/tests.md).
+Três suítes. Unidade (`bun run test`: `src`, `tools` e `test/load`, sem infraestrutura); integração (`bun run test:integration`: `test/integration`, contra o PostgreSQL e o MiniStack reais do Compose); e processos (`bun run test:processes`: `test/processes`, cada instância é um processo do Bun com o `src/main.ts` real, e as mortes são `SIGKILL` de verdade). No Windows, a unidade tem 2810 testes em 117 arquivos, a integração 1396 em 109 arquivos, e os processos 24 em 7 arquivos, com 18 passando e 6 pulados: os que dependem de o `SIGTERM` chegar ao processo, o que o Bun não faz no Windows. No Linux os de processos são 22, com 21 passando e 1 pulado. `bun run test:keycloak` roda à parte, contra o Keycloak do profile `auth`. Integração e processos passam por uma [varredura dos logs](docs/architecture/observability.md#a-varredura-de-logs-das-suítes) contra dado sensível. O que cada suíte prova e o que não prova: [tests.md](docs/architecture/tests.md).
 
 ### Teste de carga
 

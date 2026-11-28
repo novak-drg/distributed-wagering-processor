@@ -140,7 +140,7 @@ A não-negatividade do saldo é garantida pelo objeto, e a restrição 9 da seç
 
 ### Transação e estados
 
-`WagerTransaction` nasce `PENDING` por `create`, que valida: textos obrigatórios que não estejam em branco, valor maior que zero, `kind` conhecido e diferente de `OPENING`, `providerId` diferente de `internal` e a regra de referência por tipo (tabela abaixo). Falha vira `InvalidWagerTransactionError`.
+`WagerTransaction` nasce `PENDING` por `create`, que valida: textos obrigatórios que não estejam em branco, valor maior que zero, `kind` conhecido e diferente de `OPENING`, `providerId` diferente de `internal`, a regra de referência por tipo (tabela abaixo) e a referência diferente do próprio `externalTransactionId` (uma transação que referencia a si mesma nunca se resolveria). Falha vira `InvalidWagerTransactionError`.
 
 **Transições válidas.** A seção 6.3 pede que sejam definidas e documentadas. A tabela, com o método de cada transição e quem a faz, está em [Transações: estados e transições](../../ARCHITECTURE.md#transações-estados-e-transições), no `ARCHITECTURE.md`; o comentário de `wager-transaction-status.ts` traz a mesma lista no código.
 
@@ -246,7 +246,7 @@ O que sobra (ver [Limitações conhecidas](limitations.md#limitações-conhecida
 Uma `WIN` ou `LOSS` e uma reversão da mesma `BET` são sempre da mesma carteira (o passo 3 rejeita outra carteira), e a trava da carteira já as põe em fila: a que chega primeiro à trava decide, e a outra lê o resultado confirmado. Em paralelo:
 
 - uma `WIN` e um `REFUND` da mesma `BET` terminam numa de duas formas, ambas válidas: a `WIN` `PROCESSED` e o `REFUND` `REFERENCE_ALREADY_SETTLED`, ou o `REFUND` `PROCESSED` e a `WIN` `REFERENCE_ALREADY_REVERSED`. Nunca os dois créditos;
-- uma `WIN` e um `ROLLBACK` da `BET` terminam com os dois `PROCESSED` (quem desfaz a `WIN` é o `ROLLBACK` dela) ou com o `ROLLBACK` `PROCESSED` e a `WIN` `REFERENCE_ALREADY_REVERSED`.
+- uma `WIN` e um `ROLLBACK` da `BET` terminam numa de duas formas, as duas coerentes com o ledger: a `WIN` antes e os dois `PROCESSED` (com `100.00`, `BET` de `25.00` e `WIN` de `50.00`, o fim é `150.00`: a aposta volta e o prêmio fica, porque quem desfaz a `WIN` é o `ROLLBACK` dela), ou o `ROLLBACK` antes e a `WIN` `REFERENCE_ALREADY_REVERSED` (`100.00`). Vale a ordem de chegada à trava da carteira; pela fila, no mesmo grupo FIFO, a ordem do grupo. Numa medição à parte, com 3 instâncias, as duas formas apareceram (12 a 8 e 9 a 11 em duas séries de 20 corridas). É interpretação nossa, apoiada na seção 7 (o `ROLLBACK` reverte a transação que nomeia, uma única vez, e a interpretação adicional fica documentada) e na seção 8 (a unidade de concorrência é a carteira). Para cancelar a rodada paga, o provedor manda os dois `ROLLBACK`, e o fim é sempre o saldo de antes da `BET` (medido à parte: 48 de 48 pela API e 50 de 50 pela fila).
 
 Não há constraint no schema para a regra do `REFUND` (um índice único não expressa "existe uma liquidação que nada desfez"): quem a garante é a trava. A consulta (`findUnreversedSettlements`) usa o índice parcial `wager_transactions_settlement_reference_idx` (ver [Índices](persistence.md#índices)).
 
