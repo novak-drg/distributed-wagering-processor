@@ -29,7 +29,8 @@ import {
 
 // OutboxPublisher over the real outbox repository and the real SQS publisher: the events the apply
 // use case committed reach the events queue with their group, deduplication id, attributes and
-// body; refused entries and failed calls schedule a retry with backoff.
+// body; a refused entry schedules a retry with backoff, and a failed call fails the pass with the
+// rows left due.
 
 setDefaultTimeout(30_000);
 
@@ -288,7 +289,7 @@ describe('OutboxPublisher with SQS', () => {
     await expectReconciled(db, wallet.id);
   });
 
-  it('schedules a retry for every claimed row when the queue is gone, with backoff on each failure', async () => {
+  it('fails the pass and leaves every claimed row due when the queue is gone, so the rows go out as soon as it is back', async () => {
     const doomed = await createTestQueues();
     const sqs = realSqs(doomed.names.events);
     // The URL is known before the queue goes away, so the send itself fails.
@@ -299,7 +300,6 @@ describe('OutboxPublisher with SQS', () => {
     const before = await pendingRows();
     expect(before).toHaveLength(2);
     const clock = publishClock();
-    const at = clock.now();
     const built = outboxPublisher({
       runner: db.runner,
       outbox: harness.real.outbox,
@@ -307,45 +307,23 @@ describe('OutboxPublisher with SQS', () => {
       clock,
     });
 
-    expect(await built.outboxPublisher.publishDue()).toEqual({
-      claimed: 2,
-      published: 0,
-      failed: 2,
-    });
+    // The worker loop logs the failed pass and backs off; the publisher logs nothing of its own.
+    const failure = await built.outboxPublisher.publishDue().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).name).toBe('QueueDoesNotExist');
 
     const ids = before.map((row) => row.id);
+    const untouched = { attempts: 0, nextAttemptAt: null, publishedAt: null };
     let rows = await rowsById(ids);
     for (const id of ids) {
-      expect(rows.get(id)).toMatchObject({
-        attempts: 1,
-        nextAttemptAt: new Date(at.getTime() + 1_000).toISOString(),
-        publishedAt: null,
-      });
+      expect(rows.get(id)).toMatchObject(untouched);
     }
     expect(built.metrics.snapshot().counters).toEqual({
       [seriesKey('outbox_publish_retries_total', { reason: 'QueueDoesNotExist' })]: 2,
     });
-    const warnings = built.logger.lines.filter((line) => line.level === 'warn');
-    expect(
-      warnings.map((line) => [line.fields.eventId, line.fields.attempts, line.fields.reason]),
-    ).toEqual(ids.map((id) => [id, 1, 'QueueDoesNotExist']));
-    // The ids of each event, never its player, amounts, balances or payload.
-    const [processedRow] = before.filter((row) => row.eventType === 'WagerTransactionProcessed');
-    expect(warnings.find((line) => line.fields.eventId === processedRow?.id)?.fields).toMatchObject(
-      {
-        correlationId: processedRow?.payload.correlationId,
-        walletId: wallet.id,
-        providerId: processedRow?.payload.data.providerId,
-      },
-    );
-    const logged = JSON.stringify(built.logger.lines);
-    expect(logged).not.toContain(wallet.playerId);
-    for (const row of before) {
-      expect(logged).not.toContain(JSON.stringify(row.payload.data));
-    }
-    expect(logged).not.toMatch(/"(playerId|money|amount|balance|balanceBefore|balanceAfter)"/);
+    expect(built.logger.lines).toEqual([]);
 
-    // A new instance does not know the URL: the lookup fails, and the second backoff step is 2 s.
+    // A new instance does not know the URL: the lookup fails, and the rows are still untouched.
     const fresh = realSqs(doomed.names.events);
     const second = outboxPublisher({
       runner: db.runner,
@@ -353,29 +331,19 @@ describe('OutboxPublisher with SQS', () => {
       publisher: fresh.publisher,
       clock,
     });
-    clock.set(new Date(at.getTime() + 1_000));
-    expect(await second.outboxPublisher.publishDue()).toEqual({
-      claimed: 2,
-      published: 0,
-      failed: 2,
-    });
+    await expect(second.outboxPublisher.publishDue()).rejects.toBeInstanceOf(Error);
     rows = await rowsById(ids);
     for (const id of ids) {
-      expect(rows.get(id)).toMatchObject({
-        attempts: 2,
-        nextAttemptAt: new Date(at.getTime() + 3_000).toISOString(),
-        publishedAt: null,
-      });
+      expect(rows.get(id)).toMatchObject(untouched);
     }
 
-    // Back on a queue that exists, the same rows are published, attempts kept.
+    // Back on a queue that exists, at the same instant: no backoff of their own to wait out.
     const healthy = outboxPublisher({
       runner: db.runner,
       outbox: harness.real.outbox,
       publisher: realSqs().publisher,
       clock,
     });
-    clock.set(new Date(at.getTime() + 3_000));
     expect(await healthy.outboxPublisher.publishDue()).toEqual({
       claimed: 2,
       published: 2,
@@ -383,7 +351,7 @@ describe('OutboxPublisher with SQS', () => {
     });
     rows = await rowsById(ids);
     for (const id of ids) {
-      expect(rows.get(id)).toMatchObject({ attempts: 2, nextAttemptAt: null });
+      expect(rows.get(id)).toMatchObject({ attempts: 0, nextAttemptAt: null });
       expect(rows.get(id)?.publishedAt).not.toBeNull();
     }
     expect((await drainEvents(queues)).map((event) => event.body.eventId)).toEqual(ids);

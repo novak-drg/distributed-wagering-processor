@@ -511,38 +511,50 @@ describe('OutboxPublisher', () => {
       ['its name when the code is not a token', new NetworkError(`x ${SECRET}`), 'NetworkError'],
       ['its name when there is no code', new TypeError(SECRET), 'TypeError'],
       ['UNKNOWN_ERROR for something that is not an Error', SECRET, 'UNKNOWN_ERROR'],
-    ])('schedules every claimed message, labelled with %s', async (_label, thrown, reason) => {
-      const { outbox, metrics, logger, outboxPublisher } = setup(
-        [message('event-1'), message('event-2')],
-        () => {
+    ])(
+      'fails the pass, leaving every claimed message due, and counts each with %s',
+      async (_label, thrown, reason) => {
+        const due = [message('event-1'), message('event-2', 'WalletBalanceChanged', 3)];
+        const { runner, outbox, metrics, logger, outboxPublisher } = setup(due, () => {
           throw thrown;
-        },
-      );
+        });
 
-      expect(await outboxPublisher.publishDue()).toEqual({ claimed: 2, published: 0, failed: 2 });
+        await expect(outboxPublisher.publishDue()).rejects.toBe(thrown);
+        // No attempt used and no backoff of its own: the worker loop backs the pass off instead.
+        expect(runner.runs).toBe(1);
+        expect(outbox.batches).toEqual([]);
+        expect(due.map((m) => [m.attempts, m.nextAttemptAt, m.publishedAt])).toEqual([
+          [0, undefined, undefined],
+          [3, CLAIMED_AT, undefined],
+        ]);
+        expect(metrics.counters).toEqual([
+          { name: 'outbox_publish_retries_total', labels: { reason } },
+          { name: 'outbox_publish_retries_total', labels: { reason } },
+        ]);
+        expect(metrics.observations).toEqual([]);
+        // The worker loop logs the failed pass; nothing per message, no ids of the payload.
+        expect(logger.lines).toEqual([]);
+      },
+    );
+
+    it('publishes the same messages on the next pass once the call works again', async () => {
+      const due = [message('event-1'), message('event-2')];
+      let down = true;
+      const { outbox, outboxPublisher } = setup(due, (ids) => {
+        if (down) {
+          throw new NetworkError('ECONNREFUSED');
+        }
+        return allPublished(ids);
+      });
+
+      await expect(outboxPublisher.publishDue()).rejects.toBeInstanceOf(NetworkError);
+      down = false;
+
+      expect(await outboxPublisher.publishDue()).toEqual({ claimed: 2, published: 2, failed: 0 });
       expect(outbox.updates).toEqual([
-        {
-          id: 'event-1',
-          attempts: 1,
-          nextAttemptAt: new Date(PUBLISHED_AT.getTime() + 1_000).toISOString(),
-          publishedAt: undefined,
-        },
-        {
-          id: 'event-2',
-          attempts: 1,
-          nextAttemptAt: new Date(PUBLISHED_AT.getTime() + 1_000).toISOString(),
-          publishedAt: undefined,
-        },
+        { id: 'event-1', attempts: 0, nextAttemptAt: undefined, publishedAt: expect.any(String) },
+        { id: 'event-2', attempts: 0, nextAttemptAt: undefined, publishedAt: expect.any(String) },
       ]);
-      expect(metrics.counters).toEqual([
-        { name: 'outbox_publish_retries_total', labels: { reason } },
-        { name: 'outbox_publish_retries_total', labels: { reason } },
-      ]);
-      expect(linesOf(logger, 'outbox event publish failed').map((l) => l.fields.reason)).toEqual([
-        reason,
-        reason,
-      ]);
-      expect(JSON.stringify(logger.lines)).not.toContain(SECRET);
     });
   });
 

@@ -33,9 +33,17 @@ interface FailedMessage {
 
 /** What one pass wrote, recorded in metrics and logs only once its transaction committed. */
 interface PassOutcome {
+  readonly type: 'PUBLISHED';
   readonly at: Date;
   readonly published: readonly OutboxMessage[];
   readonly failed: readonly FailedMessage[];
+}
+
+/** A pass whose publish call failed as a whole: it wrote nothing, and its rows are still due. */
+interface CallFailed {
+  readonly type: 'CALL_FAILED';
+  readonly error: unknown;
+  readonly claimed: number;
 }
 
 function asFailureCode(candidate: unknown): string | undefined {
@@ -80,8 +88,10 @@ function failureCodeOf(error: unknown): string {
  * One pass claims due outbox rows, publishes them and records the result, in one SQL transaction.
  * The claimed rows stay locked (FOR UPDATE SKIP LOCKED) while they are published, so concurrent
  * publishers take disjoint rows, and a publisher that dies before its commit releases them still
- * unpublished. A failed publish is retried with backoff and never given up: giving up would lose a
- * confirmed event.
+ * unpublished. A failed publish is retried and never given up: giving up would lose a confirmed
+ * event. An entry the broker refused waits a backoff of its own; a call that failed as a whole
+ * (the broker unreachable) fails the pass instead, leaving its rows due, so the worker loop backs
+ * off and the events go out as soon as the broker answers again.
  */
 export class OutboxPublisher {
   /** @param batchSize 1 to 10, the size of one SendMessageBatch; anything else is a RangeError. */
@@ -99,11 +109,21 @@ export class OutboxPublisher {
     }
   }
 
+  /** Rejects with the error of a publish call that failed as a whole, its rows left due. */
   async publishDue(): Promise<OutboxPublishReport> {
     const startedAt = performance.now();
     const pass = await this.runner.run(() => this.publishClaimed());
     if (pass === undefined) {
       return NOTHING_CLAIMED;
+    }
+    if (pass.type === 'CALL_FAILED') {
+      // Thrown here, past the transaction, so it is not taken for a database failure. The worker
+      // loop logs it; the counter still sees each event that waits for another attempt.
+      const reason = failureCodeOf(pass.error);
+      for (let index = 0; index < pass.claimed; index += 1) {
+        this.metrics.increment('outbox_publish_retries_total', { reason });
+      }
+      throw pass.error;
     }
     const report: OutboxPublishReport = {
       claimed: pass.published.length + pass.failed.length,
@@ -114,13 +134,21 @@ export class OutboxPublisher {
     return report;
   }
 
-  /** Inside the transaction: claim, publish with the rows still locked, mark the rows at once. */
-  private async publishClaimed(): Promise<PassOutcome | undefined> {
+  /**
+   * Inside the transaction: claim, publish with the rows still locked, mark the rows at once. A
+   * call that failed as a whole writes nothing: the transaction ends with the rows as they were.
+   */
+  private async publishClaimed(): Promise<PassOutcome | CallFailed | undefined> {
     const due = await this.outbox.claimDue(this.clock.now(), this.batchSize);
     if (due.length === 0) {
       return undefined;
     }
-    const failureOf = await this.publish(due);
+    let failureOf: (id: string) => string | undefined;
+    try {
+      failureOf = await this.publish(due);
+    } catch (error) {
+      return { type: 'CALL_FAILED', error, claimed: due.length };
+    }
     const at = this.clock.now();
     const published: OutboxMessage[] = [];
     const failed: FailedMessage[] = [];
@@ -135,27 +163,21 @@ export class OutboxPublisher {
       }
     }
     await this.outbox.updateAll(due);
-    return { at, published, failed };
+    return { type: 'PUBLISHED', at, published, failed };
   }
 
   /** The failure code of each message, undefined for a published one. */
   private async publish(
     due: readonly OutboxMessage[],
   ): Promise<(id: string) => string | undefined> {
-    try {
-      const { published, failed } = await this.publisher.publish(due);
-      return (id) => {
-        // A failure wins over a success: publishing again is harmless, losing an event is not.
-        if (failed.has(id)) {
-          return asFailureCode(failed.get(id)) ?? UNKNOWN_ERROR;
-        }
-        return published.has(id) ? undefined : MISSING_RESULT;
-      };
-    } catch (error) {
-      // None of the messages counts as published; the error itself is not logged here.
-      const reason = failureCodeOf(error);
-      return () => reason;
-    }
+    const { published, failed } = await this.publisher.publish(due);
+    return (id) => {
+      // A failure wins over a success: publishing again is harmless, losing an event is not.
+      if (failed.has(id)) {
+        return asFailureCode(failed.get(id)) ?? UNKNOWN_ERROR;
+      }
+      return published.has(id) ? undefined : MISSING_RESULT;
+    };
   }
 
   private record(pass: PassOutcome, report: OutboxPublishReport, durationMs: number): void {
