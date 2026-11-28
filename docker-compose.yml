@@ -36,7 +36,8 @@ x-instance: &instance
   depends_on:
     setup:
       condition: service_completed_successfully
-  stop_grace_period: 30s
+  # The stop deadlines of the application add up to about 34 s; the sqs service uses 45 s too.
+  stop_grace_period: 45s
   healthcheck:
     test:
       - CMD
