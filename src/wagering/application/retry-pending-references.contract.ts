@@ -13,11 +13,12 @@ export interface RetryPendingReferencesReport {
 
 export interface RetryPendingReferences {
   /**
-   * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
-   * failure of the database itself (not on a lock timeout, deadlock or serialization failure of one
-   * transaction, which waits for the next pass), and PendingReferencesStalledError when not one of
-   * the due transactions could be recorded. Once `stopRequested` is aborted, it evaluates no other
-   * candidate and returns what it did so far.
+   * One pass over the PENDING_REFERENCE transactions due first, the wallets taking turns among
+   * them: the one due first of each wallet, then the next ones, and within a wallet in the order
+   * they are due. Throws on a transient failure of the database itself (not on a lock timeout,
+   * deadlock or serialization failure of one transaction, which waits for the next pass), and
+   * PendingReferencesStalledError when not one of the due transactions could be recorded. Once
+   * `stopRequested` is aborted, it evaluates no other candidate and returns what it did so far.
    */
   runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport>;
 }
@@ -36,7 +37,10 @@ export class PendingReferencesStalledError extends Error {
 
 export const RETRY_PENDING_REFERENCES = Symbol('RetryPendingReferences');
 
-/** Reference retries before REFERENCE_NOT_FOUND: about 18.5 minutes after the wait started. */
+/**
+ * Reference retries before REFERENCE_NOT_FOUND, for a reference still not stored: about 18.5
+ * minutes after the wait started. A reference stored and still waiting is waited for past it.
+ */
 export const REFERENCE_RETRY_MAX_ATTEMPTS = 10;
 
 export interface RetryPendingReferencesOptions {

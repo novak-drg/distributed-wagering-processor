@@ -128,7 +128,7 @@ export class WorkersOptionsModule {}
           {
             queueName: config.sqs.wagerQueueName,
             deadLetterQueueName: config.sqs.wagerDlqName,
-            // The redrive policy of the queue uses the same limit.
+            // The redrive policy of the queue sits at twice this limit (redriveMaxReceiveCount).
             maxReceiveCount: config.sqs.maxReceiveCount,
             waitTimeSeconds: options.consumer.waitTimeSeconds,
             maxMessages: options.consumer.maxMessages,

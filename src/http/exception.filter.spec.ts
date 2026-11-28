@@ -457,6 +457,86 @@ describe('ApiExceptionFilter in a running application', () => {
     expect(status).toBe(403);
     expect(body).toMatchObject({ code: 'PROVIDER_ACCESS_DENIED' });
   });
+
+  const refusals = () => lines.filter((line) => line.msg === 'request refused');
+  const correlated = { headers: { 'x-correlation-id': 'corr-refused' } };
+
+  it.each([
+    ['a validation failure', () => postJson('/probe/echo', JSON.stringify({ name: SECRET, x: 1 }))],
+    ['malformed JSON', () => postJson('/probe/echo', `{"name": "${SECRET}", oops`)],
+    ['an unknown route', () => call('/no/such/route?token=abc')],
+    ['an unauthenticated call', () => call('/probe/guarded')],
+    [
+      'another provider',
+      () =>
+        call('/probe/providers/provider-b', {
+          method: 'POST',
+          headers: { authorization: 'Bearer good' },
+        }),
+    ],
+    ['a body over the limit', () => postJson('/probe/echo', `"${'x'.repeat(110 * 1024)}"`)],
+  ])(
+    'logs one refusal line with the status and the code of %s, and nothing else of it',
+    async (_label, send) => {
+      const { status, body } = await send();
+
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(status).toBeLessThan(500);
+      const [line, ...others] = refusals();
+      expect(others).toEqual([]);
+      expect(line).toEqual({
+        level: 'info',
+        time: expect.any(String),
+        service: 'probe',
+        correlationId: body.correlationId,
+        statusCode: status,
+        code: body.code,
+        msg: 'request refused',
+      });
+      expect(JSON.stringify(lines)).not.toContain(SECRET);
+      expect(JSON.stringify(lines)).not.toContain('token=abc');
+      expect(warnLines()).toHaveLength(0);
+      expect(errorLines()).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['after the logging middleware', () => call('/probe/invalid-command', correlated)],
+    ['before the logging middleware', () => postJson('/probe/echo', '{oops', correlated.headers)],
+  ])(
+    'writes the refusal line %s before the completion line, under the same correlation id',
+    async (_label, send) => {
+      await send();
+
+      // The middleware writes its line when the response finishes, which may be after the client
+      // has read it.
+      const ofRequest = () => lines.filter((line) => line.correlationId === 'corr-refused');
+      const deadline = Date.now() + 2_000;
+      while (
+        !ofRequest().some((line) => line.msg === 'request completed') &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(ofRequest().map((line) => [line.msg, line.statusCode])).toEqual([
+        ['request refused', 400],
+        ['request completed', 400],
+      ]);
+    },
+  );
+
+  it('logs a refusal of a polled path at the level of its completion line', async () => {
+    expect((await postJson('/metrics?x=1', '{oops')).status).toBe(400);
+    // This logger keeps info and above, so the debug line of /metrics is not here.
+    expect(refusals()).toEqual([]);
+  });
+
+  it('logs no refusal line for a server error', async () => {
+    expect((await call('/probe/unknown')).status).toBe(500);
+    expect((await call('/probe/transient')).status).toBe(503);
+    expect((await call('/probe/readiness')).status).toBe(503);
+    expect(refusals()).toEqual([]);
+  });
 });
 
 describe('toErrorResponse', () => {

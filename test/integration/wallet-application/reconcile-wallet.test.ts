@@ -5,7 +5,6 @@ import type {
   ReconcileWalletOutcome,
   ReconciliationReport,
 } from '../../../src/wallet/application/wallet.contract.ts';
-import type { LedgerReader } from '../../../src/wallet/domain/ledger-reader.ts';
 import { SystemLedgerEntryRecord } from '../../../src/wallet/infrastructure/persistence/system-ledger-entry.record.ts';
 import {
   WalletLedgerEntryRecord,
@@ -24,9 +23,8 @@ import {
   walletBalances,
 } from '../support/fixtures.ts';
 import { markSensitiveAmount } from '../support/log-hygiene.ts';
-import { pollUntil } from '../support/poll.ts';
 import { unbalancedEntriesOf } from '../wagering-application/support.ts';
-import { backendPid, CURRENCY, deferred, intercept, walletApplication } from './support.ts';
+import { CURRENCY, deferred, walletApplication } from './support.ts';
 
 // Balances and amounts these tests expect: no log line may hold them.
 markSensitiveAmount(
@@ -68,7 +66,8 @@ const DIVERGENCES = seriesKey('wallet_reconciliation_divergences_total');
 let db: TestDatabase;
 
 beforeAll(async () => {
-  db = await createTestDatabase();
+  // Divergent wallets are forged by SQL: what the reconciliation must report.
+  db = await createTestDatabase({ walletsDivergeOnPurpose: true });
 });
 
 afterAll(async () => {
@@ -642,52 +641,35 @@ describe('a wallet that does not exist', () => {
   });
 });
 
-describe('the wallet lock', () => {
-  it('holds the wallet while it sums the ledger: a movement waits for it, and the report sees one state', async () => {
+describe('one snapshot, no wallet lock', () => {
+  it('answers while a movement holds the wallet row, from the state committed before it', async () => {
     const { wallet } = await openWallet(db, { balance: '100.00' });
     const app = walletApplication(db);
-    const real = app.ledger;
-    const summing = deferred<number>();
+    const moved = deferred();
     const release = deferred();
-    // Stops the reconciliation inside its run, after the lock and before the sum.
-    const gatedLedger = intercept<LedgerReader>(real, {
-      summarize: async (walletId, currency) => {
-        summing.resolve(await backendPid(db));
-        await release.promise;
-        return real.summarize(walletId, currency);
-      },
-    });
-    const gated = walletApplication(db, { ledger: gatedLedger });
-
-    const reconciliation = gated.reconcile.execute(wallet.id);
-    const holder = await summing.promise;
-    // Its own transaction on another connection: it locks the wallet row before moving it.
-    const movement = insertProcessedTransaction(db, {
-      walletId: wallet.id,
-      playerId: wallet.playerId,
-      kind: 'BET',
-      amount: '30.00',
-    });
-    try {
-      await pollUntil(
-        'the movement to wait for the lock the reconciliation holds',
-        async () => {
-          const [row] = await db.sql<{ waiting: number }>(
-            `SELECT count(*)::integer AS waiting
-               FROM pg_stat_activity
-              WHERE ?::integer = ANY(pg_blocking_pids(pid))`,
-            [holder],
-          );
-          return (row?.waiting ?? 0) > 0 ? true : undefined;
-        },
-        { timeoutMs: 5_000, intervalMs: 10 },
+    // A movement on another connection: it locks the wallet row, writes the BET, its debit and its
+    // entry, and does not commit until the report is back.
+    const movement = db.orm.em.fork().transactional(async (em) => {
+      await insertProcessedTransaction(
+        db,
+        { walletId: wallet.id, playerId: wallet.playerId, kind: 'BET', amount: '30.00' },
+        em,
       );
+      moved.resolve();
+      await release.promise;
+    });
+    await Promise.race([moved.promise, movement]);
+
+    let report: ReturnType<typeof reportOf>;
+    try {
+      // Waiting for the row lock here would end in the runner's lock timeout.
+      report = reportOf(await app.reconcile.execute(wallet.id));
     } finally {
       release.resolve();
+      await movement;
     }
 
-    // Balance and ledger were both read before the waiting movement.
-    expect(reportOf(await reconciliation)).toEqual({
+    expect(report).toEqual({
       walletId: wallet.id,
       storedBalance: '100.00',
       calculatedBalance: '100.00',
@@ -696,7 +678,6 @@ describe('the wallet lock', () => {
       checkedEntries: 1,
       unbalancedEntries: 0,
     });
-    await movement;
     expect(reportOf(await app.reconcile.execute(wallet.id))).toMatchObject({
       storedBalance: '70.00',
       calculatedBalance: '70.00',
@@ -704,5 +685,50 @@ describe('the wallet lock', () => {
       checkedEntries: 2,
       unbalancedEntries: 0,
     });
-  }, 15_000);
+  });
+
+  it('reads balance and ledger at one instant while bets commit: every report is consistent', async () => {
+    const { wallet } = await openWallet(db, { balance: '100000.00' });
+    const app = walletApplication(db);
+    // At least this many reports, spanning at least this many bets committed between them.
+    const MIN_REPORTS = 100;
+    const MIN_BETS_SPANNED = 50;
+    const MAX_REPORTS = 5_000;
+    let betting = true;
+    const bettor = async () => {
+      while (betting) {
+        await insertProcessedTransaction(db, {
+          walletId: wallet.id,
+          playerId: wallet.playerId,
+          kind: 'BET',
+          amount: '1.00',
+        });
+      }
+    };
+    const bettors = [bettor(), bettor()];
+
+    const reports: ReturnType<typeof reportOf>[] = [];
+    try {
+      const spanned = () =>
+        (reports.at(-1)?.checkedEntries ?? 0) - (reports[0]?.checkedEntries ?? 0);
+      while (reports.length < MIN_REPORTS || spanned() < MIN_BETS_SPANNED) {
+        if (reports.length >= MAX_REPORTS) {
+          throw new Error(`${spanned()} bets committed across ${reports.length} reports`);
+        }
+        reports.push(reportOf(await app.reconcile.execute(wallet.id)));
+      }
+    } finally {
+      betting = false;
+      await Promise.all(bettors);
+    }
+
+    // A balance from one instant and a ledger from another would show a difference.
+    expect(reports.filter((report) => !report.consistent)).toEqual([]);
+    const final = reportOf(await app.reconcile.execute(wallet.id));
+    expect(final.consistent).toBe(true);
+    expect(await walletBalances(db, wallet.id)).toMatchObject({
+      stored: final.storedBalance,
+      entryCount: final.checkedEntries,
+    });
+  });
 });

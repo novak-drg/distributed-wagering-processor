@@ -73,12 +73,32 @@ interface Handled {
    * pass evaluates no other candidate of that wallet.
    */
   readonly holdsWallet: boolean;
+  /** A lock wait of its run, the one for its wallet in practice, lasted the whole lock_timeout. */
+  readonly lockWaitRanOut?: true;
 }
 
 /** Put off by a transient failure of its own. */
 const DEFERRED: Handled = { outcome: undefined, holdsWallet: true };
+/** Put off because a lock, its wallet's, stayed held by another transaction past lock_timeout. */
+const LOCK_WAIT_RAN_OUT: Handled = { outcome: undefined, holdsWallet: true, lockWaitRanOut: true };
 /** Its settlement and its recovery both failed: it stays due, undecided. */
 const NOT_RECORDED: Handled = { outcome: undefined, holdsWallet: true };
+
+/** How a candidate put off by `error` is left. */
+function deferredBy(error: unknown): Handled {
+  return error instanceof TransientFailureError && error.reason === 'LOCK_TIMEOUT'
+    ? LOCK_WAIT_RAN_OUT
+    : DEFERRED;
+}
+
+/**
+ * How long a wallet whose lock wait ran out is read only while its row is free: six lock timeouts
+ * (5 s each). Within it, a wallet still locked costs no lock wait at all, and one released is read
+ * on the next pass; after it, the read and the lock wait are as for any wallet, so a wallet that is
+ * only very busy never stays out longer than this. Each instance keeps its own, and a restart
+ * forgets them at the cost of one more lock wait.
+ */
+export const LOCKED_WALLET_WINDOW_MS = 30_000;
 
 /** A candidate whose claim brought no row back; its wallet is left alone. */
 function skippedOnClaim(candidate: WagerTransaction): Resolution {
@@ -122,6 +142,16 @@ export interface RetryPendingReferencesDependencies {
  * later candidates of its wallet wait for the next pass. A pass in which neither could record any
  * of its due transactions throws PendingReferencesStalledError, so the loop backs off instead of
  * reading the same rows again at once.
+ *
+ * Nothing is written for a wallet locked elsewhere, so its rows stay due and in front. Two things
+ * keep them from holding back every other wallet. The read gives the wallets turns, one row each
+ * per turn, within a bounded head of the rows due first, so no wallet keeps the other rows of that
+ * head out of a batch. And once a lock wait of a wallet ran out, the next reads of this instance
+ * leave its rows out while its row is still locked, for LOCKED_WALLET_WINDOW_MS: the wait is not
+ * repeated on every pass. That check never waits, and the lock it takes on a free wallet is released
+ * before the rows are read: it holds wallet locks only for the probe, never while it waits for
+ * anything, so it closes no cycle with the lock order above. Neither decides anything; the claim,
+ * the wallet lock and the re-read under it still do.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly runner: TransactionRunner;
@@ -134,6 +164,8 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly logger: ApplicationLogger;
   private readonly options: RetryPendingReferencesOptions;
   private readonly settlement: WagerTransactionSettlement;
+  /** Wallets whose lock wait ran out, with the end of their window (epoch ms of the clock). */
+  private readonly lockedWallets = new Map<string, number>();
 
   constructor(dependencies: RetryPendingReferencesDependencies) {
     const { options } = dependencies;
@@ -152,10 +184,14 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   }
 
   async runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport> {
+    const now = this.clock.now();
+    const skipWhileLocked = this.walletsInWindow(now);
     let due: WagerTransaction[];
     try {
       due = await this.runner.run(() =>
-        this.transactions.findDuePendingReferences(this.clock.now(), this.options.batchSize),
+        this.transactions.findDuePendingReferences(now, this.options.batchSize, {
+          skipWhileLocked,
+        }),
       );
     } catch (error) {
       this.throwIfTransient(error);
@@ -169,11 +205,12 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       failed: 0,
       skipped: 0,
     };
-    // In sequence, oldest first: a transaction resolved here is committed before the next one,
-    // which may reference it, is read. A reference is always of the same wallet, so once one
-    // candidate of a wallet is left unresolved (held by another instance, put off by a transient
-    // failure, or not recorded because its settlement and recovery both failed), the later ones of
-    // that wallet wait for the next pass instead of being decided against it.
+    // In sequence, in the order read: each wallet's rows in the order they are due, which is the
+    // only order a reference needs, because a reference is always of the same wallet. A
+    // transaction resolved here is committed before the next one, which may reference it, is
+    // read. Once one candidate of a wallet is left unresolved (held by another instance, put off
+    // by a transient failure, or not recorded because its settlement and recovery both failed),
+    // the later ones of that wallet wait for the next pass instead of being decided against it.
     const heldWallets = new Set<string>();
     let examined = 0;
     let recorded = 0;
@@ -186,9 +223,15 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
         continue;
       }
       examined += 1;
-      const { outcome, holdsWallet } = await this.resolve(candidate);
+      const { outcome, holdsWallet, lockWaitRanOut } = await this.resolve(candidate);
       if (holdsWallet) {
         heldWallets.add(candidate.walletId);
+      }
+      if (lockWaitRanOut === true) {
+        this.lockedWallets.set(
+          candidate.walletId,
+          this.clock.now().getTime() + LOCKED_WALLET_WINDOW_MS,
+        );
       }
       if (outcome !== undefined) {
         counts[COUNTED_AS[outcome]] += 1;
@@ -203,6 +246,16 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     return { examined, ...counts };
   }
 
+  /** The wallets still in their window at `now`; the ones whose window ended are forgotten. */
+  private walletsInWindow(now: Date): string[] {
+    for (const [walletId, until] of this.lockedWallets) {
+      if (until <= now.getTime()) {
+        this.lockedWallets.delete(walletId);
+      }
+    }
+    return [...this.lockedWallets.keys()];
+  }
+
   /** One candidate, from settlement to log line. */
   private async resolve(candidate: WagerTransaction): Promise<Handled> {
     const startedAt = performance.now();
@@ -214,14 +267,14 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       resolution = await this.runner.run(() => this.settle(candidate, correlationId));
     } catch (error) {
       if (this.deferOrRethrowTransient(candidate, correlationId, 'SETTLE', error)) {
-        return DEFERRED;
+        return deferredBy(error);
       }
       this.logFailure(candidate, correlationId, 'SETTLE', error);
       try {
         resolution = await this.runner.run(() => this.recover(candidate));
       } catch (recoveryError) {
         if (this.deferOrRethrowTransient(candidate, correlationId, 'RECOVER', recoveryError)) {
-          return DEFERRED;
+          return deferredBy(recoveryError);
         }
         // The transaction is unchanged and still due: the next pass evaluates it again.
         this.logFailure(candidate, correlationId, 'RECOVER', recoveryError);
@@ -249,9 +302,15 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     let movement: SettledMovement | undefined;
     if (settlement.type === 'DECIDED') {
       movement = settledMovement(settlement);
-    } else if (tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)) {
+    } else if (
+      settlement.referenceFound !== true &&
+      tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)
+    ) {
       tx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
     } else {
+      // Below the limit, or past it with the reference stored and not decided yet. That wait
+      // ends: the reference has a limit of its own, and only a ROLLBACK has a reference that can
+      // be waiting (a WIN or REFUND, whose own reference is a BET, which never waits).
       tx.scheduleReferenceRetry(now);
       await this.transactions.update(tx);
       // WagerTransactionPendingReference went out when the wait started; a retry publishes nothing.

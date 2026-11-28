@@ -605,6 +605,52 @@ describe('SqsQueueConsumer', () => {
     expect(JSON.stringify(logger.lines)).not.toContain('secret-value');
   });
 
+  it('logs and measures a dead letter that could not be sent as the retry it became', async () => {
+    const { sqs, metrics, logger, consumer, stop } = setup(
+      {
+        A1: { action: 'DEAD_LETTER', reason: 'WALLET_NOT_FOUND', messageId: 'msg-1' },
+        B1: { action: 'RETRY', reason: 'LOCK_TIMEOUT', detail: 'lock wait', messageId: 'msg-2' },
+      },
+      { maxReceiveCount: 5 },
+    );
+    sqs.fail('SendMessage', Object.assign(new Error('down'), { name: 'TimeoutError' }));
+    sqs.fail('SendMessage', Object.assign(new Error('down'), { name: 'TimeoutError' }));
+    sqs.push(sqsMessage('A1', 'A', 3), sqsMessage('B1', 'B', 5));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    expect(sqs.of('SendMessage')).toHaveLength(2);
+    expect(sqs.of('DeleteMessage')).toEqual([]);
+    const lines = logger.withMessage('queue message handled');
+    const lineOf = (brokerMessageId: string) =>
+      lines.find((line) => line.fields.brokerMessageId === brokerMessageId);
+    expect(lines.map((line) => line.level)).toEqual(['warn', 'warn']);
+    expect(lineOf('broker-A1')?.fields).toEqual({
+      brokerMessageId: 'broker-A1',
+      messageId: 'msg-1',
+      receiveCount: 3,
+      disposition: 'RETRY',
+      reason: 'DEAD_LETTER_SEND_FAILED',
+      detail: 'WALLET_NOT_FOUND',
+      durationMs: expect.any(Number),
+    });
+    expect(lineOf('broker-B1')?.fields).toMatchObject({
+      disposition: 'RETRY',
+      reason: 'DEAD_LETTER_SEND_FAILED',
+      detail: 'RETRIES_EXHAUSTED: LOCK_TIMEOUT: lock wait',
+    });
+    expect(metrics.observations.map((observation) => observation.labels)).toEqual([
+      { disposition: 'RETRY' },
+      { disposition: 'RETRY' },
+    ]);
+    expect(metrics.increments).toEqual([
+      { name: 'queue_message_retries_total', labels: { reason: 'DEAD_LETTER_SEND_FAILED' } },
+      { name: 'queue_message_retries_total', labels: { reason: 'DEAD_LETTER_SEND_FAILED' } },
+    ]);
+  });
+
   it('goes on with the group when the delete of an ack fails', async () => {
     const { sqs, script, logger, consumer, stop } = setup();
     sqs.fail('DeleteMessage', new ReceiptHandleIsInvalid({ message: 'expired', $metadata: {} }));
@@ -686,6 +732,47 @@ describe('SqsQueueConsumer', () => {
     expect(logger.withMessage('queue message handler failed')).toEqual([]);
   });
 
+  it('gives a message without a correlation id its broker id, the same on every delivery', async () => {
+    const { sqs, script, logger, consumer, stop } = setup({
+      A1: { action: 'RETRY', reason: 'LOCK_TIMEOUT' },
+    });
+    const withoutCorrelation = (receiveCount: number) =>
+      sqsMessage('A1', 'A', receiveCount, { MessageAttributes: {} });
+    sqs.push(withoutCorrelation(1));
+    sqs.push(withoutCorrelation(2));
+
+    consumer.start();
+    await sqs.receivesStarted(3);
+    await stop();
+
+    expect(script.handled.map((message) => message.correlationId)).toEqual([
+      'broker-A1',
+      'broker-A1',
+    ]);
+    expect(script.correlations).toEqual(['broker-A1', 'broker-A1']);
+    expect(logger.withMessage('queue message handled').map((line) => line.correlationId)).toEqual([
+      'broker-A1',
+      'broker-A1',
+    ]);
+  });
+
+  it('falls back to a new id when neither the attribute nor the broker id is a safe correlation id', async () => {
+    const { sqs, script, consumer, stop } = setup();
+    sqs.push(
+      sqsMessage('A1', 'A', 1, {
+        MessageId: 'not a safe id',
+        MessageAttributes: {},
+      }),
+    );
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    expect(script.handled[0]?.brokerMessageId).toBe('not a safe id');
+    expect(script.handled[0]?.correlationId).toMatch(UUID);
+  });
+
   it('reads a missing or invalid receive count as 1, a missing group as unknown-group, and replaces an unsafe correlation id', async () => {
     const { sqs, script, consumer, stop } = setup({
       A1: { action: 'DEAD_LETTER', reason: 'INVALID_MESSAGE', detail: 'body: is not valid JSON' },
@@ -706,7 +793,7 @@ describe('SqsQueueConsumer', () => {
 
     const [a1, b1] = script.handled;
     expect(a1?.receiveCount).toBe(1);
-    expect(a1?.correlationId).toMatch(UUID);
+    expect(a1?.correlationId).toBe('broker-A1');
     expect(b1?.receiveCount).toBe(1);
     expect(script.correlations[0]).toBe(a1?.correlationId);
     const [copy] = sqs.of('SendMessage');
@@ -1025,5 +1112,25 @@ describe('SqsQueueConsumer tracing', () => {
       'app.disposition_reason': 'WALLET_NOT_FOUND',
     });
     expect(JSON.stringify(spans.map((span) => span.attributes))).not.toContain('player-secret');
+  });
+
+  it('marks a dead letter that could not be sent as the retry it became', async () => {
+    const { sqs, consumer, stop } = setup({
+      B1: { action: 'DEAD_LETTER', reason: 'WALLET_NOT_FOUND', messageId: 'msg-b' },
+    });
+    sqs.fail('SendMessage', Object.assign(new Error('down'), { name: 'TimeoutError' }));
+    sqs.push(sqsMessage('B1', 'B'));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    const [span] = exporter.getFinishedSpans().filter((span) => span.name.startsWith('process '));
+    expect(span?.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span?.attributes).toMatchObject({
+      'app.disposition': 'RETRY',
+      'app.disposition_reason': 'DEAD_LETTER_SEND_FAILED',
+      'error.type': 'DEAD_LETTER_SEND_FAILED',
+    });
   });
 });

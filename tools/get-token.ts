@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../src/shared/error-fields.ts';
 
 // Requests an access token for a game provider from Keycloak (client credentials) and prints only
 // the token, so a shell can capture it: TOKEN=$(bun run --silent auth:token -- --client provider-a)

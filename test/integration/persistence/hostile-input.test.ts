@@ -13,6 +13,7 @@ import { Money } from '../../../src/shared/money.ts';
 import { computePayloadHash } from '../../../src/wagering/application/payload-hash.ts';
 import { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
+import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { Wallet } from '../../../src/wallet/domain/wallet.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
@@ -234,7 +235,10 @@ async function plainWallet(): Promise<Wallet> {
   return wallet;
 }
 
-/** A PENDING REFUND whose every text column holds the hostile text. */
+/**
+ * A PENDING REFUND whose every text column holds the hostile text. Rehydrated: create() refuses a
+ * transaction whose reference is its own external id.
+ */
 function hostileTransaction(owner: Wallet, short: string, long: string): WagerTransaction {
   const fields = {
     providerId: short,
@@ -247,12 +251,14 @@ function hostileTransaction(owner: Wallet, short: string, long: string): WagerTr
     money: brl('10.00'),
     referenceExternalTransactionId: short,
   };
-  return WagerTransaction.create({
+  return WagerTransaction.rehydrate({
     id: newId(),
     ...fields,
     idempotencyKey: long,
     payloadHash: computePayloadHash(fields),
     createdAt: AT,
+    status: WagerTransactionStatus.Pending,
+    attempts: 0,
   });
 }
 

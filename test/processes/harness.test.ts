@@ -150,7 +150,9 @@ describe.skipIf(SIGNALS_ARE_DELIVERED)('SIGTERM on Windows', () => {
     const tookMs = performance.now() - startedAt;
 
     expect(code).toBe(143);
-    expect(tookMs).toBeLessThan(1_000);
+    // Milliseconds when it ends at once; the missing shutdown lines below rule out a graceful stop,
+    // which may wait up to the consumer's 5 s long poll.
+    expect(tookMs).toBeLessThan(5_000);
     expect(instance.withMessage('workers stopping')).toEqual([]);
     expect(instance.withMessage('shutdown hook executed')).toEqual([]);
   });

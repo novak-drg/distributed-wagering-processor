@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { IdempotencyKeyRequiredError, RequestValidationError } from '../../http/http-errors.ts';
 import {
-  EXTERNAL_TEXT_MAX_LENGTH,
   externalTextSchema,
   isBoundedStorableText,
   moneySchema,
@@ -9,13 +8,15 @@ import {
   storableTextSchema,
 } from '../../http/validation.ts';
 import { isBlank } from '../../shared/blank.ts';
+import {
+  EXTERNAL_TEXT_MAX_LENGTH,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+} from '../../shared/storable-text.ts';
 import type { SubmitWagerTransactionCommand } from '../application/apply-wager-transaction.contract.ts';
 import { INTERNAL_PROVIDER_ID } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 
 export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
-
-const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
 
 // Prefix of the keys of internal transactions (the wallet opening credit).
 const RESERVED_KEY_PREFIX = `${INTERNAL_PROVIDER_ID}:`;
@@ -74,21 +75,25 @@ export function toSubmitWagerTransactionBody(
   return command;
 }
 
-/** The characters the HTTP parser strips from the ends of a header value: a space and a tab. */
-const STRIPPED_AT_THE_ENDS = /^[ \t]|[ \t]$/;
+/**
+ * Space (0x20) to `~` (0x7E), the first and the last not a space: no control character, no tab,
+ * nothing outside ASCII.
+ */
+const PRINTABLE_ASCII_UNPADDED = /^[\x21-\x7E](?:[\x20-\x7E]*[\x21-\x7E])?$/;
 
 /**
- * An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix and
- * without a space or a tab at either end. The HTTP parser strips exactly those from a header value,
- * so a key that keeps them could only come through the queue, as a different key for the same
- * operation; refusing it makes both channels accept the same keys. Nothing else is refused at the
- * ends: the header is read byte by byte, so a key ending in "à" (UTF-8 C3 A0) arrives ending in
- * U+00A0 and is valid.
+ * An idempotency key: 1 to 255 printable ASCII characters, no space at either end, without the
+ * internal prefix. The header is read byte by byte (latin1) and a queue body as UTF-8, so a key
+ * outside ASCII would be one key on the API and another on the queue; and the HTTP parser strips
+ * spaces and tabs at the ends and refuses line breaks, which the queue would keep. A space inside
+ * reaches both channels unchanged, so it is accepted, as in `{providerId}:{externalTransactionId}`
+ * with a space in the external id. With one rule on both channels, the same operation has the same
+ * key on either.
  */
 export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH)
   .refine(
-    (key) => isBlank(key) || !STRIPPED_AT_THE_ENDS.test(key),
-    'must not start or end with a space or a tab',
+    (key) => isBlank(key) || PRINTABLE_ASCII_UNPADDED.test(key),
+    'must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
   )
   .refine(
     (key) => !key.startsWith(RESERVED_KEY_PREFIX),
@@ -98,7 +103,8 @@ export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGT
 /**
  * The Idempotency-Key header, as every value received (Node's `headersDistinct`; `headers` would
  * join repeated values with ", " into one key). Missing or empty: IdempotencyKeyRequiredError.
- * Repeated, or invalid (too long, blank, not storable, reserved prefix): RequestValidationError.
+ * Repeated, or invalid (too long, blank, outside printable ASCII, reserved prefix):
+ * RequestValidationError.
  */
 export function parseIdempotencyKey(values: readonly string[] | undefined): string {
   if (values === undefined || values.length === 0 || (values.length === 1 && values[0] === '')) {

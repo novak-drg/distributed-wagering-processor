@@ -38,6 +38,10 @@ function detailsOf(run: () => unknown): readonly { field: string; message: strin
   throw new Error('expected a RequestValidationError');
 }
 
+/** The message of a key with a character outside the rule, on either channel. */
+const KEY_CHARACTERS =
+  'must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end';
+
 const TEXT_FIELDS = [
   'providerId',
   'externalTransactionId',
@@ -229,41 +233,51 @@ describe('reuse of the body schema by other entries', () => {
     ['256 characters', 'x'.repeat(256), 'must have at most 255 characters'],
     ['blank', '  ', 'must not be blank'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
-    [
-      'a space before it',
-      ' provider-a:transaction-123',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a space after it',
-      'provider-a:transaction-123 ',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a tab before it',
-      '\tprovider-a:transaction-123',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a tab after it',
-      'provider-a:transaction-123\t',
-      'must not start or end with a space or a tab',
-    ],
+    ['a space before it', ' provider-a:transaction-123', KEY_CHARACTERS],
+    ['a space after it', 'provider-a:transaction-123 ', KEY_CHARACTERS],
+    ['a tab before it', '\tprovider-a:transaction-123', KEY_CHARACTERS],
+    ['a tab after it', 'provider-a:transaction-123\t', KEY_CHARACTERS],
+    ['a tab inside it', 'provider-a:transaction\t123', KEY_CHARACTERS],
+    ['a line feed after it', 'provider-a:transaction-123\n', KEY_CHARACTERS],
+    ['a carriage return after it', 'provider-a:transaction-123\r', KEY_CHARACTERS],
+    ['a line feed before it', '\nprovider-a:transaction-123', KEY_CHARACTERS],
+    ['a vertical tab after it', 'provider-a:transaction-123\v', KEY_CHARACTERS],
+    ['a character outside ASCII', 'provider-a:transação-123', KEY_CHARACTERS],
   ])('applies the header rules to the key: refuses %s', (_label, key, message) => {
     expect(
       detailsOf(() => parseWith(withKey, { ...validBody(), idempotencyKey: key }, 'message')),
     ).toContainEqual({ field: 'idempotencyKey', message });
+  });
+
+  it('accepts a key with a space inside, as the header does', () => {
+    const parsed = parseWith(withKey, { ...validBody(), idempotencyKey: 'provider-a:tx 1' });
+
+    expect(parsed.idempotencyKey).toBe('provider-a:tx 1');
   });
 });
 
 describe('idempotencyKeySchema', () => {
   it.each([
     ['provider-a:transaction-123', true],
+    ['!', true],
+    ['~', true],
+    ['!"#$%&\'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~', true],
     ['a b c', true],
-    ['provider-a:tx-Ã ', true],
+    ['a  b', true],
+    ['provider-a:tx 1', true],
+    ['a\tb', false],
+    // "provider-a:tx-à" in UTF-8, read byte by byte from a header.
+    ['provider-a:tx-\u00c3\u00a0', false],
+    ['provider-a:tx-\u00e0', false],
+    ['provider-a:\u{1f600}', false],
+    ['\u00a0key\u00a0', false],
     [' provider-a:transaction-123', false],
     ['provider-a:transaction-123 ', false],
     ['\tprovider-a:transaction-123', false],
+    ['provider-a:transaction-123\n', false],
+    ['provider-a:transaction-123\r', false],
+    ['provider-a:transaction-123\v', false],
+    ['provider-a:\u007f', false],
     ['  ', false],
   ])('accepts %p: %p', (key, accepted) => {
     expect(idempotencyKeySchema.safeParse(key).success).toBe(accepted);
@@ -278,15 +292,7 @@ describe('idempotencyKeySchema', () => {
 });
 
 describe('parseIdempotencyKey', () => {
-  it.each([
-    'provider-a:transaction-123',
-    'k',
-    'x'.repeat(255),
-    'a b c',
-    // "provider-a:tx-à" in UTF-8, read byte by byte: it ends in U+00A0, which is part of the key.
-    'provider-a:tx-Ã ',
-    ' key ',
-  ])('accepts %p', (key) => {
+  it.each(['provider-a:transaction-123', 'k', 'x'.repeat(255), 'a b c'])('accepts %p', (key) => {
     expect(parseIdempotencyKey([key])).toBe(key);
   });
 
@@ -300,8 +306,12 @@ describe('parseIdempotencyKey', () => {
     ['a NUL character', 'key\u0000', 'must not contain a NUL character or a lone surrogate'],
     ['a lone surrogate', 'key\uDC00', 'must not contain a NUL character or a lone surrogate'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
-    ['a space at an end', ' key', 'must not start or end with a space or a tab'],
-    ['a tab at an end', 'key\t', 'must not start or end with a space or a tab'],
+    ['a space at an end', ' key', KEY_CHARACTERS],
+    ['a tab at an end', 'key\t', KEY_CHARACTERS],
+    ['a tab inside', 'a\tb', KEY_CHARACTERS],
+    ['a DEL character', 'a\u007fb', KEY_CHARACTERS],
+    // "provider-a:tx-à" in UTF-8, read byte by byte: it ends in U+00C3 U+00A0.
+    ['a character outside ASCII', 'provider-a:tx-Ã ', KEY_CHARACTERS],
   ])('refuses %s on the Idempotency-Key field', (_, key, message) => {
     expect(detailsOf(() => parseIdempotencyKey([key]))).toContainEqual({
       field: 'Idempotency-Key',

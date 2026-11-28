@@ -16,7 +16,11 @@ import {
 } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { Metrics } from '../../shared/metrics.ts';
-import { isStorableText } from '../../shared/storable-text.ts';
+import {
+  EXTERNAL_TEXT_MAX_LENGTH,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+  isStorableText,
+} from '../../shared/storable-text.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
@@ -30,6 +34,7 @@ import type {
 } from './apply-wager-transaction.contract.ts';
 import { computePayloadHash } from './payload-hash.ts';
 import { settledMovement, WagerTransactionSettlement } from './wager-transaction-settlement.ts';
+import { WalletAdmission, type WalletAdmissionOptions } from './wallet-admission.ts';
 
 const IDEMPOTENCY_CONFLICT: ApplyWagerTransactionOutcome = { type: 'IDEMPOTENCY_CONFLICT' };
 const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
@@ -38,10 +43,6 @@ const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
 const WALLET_NOT_FOUND: ApplyWagerTransactionOutcome = { type: 'WALLET_NOT_FOUND' };
 const DUPLICATE_DELIVERY: ApplyWagerTransactionOutcome = { type: 'DUPLICATE_DELIVERY' };
 const MESSAGE_ID_CONFLICT: ApplyWagerTransactionOutcome = { type: 'MESSAGE_ID_CONFLICT' };
-
-/** The column limits: text from outside and the idempotency key. */
-const EXTERNAL_TEXT_MAX_LENGTH = 100;
-const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
 
 const EXTERNAL_TEXT_FIELDS = [
   'providerId',
@@ -67,9 +68,10 @@ function assertText(value: unknown, field: string, maxLength: number): void {
 }
 
 /**
- * The fields the payload hash needs, checked first. The queue builds commands too, so this does
- * not rely on the HTTP schema: blank, unstorable or overlong text, or an unknown kind, never
- * reaches the hash or the database.
+ * The fields the payload hash needs, checked first and without trusting the caller's parsing:
+ * blank, unstorable or overlong text, or an unknown kind, never reaches the hash or the database.
+ * Which characters an idempotency key may hold is not checked here: the API and the queue parse the
+ * key with the same schema (idempotencyKeySchema) before they build a command.
  */
 function assertCommandFields(command: SubmitWagerTransactionCommand): void {
   assertText(command.idempotencyKey, 'idempotencyKey', IDEMPOTENCY_KEY_MAX_LENGTH);
@@ -99,6 +101,8 @@ export interface ApplyWagerTransactionDependencies {
   readonly ids: IdGenerator;
   readonly metrics: Metrics;
   readonly logger: ApplicationLogger;
+  /** How many runs of one wallet may hold a connection at once in this instance. */
+  readonly admission: WalletAdmissionOptions;
 }
 
 /**
@@ -130,6 +134,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   private readonly metrics: Metrics;
   private readonly logger: ApplicationLogger;
   private readonly settlement: WagerTransactionSettlement;
+  private readonly admission: WalletAdmission;
 
   constructor(dependencies: ApplyWagerTransactionDependencies) {
     this.runner = dependencies.runner;
@@ -142,6 +147,11 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
     this.metrics = dependencies.metrics;
     this.logger = dependencies.logger;
     this.settlement = new WagerTransactionSettlement(this.transactions, this.ids);
+    // A wait in line is a wait for the wallet, like a wait for its row lock.
+    this.admission = new WalletAdmission(dependencies.admission, {
+      queued: () => this.metrics.increment('wallet_lock_contentions_total'),
+      waited: (seconds) => this.metrics.observe('wallet_lock_wait_seconds', seconds),
+    });
   }
 
   async execute(
@@ -192,9 +202,8 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   ): WagerTransaction {
     assertCommandFields(command);
     const payloadHash = computePayloadHash(command);
-    let tx: WagerTransaction;
     try {
-      tx = WagerTransaction.create({
+      return WagerTransaction.create({
         id: this.ids.next(),
         providerId: command.providerId,
         externalTransactionId: command.externalTransactionId,
@@ -216,24 +225,62 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       }
       throw error;
     }
-    // It could never be resolved and would wait until the retry limit.
-    if (tx.referenceExternalTransactionId === tx.externalTransactionId) {
-      throw new InvalidCommandError('a transaction cannot reference itself');
-    }
-    return tx;
   }
 
-  /** The SQL transaction, or what recover makes of the error once it rolled back. */
+  /**
+   * The SQL transaction once the wallet has a free slot, or what recover makes of the error once it
+   * rolled back. A run that would wait in line first reads, in a short transaction of its own, the
+   * answer it may already have, so a request already decided still answers without waiting.
+   */
   private async run(
     tx: WagerTransaction,
     context: ApplyContext,
     delivery: InboxMessage | undefined,
   ): Promise<ApplyWagerTransactionOutcome> {
     try {
-      return await this.runner.run(() => this.apply(tx, context, delivery));
+      if (!this.admission.hasFreeSlot(tx.walletId)) {
+        const decided = await this.decidedBeforeLine(tx, delivery);
+        if (decided !== undefined) {
+          return decided;
+        }
+      }
+      return await this.admission.run(tx.walletId, () =>
+        this.runner.run(() => this.apply(tx, context, delivery)),
+      );
     } catch (error) {
       return await this.recover(error, tx);
     }
+  }
+
+  /**
+   * What a run answers without joining the line, read without writing: from the API, the stored
+   * transaction under its key; from the queue, its inbox row when it holds another payload or is
+   * processed. Each answer is final: a stored transaction keeps its key and payload hash, an inbox
+   * row its payload hash, and a processed row never changes. Undefined when the run still has to be
+   * decided in line, where a queue delivery's inbox row stays the first write of its transaction.
+   */
+  private async decidedBeforeLine(
+    tx: WagerTransaction,
+    delivery: InboxMessage | undefined,
+  ): Promise<ApplyWagerTransactionOutcome | undefined> {
+    if (delivery === undefined) {
+      const stored = await this.runner.run(() =>
+        this.transactions.findByIdempotencyKey(tx.idempotencyKey),
+      );
+      return stored === undefined
+        ? undefined
+        : await this.underSameKey(stored, tx, delivery, this.clock.now());
+    }
+    const stored = await this.runner.run(() =>
+      this.inbox.find(delivery.consumerName, delivery.messageId),
+    );
+    if (stored === undefined) {
+      return undefined;
+    }
+    if (stored.payloadHash !== delivery.payloadHash) {
+      return MESSAGE_ID_CONFLICT;
+    }
+    return stored.isProcessed() ? DUPLICATE_DELIVERY : undefined;
   }
 
   /** The body of the SQL transaction, in the statement order the schema demands. */

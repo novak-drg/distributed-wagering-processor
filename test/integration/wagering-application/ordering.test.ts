@@ -538,6 +538,8 @@ describe('the idempotency read happens under the wallet lock', () => {
       const harness = createHarness(db, {
         wallets: probe.wallets,
         transactions: counter.transactions,
+        // The lock holder and WAITERS sessions blocked behind it: that many runs of one wallet at once.
+        walletSlots: WAITERS + 1,
       });
       const bet = command(wallet);
 

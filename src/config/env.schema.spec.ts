@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { ConfigError, loadConfig } from './env.schema.ts';
+import { ConfigError, DEFAULT_DATABASE_POOL_MAX, loadConfig } from './env.schema.ts';
 
 const validEnv = {
   NODE_ENV: 'test',
@@ -172,6 +172,29 @@ describe('loadConfig', () => {
     const error = failureOf({ ...validEnv, SERVICE_NAME: '', DATABASE_PORT: '70000' });
     expect(error.message).toContain('SERVICE_NAME: must not be empty');
     expect(error.message).toContain('DATABASE_PORT: must be <= 65535');
+  });
+
+  it('gives the pool 20 connections when DATABASE_POOL_MAX is absent', () => {
+    expect(DEFAULT_DATABASE_POOL_MAX).toBe(20);
+    expect(loadConfig(validEnv).databasePool).toEqual({ maxConnections: 20 });
+  });
+
+  it('reads DATABASE_POOL_MAX between 1 and 100', () => {
+    for (const value of ['1', '5', '100']) {
+      expect(loadConfig({ ...validEnv, DATABASE_POOL_MAX: value }).databasePool).toEqual({
+        maxConnections: Number(value),
+      });
+    }
+  });
+
+  it.each([
+    ['0', 'DATABASE_POOL_MAX: must be >= 1'],
+    ['101', 'DATABASE_POOL_MAX: must be <= 100'],
+    ['', 'DATABASE_POOL_MAX: must be an integer'],
+    ['ten', 'DATABASE_POOL_MAX: must be an integer'],
+    ['2.5', 'DATABASE_POOL_MAX: must be an integer'],
+  ])('refuses DATABASE_POOL_MAX %p', (value, problem) => {
+    expect(failureOf({ ...validEnv, DATABASE_POOL_MAX: value }).problems).toEqual([problem]);
   });
 });
 

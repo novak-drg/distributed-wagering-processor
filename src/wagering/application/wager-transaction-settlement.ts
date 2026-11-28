@@ -23,8 +23,11 @@ export type Settlement =
       readonly entry?: WalletLedgerEntry;
       readonly counterpart?: SystemLedgerEntry;
     }
-  /** The reference is missing or not resolved yet; tx is unchanged. */
-  | { readonly type: 'WAIT' };
+  /**
+   * The reference is not stored yet, or, with `referenceFound`, stored and not resolved yet; tx is
+   * unchanged.
+   */
+  | { readonly type: 'WAIT'; readonly referenceFound?: true };
 
 /** What a settlement that moved the balance writes: the wallet entry and its house counterpart. */
 export interface SettledMovement {
@@ -57,6 +60,7 @@ export interface SettlementContext {
 
 const DECIDED: Settlement = { type: 'DECIDED' };
 const WAIT: Settlement = { type: 'WAIT' };
+const WAIT_FOR_DECISION: Settlement = { type: 'WAIT', referenceFound: true };
 
 /**
  * The decision of a transaction against its locked wallet (player, currency, reference, movement)
@@ -104,7 +108,8 @@ export class WagerTransactionSettlement {
         return DECIDED;
       }
       if (decision.outcome === 'WAIT') {
-        return WAIT;
+        // A reference found waits only while it is not terminal.
+        return reference === undefined ? WAIT : WAIT_FOR_DECISION;
       }
     }
 

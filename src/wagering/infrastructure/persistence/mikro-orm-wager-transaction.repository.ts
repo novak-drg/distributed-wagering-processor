@@ -1,4 +1,4 @@
-import { QueryOrder } from '@mikro-orm/core';
+import type { EntityDictionary } from '@mikro-orm/core';
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
 import { isUniqueViolation, toPersistenceError } from '../../../database/persistence-errors.ts';
@@ -17,10 +17,13 @@ import {
 } from '../../domain/reference-policy.ts';
 import type { WagerTransaction } from '../../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../domain/wager-transaction-kind.ts';
-import type { WagerTransactionRepository } from '../../domain/wager-transaction-repository.ts';
+import type {
+  DuePendingReferencesFilter,
+  WagerTransactionRepository,
+} from '../../domain/wager-transaction-repository.ts';
 import { WagerTransactionStatus } from '../../domain/wager-transaction-status.ts';
 import { wagerTransactionFromRow, wagerTransactionToRow } from './wager-transaction.mapper.ts';
-import { WagerTransactionRecord } from './wager-transaction.record.ts';
+import { WagerTransactionRecord, type WagerTransactionRow } from './wager-transaction.record.ts';
 
 const SINGLE_REVERSAL_KEY = 'wager_transactions_single_reversal_key';
 
@@ -57,6 +60,38 @@ const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) 
    AND NOT EXISTS (
      SELECT 1 FROM wager_transactions r
       WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
+
+/**
+ * How deep, in batches, the due read looks for the turns of the wallets: 1 000 rows at the worker's
+ * batch of 20, a head small enough to sort in memory. Its cost grows with the limit, not with how
+ * many rows are due. What that gives up: a wallet not left out as locked, with
+ * more due rows in front than this, fills the batches with them until they are resolved or
+ * rescheduled behind the others. The others wait for that wallet to drain; they are not stopped.
+ */
+export const DUE_READ_HEAD_BATCHES = 50;
+
+// The lock of each listed wallet that is free, as the worker's wallet lock would take it (FOR
+// UPDATE), but without waiting: a listed wallet it does not return is held by someone else.
+const FREE_WALLETS_SQL = 'SELECT id FROM wallets WHERE id = ANY (?::uuid[]) FOR UPDATE SKIP LOCKED';
+
+const WALLET_PROBE_SAVEPOINT = 'due_read_wallet_probe';
+
+// The head: the rows due first, read through wager_transactions_due_reference_idx (next_attempt_at,
+// partial on the status; the status and the instant are literals once the parameters are inlined,
+// so the planner can use it), whose scan stops at DUE_READ_HEAD_BATCHES times the limit. Inside the
+// head only, the rows are ordered by their place among the rows of their wallet first, so the
+// wallets take turns. The rows of the wallets left out are filtered before the head is cut.
+const DUE_PENDING_REFERENCES_SQL = `WITH head AS (
+  SELECT * FROM wager_transactions
+   WHERE status = ? AND next_attempt_at <= ?::timestamptz
+     AND wallet_id <> ALL (?::uuid[])
+   ORDER BY next_attempt_at, id
+   LIMIT ?
+)
+SELECT * FROM head
+ ORDER BY row_number() OVER (PARTITION BY wallet_id ORDER BY next_attempt_at, id),
+          next_attempt_at, id
+ LIMIT ?`;
 
 // FOR NO KEY UPDATE, not FOR UPDATE: the FOR KEY SHARE of a foreign key check does not wait for it.
 const CLAIM_PENDING_REFERENCE_SQL = `SELECT id FROM wager_transactions
@@ -192,21 +227,51 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     return { win: row.win, loss: row.loss };
   }
 
-  async findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]> {
+  async findDuePendingReferences(
+    now: Date,
+    limit: number,
+    filter: DuePendingReferencesFilter = {},
+  ): Promise<WagerTransaction[]> {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new RangeError('limit must be an integer of at least 1');
     }
+    const listed = filter.skipWhileLocked ?? [];
+    const lockedElsewhere = listed.length === 0 ? [] : await this.walletsLockedElsewhere(listed);
     const em = this.runner.entityManager();
-    const rows = await em.find(
-      WagerTransactionRecord,
-      { status: WagerTransactionStatus.PendingReference, nextAttemptAt: { $lte: now } },
-      {
-        orderBy: { nextAttemptAt: QueryOrder.ASC, id: QueryOrder.ASC },
+    const rows = await em.execute<EntityDictionary<WagerTransactionRow>[]>(
+      DUE_PENDING_REFERENCES_SQL,
+      [
+        WagerTransactionStatus.PendingReference,
+        now.toISOString(),
+        `{${lockedElsewhere.join(',')}}`,
+        limit * DUE_READ_HEAD_BATCHES,
         limit,
-        disableIdentityMap: true,
-      },
+      ],
     );
-    return rows.map(wagerTransactionFromRow);
+    return rows.map((row) =>
+      wagerTransactionFromRow(em.map(WagerTransactionRecord, row, { disableIdentityMap: true })),
+    );
+  }
+
+  /**
+   * The ones of `walletIds` another transaction holds. Probed in a savepoint rolled back right after
+   * the probe, which releases the locks it took on the free ones: the read that follows, and the
+   * rest of the transaction, hold none of them.
+   */
+  private async walletsLockedElsewhere(walletIds: readonly string[]): Promise<string[]> {
+    // Taken before the id check, so a probe outside a transaction always fails loudly.
+    const em = this.runner.transactionalEntityManager();
+    // No wallet has an id that is not a uuid, so leaving one out changes nothing; the rest are
+    // safe inside an array literal.
+    const listed = walletIds.filter(isUuid).map((id) => id.toLowerCase());
+    if (listed.length === 0) {
+      return [];
+    }
+    await em.execute(`SAVEPOINT ${WALLET_PROBE_SAVEPOINT}`);
+    const free = await em.execute<{ id: string }[]>(FREE_WALLETS_SQL, [`{${listed.join(',')}}`]);
+    await em.execute(`ROLLBACK TO SAVEPOINT ${WALLET_PROBE_SAVEPOINT}`);
+    const freeIds = new Set(free.map(({ id }) => id));
+    return listed.filter((id) => !freeIds.has(id));
   }
 
   async claimPendingReference(id: string): Promise<boolean> {

@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { Migrator } from '@mikro-orm/migrations';
 import { defineConfig, PostgreSqlDriver } from '@mikro-orm/postgresql';
-import type { AppConfig } from '../config/env.schema.ts';
+import { type AppConfig, DEFAULT_DATABASE_POOL_MAX } from '../config/env.schema.ts';
 import { InboxMessageRecord } from '../messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../wagering/infrastructure/persistence/wager-transaction.record.ts';
@@ -14,11 +14,8 @@ import { TimeoutClosingClient } from './timeout-closing-client.ts';
 // Absolute so the runner finds the folder regardless of the process working directory.
 const MIGRATIONS_PATH = fileURLToPath(new URL('../../migrations', import.meta.url));
 
-/**
- * Connections per instance. Three instances hold 60 at most, below PostgreSQL's default
- * max_connections of 100.
- */
-export const POOL_MAX_CONNECTIONS = 20;
+/** Connections per instance unless DATABASE_POOL_MAX sets another number. */
+export const POOL_MAX_CONNECTIONS = DEFAULT_DATABASE_POOL_MAX;
 
 /**
  * How long a caller waits for a free pooled connection, and a new connection for its handshake.
@@ -53,7 +50,7 @@ export function buildMikroOrmOptions(config: AppConfig, overrides: MikroOrmOptio
     password: config.database.password,
     // A wrong DATABASE_NAME must fail, not silently create an empty database on connect.
     ensureDatabase: false,
-    pool: { max: POOL_MAX_CONNECTIONS },
+    pool: { max: config.databasePool.maxConnections },
     // Merged into the options of the `pg` Pool (pg 8.23: lib/connection-parameters.js and
     // lib/client.js read these names; pg-pool 3.14 builds its connections with `Client`);
     // MikroORM's own pool settings have no wait timeout.

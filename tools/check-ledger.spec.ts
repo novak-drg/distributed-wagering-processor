@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'bun:test';
 import { DriverException } from '@mikro-orm/core';
-import { ConfigError, loadConfig } from '../config/env.schema.ts';
+import { ConfigError, loadConfig } from '../src/config/env.schema.ts';
 import {
   buildMikroOrmOptions,
   KEEPALIVE_INITIAL_DELAY_MS,
   POOL_MAX_CONNECTIONS,
-} from '../database/mikro-orm.config.ts';
-import { TimeoutClosingClient } from '../database/timeout-closing-client.ts';
-import { MoneySum } from '../shared/money-sum.ts';
-import { checkLedgerBooks } from '../wallet/application/check-ledger-books.ts';
-import type { CurrencyBooks, LedgerBooks } from '../wallet/domain/ledger-books.ts';
+} from '../src/database/mikro-orm.config.ts';
+import { TimeoutClosingClient } from '../src/database/timeout-closing-client.ts';
+import { MoneySum } from '../src/shared/money-sum.ts';
+import { checkLedgerBooks } from '../src/wallet/application/check-ledger-books.ts';
+import type { CurrencyBooks, LedgerBooks } from '../src/wallet/domain/ledger-books.ts';
 import {
   checkLedger,
   EXIT_CODES,

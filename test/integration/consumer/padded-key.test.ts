@@ -24,9 +24,11 @@ import {
 
 markSensitiveAmount('75.00');
 
-// Section 9 (idempotency): the Idempotency-Key of the API never has a space or a tab at its ends,
-// because the HTTP parser strips them. A key that has them in a queue message is refused as an
-// invalid message, so the queue does not take as another key what the API takes as the same one.
+// Section 9 (idempotency): an idempotency key is printable ASCII with no space at either end, on
+// both channels. The HTTP parser strips a space or a tab at the ends of a header and refuses a line
+// break, and reads the header byte by byte, while a queue body is UTF-8. A queue key with any of
+// those at its ends, or with a character outside ASCII, is refused as an invalid message, so the
+// queue does not take as another key what the API takes as the same one.
 
 setDefaultTimeout(60_000);
 
@@ -47,12 +49,18 @@ beforeAll(async () => {
   wallet = await newWallet(db);
 
   valid = wagerMessage(wallet);
-  // The same operation, its key with a space on each side and with a tab on each side.
-  for (const edge of [' ', '\t']) {
+  // The same operation, its key with a space, a tab, a line feed, a carriage return or a vertical
+  // tab on each side, and with a character outside ASCII appended.
+  const { idempotencyKey } = valid.data;
+  const refusedKeys = [
+    ...[' ', '\t', '\n', '\r', '\v'].map((edge) => `${edge}${idempotencyKey}${edge}`),
+    `${idempotencyKey}-ç`,
+  ];
+  for (const key of refusedKeys) {
     const message = wagerMessage(wallet, {
       data: {
         externalTransactionId: valid.data.externalTransactionId,
-        idempotencyKey: `${edge}${valid.data.idempotencyKey}${edge}`,
+        idempotencyKey: key,
       },
     });
     padded.push({
@@ -66,10 +74,12 @@ beforeAll(async () => {
   consumer.start();
   await waitUntilEmpty(queues, 'queue');
   await pollUntil('every message handled', async () =>
-    harness.logger.withMessage('queue message handled').length === 3 ? true : undefined,
+    harness.logger.withMessage('queue message handled').length === padded.length + 1
+      ? true
+      : undefined,
   );
   await consumer.stop();
-  deadLetters = await receiveAll(queues, 'dlq', 2);
+  deadLetters = await receiveAll(queues, 'dlq', padded.length);
 });
 
 afterAll(async () => {
@@ -78,21 +88,22 @@ afterAll(async () => {
   await db?.drop();
 });
 
-describe('a queue message whose idempotency key has a space or a tab at its ends', () => {
+describe('a queue message whose idempotency key breaks the character rule', () => {
   it('is dead-lettered as an invalid message, naming the rule and not the key', () => {
-    expect(deadLetters).toHaveLength(2);
+    expect(deadLetters).toHaveLength(6);
     expect(deadLetters.map((copy) => attributesOf(copy).sourceMessageId).sort()).toEqual(
       padded.map((message) => message.brokerMessageId).sort(),
     );
     for (const copy of deadLetters) {
       expect(attributesOf(copy)).toMatchObject({
         deadLetterReason: 'INVALID_MESSAGE',
-        deadLetterDetail: 'data.idempotencyKey: must not start or end with a space or a tab',
+        deadLetterDetail:
+          'data.idempotencyKey: must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
       });
     }
     expect(
       harness.counter('queue_messages_dead_lettered_total', { reason: 'INVALID_MESSAGE' }),
-    ).toBe(2);
+    ).toBe(6);
   });
 
   it('creates no transaction and no inbox row, and the same key without them applies once', async () => {

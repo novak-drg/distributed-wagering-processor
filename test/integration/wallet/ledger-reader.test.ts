@@ -126,6 +126,15 @@ function summaryOf(summary: LedgerSummary) {
   };
 }
 
+/** The ledger summary of a wallet that exists, as balanceAndSummary reads it. */
+async function summaryFor(walletId: string): Promise<LedgerSummary> {
+  const read = await ledger.balanceAndSummary(walletId);
+  if (read === undefined) {
+    throw new Error('the wallet to summarize does not exist');
+  }
+  return read.summary;
+}
+
 /**
  * Commits a PROCESSED BET of `amount` with the right wallet movement and entry, and
  * `counterpart(entry)` as its house side (none for undefined). The triggers of both ledgers are
@@ -277,11 +286,11 @@ describe('MikroOrmLedgerReader.listEntries', () => {
   );
 });
 
-describe('MikroOrmLedgerReader.summarize', () => {
+describe('MikroOrmLedgerReader.balanceAndSummary', () => {
   it('reports zero entries and both totals as 0.00 for a wallet without entries', async () => {
     const { wallet } = await openEmptyWallet(db);
 
-    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+    expect(summaryOf(await summaryFor(wallet.id))).toEqual({
       entryCount: 0,
       totalCredits: { amount: '0.00', currency: 'BRL' },
       totalDebits: { amount: '0.00', currency: 'BRL' },
@@ -296,7 +305,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
       ['WIN', '0.01'],
     ]);
 
-    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+    expect(summaryOf(await summaryFor(wallet.id))).toEqual({
       entryCount: 3,
       totalCredits: { amount: '125.51', currency: 'BRL' },
       totalDebits: { amount: '0.00', currency: 'BRL' },
@@ -305,7 +314,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
     await expectConsistent(wallet.id);
   });
 
-  it('sums credits and debits apart, and their difference is the stored balance', async () => {
+  it('sums credits and debits apart, and their difference is the stored balance it reads', async () => {
     const { wallet } = await openWallet(db, { balance: '100.00' });
     await applyAll(wallet.id, [
       ['BET', '30.00'],
@@ -313,7 +322,11 @@ describe('MikroOrmLedgerReader.summarize', () => {
       ['BET', '0.34'],
     ]);
 
-    const summary = await ledger.summarize(wallet.id, 'BRL');
+    const read = await ledger.balanceAndSummary(wallet.id);
+    if (read === undefined) {
+      throw new Error('the wallet to summarize does not exist');
+    }
+    const { summary } = read;
 
     expect(summaryOf(summary)).toEqual({
       entryCount: 4,
@@ -321,21 +334,24 @@ describe('MikroOrmLedgerReader.summarize', () => {
       totalDebits: { amount: '30.34', currency: 'BRL' },
       unbalancedEntries: 0,
     });
+    expect(read.walletId).toBe(wallet.id);
+    expect(read.storedBalance.toJSON()).toEqual({ amount: '82.00', currency: 'BRL' });
     const { stored } = await walletBalances(db, wallet.id);
     expect(summary.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(stored);
     expect(stored).toBe('82.00');
     await expectConsistent(wallet.id);
   });
 
-  it('builds the totals in the currency it receives', async () => {
+  it('builds the balance and the totals in the currency of the wallet', async () => {
     const { wallet } = await openWallet(db, { balance: '3.00', currency: 'USD' });
 
-    const summary = await ledger.summarize(wallet.id, 'USD');
+    const read = await ledger.balanceAndSummary(wallet.id);
 
-    expect(summary.totalCredits.equals(MoneySum.from({ amount: '3.00', currency: 'USD' }))).toBe(
-      true,
-    );
-    expect(summary.totalDebits.equals(MoneySum.zero('USD'))).toBe(true);
+    expect(read?.storedBalance.toJSON()).toEqual({ amount: '3.00', currency: 'USD' });
+    expect(
+      read?.summary.totalCredits.equals(MoneySum.from({ amount: '3.00', currency: 'USD' })),
+    ).toBe(true);
+    expect(read?.summary.totalDebits.equals(MoneySum.zero('USD'))).toBe(true);
   });
 
   it('sums credits beyond the range of Money exactly, and their difference is still the stored balance', async () => {
@@ -347,7 +363,7 @@ describe('MikroOrmLedgerReader.summarize', () => {
       ['WIN', '25.00'],
     ]);
 
-    const summary = await ledger.summarize(wallet.id, 'BRL');
+    const summary = await summaryFor(wallet.id);
 
     expect(summaryOf(summary)).toEqual({
       entryCount: 3,
@@ -361,41 +377,32 @@ describe('MikroOrmLedgerReader.summarize', () => {
   });
 
   it.each(['not-a-uuid', '', "' OR 1=1 --"])(
-    'reports zero for the malformed id %p without querying',
+    'answers undefined for the malformed id %p without querying',
     async (id) => {
-      const summary = await db.runner.run(async () => {
-        const found = await ledger.summarize(id, 'BRL');
+      // A query would fail with 22P02 and abort the transaction; the follow-up SELECT proves none ran.
+      const read = await db.runner.run(async () => {
+        const found = await ledger.balanceAndSummary(id);
         await db.runner.transactionalEntityManager().execute('SELECT 1');
         return found;
       });
 
-      expect(summaryOf(summary)).toEqual({
-        entryCount: 0,
-        totalCredits: { amount: '0.00', currency: 'BRL' },
-        totalDebits: { amount: '0.00', currency: 'BRL' },
-        unbalancedEntries: 0,
-      });
+      expect(read).toBeUndefined();
     },
   );
 
-  it('reports zero for an unknown id', async () => {
-    expect(summaryOf(await ledger.summarize(newId(), 'BRL'))).toEqual({
-      entryCount: 0,
-      totalCredits: { amount: '0.00', currency: 'BRL' },
-      totalDebits: { amount: '0.00', currency: 'BRL' },
-      unbalancedEntries: 0,
-    });
+  it('answers undefined for an unknown id', async () => {
+    expect(await ledger.balanceAndSummary(newId())).toBeUndefined();
   });
 });
 
-describe('MikroOrmLedgerReader.summarize, unbalanced entries', () => {
+describe('MikroOrmLedgerReader.balanceAndSummary, unbalanced entries', () => {
   it('counts an entry without its counterpart, and still sums every entry once', async () => {
     const { wallet } = await openWallet(db, { balance: '100.00' });
     await applyAll(wallet.id, [['WIN', '5.00']]);
     await forgeBet(wallet, '30.00', () => undefined);
     await forgeBet(wallet, '0.01', () => undefined);
 
-    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+    expect(summaryOf(await summaryFor(wallet.id))).toEqual({
       entryCount: 4,
       totalCredits: { amount: '105.00', currency: 'BRL' },
       totalDebits: { amount: '30.01', currency: 'BRL' },
@@ -413,7 +420,7 @@ describe('MikroOrmLedgerReader.summarize, unbalanced entries', () => {
       counterpartRow(entry, 'STAKES', broken(openingTransaction.id)),
     );
 
-    expect(summaryOf(await ledger.summarize(wallet.id, 'BRL'))).toEqual({
+    expect(summaryOf(await summaryFor(wallet.id))).toEqual({
       entryCount: 2,
       totalCredits: { amount: '100.00', currency: 'BRL' },
       totalDebits: { amount: '30.00', currency: 'BRL' },
@@ -425,7 +432,7 @@ describe('MikroOrmLedgerReader.summarize, unbalanced entries', () => {
     const { wallet } = await openWallet(db, { balance: '100.00' });
     await forgeBet(wallet, '30.00', (entry) => counterpartRow(entry, 'PAYOUTS'));
 
-    expect((await ledger.summarize(wallet.id, 'BRL')).unbalancedEntries).toBe(0);
+    expect((await summaryFor(wallet.id)).unbalancedEntries).toBe(0);
   });
 
   it("counts only the wallet's own entries", async () => {
@@ -434,8 +441,8 @@ describe('MikroOrmLedgerReader.summarize, unbalanced entries', () => {
     const { wallet: intact } = await openWallet(db, { balance: '100.00' });
     await applyAll(intact.id, [['BET', '30.00']]);
 
-    expect((await ledger.summarize(broken.id, 'BRL')).unbalancedEntries).toBe(1);
-    expect(summaryOf(await ledger.summarize(intact.id, 'BRL'))).toEqual({
+    expect((await summaryFor(broken.id)).unbalancedEntries).toBe(1);
+    expect(summaryOf(await summaryFor(intact.id))).toEqual({
       entryCount: 2,
       totalCredits: { amount: '100.00', currency: 'BRL' },
       totalDebits: { amount: '30.00', currency: 'BRL' },
@@ -452,7 +459,7 @@ describe('MikroOrmLedgerReader inside a run', () => {
       const wallet = await lockOrFail(opened.id);
       await move(wallet, 'BET', '20.00');
       const entries = await ledger.listEntries(opened.id, { limit: 10 });
-      const summary = await ledger.summarize(opened.id, 'BRL');
+      const summary = await summaryFor(opened.id);
       return { versions: versions(entries), summary: summaryOf(summary) };
     });
 

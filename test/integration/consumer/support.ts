@@ -1,6 +1,7 @@
 import { expect } from 'bun:test';
 import type { Message } from '@aws-sdk/client-sqs';
 import type { MikroORM } from '@mikro-orm/postgresql';
+import { POOL_MAX_CONNECTIONS } from '../../../src/database/mikro-orm.config.ts';
 import {
   DEFAULT_TRANSACTION_RUNNER_OPTIONS,
   MikroOrmTransactionRunner,
@@ -21,6 +22,7 @@ import { UuidV7IdGenerator } from '../../../src/platform/uuid-v7-id-generator.ts
 import type { ApplicationLogger, LogFields } from '../../../src/shared/application-logger.ts';
 import type { CounterName, MetricLabels } from '../../../src/shared/metrics.ts';
 import { ApplyWagerTransactionUseCase } from '../../../src/wagering/application/apply-wager-transaction.use-case.ts';
+import { walletSlotsFor } from '../../../src/wagering/application/wallet-admission.ts';
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
 import { WagerTransactionMessageHandler } from '../../../src/wagering/messaging/wager-transaction-message.handler.ts';
 import { ReconcileWalletUseCase } from '../../../src/wallet/application/reconcile-wallet.use-case.ts';
@@ -120,11 +122,14 @@ export function createConsumerHarness(
     ids: new UuidV7IdGenerator(),
     metrics,
     logger,
+    admission: {
+      slotsPerWallet: walletSlotsFor(POOL_MAX_CONNECTIONS),
+      waitTimeoutMs: DEFAULT_TRANSACTION_RUNNER_OPTIONS.lockTimeoutMs,
+    },
   });
   const handler = new WagerTransactionMessageHandler(useCase, metrics, logger);
   const reconciliation = new ReconcileWalletUseCase(
     runner,
-    wallets,
     new MikroOrmLedgerReader(runner),
     metrics,
     logger,

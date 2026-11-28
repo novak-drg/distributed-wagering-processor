@@ -13,8 +13,7 @@ import type { EventContext } from '../../shared/integration-event.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import { computePayloadHash } from '../../wagering/application/payload-hash.ts';
 import { WagerTransactionProcessed } from '../../wagering/domain/events/wager-transaction-processed.ts';
-import { INTERNAL_PROVIDER_ID, WagerTransaction } from '../../wagering/domain/wager-transaction.ts';
-import { WagerTransactionKind } from '../../wagering/domain/wager-transaction-kind.ts';
+import { WagerTransaction } from '../../wagering/domain/wager-transaction.ts';
 import type { WagerTransactionRepository } from '../../wagering/domain/wager-transaction-repository.ts';
 import { WalletBalanceChanged } from '../domain/events/wallet-balance-changed.ts';
 import { SystemLedgerEntry } from '../domain/system-ledger-entry.ts';
@@ -96,23 +95,11 @@ export class OpenWalletUseCase implements OpenWallet {
     now: Date,
     correlationId: string,
   ): Opening {
-    const money = wallet.balance;
+    const credit = { walletId: wallet.id, playerId: wallet.playerId, money: wallet.balance };
     const transaction = WagerTransaction.createOpening({
+      ...credit,
       id: transactionId,
-      walletId: wallet.id,
-      playerId: wallet.playerId,
-      money,
-      // The same derived fields createOpening stores on the transaction.
-      payloadHash: computePayloadHash({
-        providerId: INTERNAL_PROVIDER_ID,
-        externalTransactionId: `opening:${wallet.id}`,
-        playerId: wallet.playerId,
-        walletId: wallet.id,
-        roundId: 'opening',
-        gameId: 'opening',
-        kind: WagerTransactionKind.Opening,
-        money,
-      }),
+      payloadHash: computePayloadHash(WagerTransaction.openingFields(credit)),
       at: now,
     });
     const eventContext = (): EventContext => ({

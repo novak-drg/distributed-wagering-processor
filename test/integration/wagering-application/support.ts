@@ -1,6 +1,10 @@
 import { expect } from 'bun:test';
 import { MikroORM } from '@mikro-orm/postgresql';
-import { buildMikroOrmOptions } from '../../../src/database/mikro-orm.config.ts';
+import {
+  buildMikroOrmOptions,
+  POOL_MAX_CONNECTIONS,
+} from '../../../src/database/mikro-orm.config.ts';
+import { DEFAULT_TRANSACTION_RUNNER_OPTIONS } from '../../../src/database/mikro-orm-transaction-runner.ts';
 import type { InboxRepository } from '../../../src/messaging/domain/inbox-repository.ts';
 import type { OutboxRepository } from '../../../src/messaging/domain/outbox-repository.ts';
 import { MikroOrmInboxRepository } from '../../../src/messaging/infrastructure/persistence/mikro-orm-inbox.repository.ts';
@@ -14,6 +18,7 @@ import { Money } from '../../../src/shared/money.ts';
 import type { SubmitWagerTransactionCommand } from '../../../src/wagering/application/apply-wager-transaction.contract.ts';
 import { ApplyWagerTransactionUseCase } from '../../../src/wagering/application/apply-wager-transaction.use-case.ts';
 import { WagerTransactionQueriesService } from '../../../src/wagering/application/wager-transaction-queries.service.ts';
+import { walletSlotsFor } from '../../../src/wagering/application/wallet-admission.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import type { WagerTransactionRepository } from '../../../src/wagering/domain/wager-transaction-repository.ts';
 import { MikroOrmWagerTransactionRepository } from '../../../src/wagering/infrastructure/persistence/mikro-orm-wager-transaction.repository.ts';
@@ -178,6 +183,8 @@ export interface HarnessOptions {
   transactions?: WagerTransactionRepository;
   inbox?: InboxRepository;
   outbox?: OutboxRepository;
+  /** Runs of one wallet that may hold a connection at once; the application's number by default. */
+  walletSlots?: number;
 }
 
 export interface Harness {
@@ -215,6 +222,10 @@ export function createHarness(db: TestDatabase, options: HarnessOptions = {}): H
     ids,
     metrics,
     logger,
+    admission: {
+      slotsPerWallet: options.walletSlots ?? walletSlotsFor(POOL_MAX_CONNECTIONS),
+      waitTimeoutMs: DEFAULT_TRANSACTION_RUNNER_OPTIONS.lockTimeoutMs,
+    },
   });
   const queries = new WagerTransactionQueriesService(db.runner, real.transactions);
   return { useCase, queries, ids, metrics, logger, real };

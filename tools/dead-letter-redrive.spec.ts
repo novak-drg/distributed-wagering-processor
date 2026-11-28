@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import type { Message } from '@aws-sdk/client-sqs';
-import { ConfigError } from '../config/env.schema.ts';
-import { deadLetterMessage } from '../messaging/sqs/dead-letter.ts';
+import { ConfigError } from '../src/config/env.schema.ts';
+import { deadLetterMessage } from '../src/messaging/sqs/dead-letter.ts';
 import {
+  DeadLetterNotDeletedError,
   EXIT_CODES,
   failureOf,
   parseLimit,
@@ -124,6 +125,28 @@ describe('failureOf', () => {
       line: '{"level":"error","msg":"dlq redrive failed","errorName":"Error","code":"ECONNREFUSED"}',
       code: EXIT_CODES.failed,
     });
+  });
+
+  it('says that a message was sent and not deleted, with the name and code of the failed delete, with exit code 1', () => {
+    const deleteError = Object.assign(new Error('socket hang up secret-value'), {
+      name: 'TimeoutError',
+      code: 'ECONNRESET',
+    });
+
+    const failure = failureOf(new DeadLetterNotDeletedError(deleteError));
+
+    expect(failure.code).toBe(EXIT_CODES.failed);
+    expect(JSON.parse(failure.line)).toEqual({
+      level: 'error',
+      msg: 'dlq redrive failed',
+      errorName: 'DeadLetterNotDeleted',
+      reason:
+        'sent back to the wager queue but not deleted from the DLQ; running again is safe: the message has one effect',
+      causeName: 'TimeoutError',
+      causeCode: 'ECONNRESET',
+    });
+    expect(failure.line).not.toContain('secret-value');
+    expect(failure.line).not.toContain('stack');
   });
 
   it('tells a finished run, a failed one and bad input apart', () => {

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { LogCapture, type LogRecord } from '../support/app-factory.ts';
 import { newId } from '../support/fixtures.ts';
+import { pollUntil } from '../support/poll.ts';
 import {
   type ApiContext,
   bet,
@@ -222,14 +223,32 @@ describe('request completed', () => {
     expect(completed('corr-early-invalid')).toEqual([
       expect.objectContaining({ method: 'POST', path: '/wallets', statusCode: 400 }),
     ]);
-    // 4xx answers are not errors: the request line is all that is logged for them.
-    for (const id of [
-      'corr-early-malformed',
-      'corr-early-path',
-      'corr-early-large',
-      'corr-early-route',
-    ]) {
-      expect(linesOf(id).map((record) => record.level)).toEqual(['info']);
+    // 4xx answers are not errors: besides the request line, one info line names the refusal by the
+    // code of the error body, without its message or details.
+    for (const [id, statusCode, code] of [
+      ['corr-early-malformed', 400, 'MALFORMED_JSON'],
+      ['corr-early-path', 400, 'INVALID_REQUEST'],
+      ['corr-early-large', 413, 'PAYLOAD_TOO_LARGE'],
+      ['corr-early-route', 404, 'ROUTE_NOT_FOUND'],
+      ['corr-early-invalid', 400, 'INVALID_REQUEST'],
+    ] as const) {
+      await pollUntil(`the request line of ${id}`, async () =>
+        completed(id).length > 0 ? true : undefined,
+      );
+      expect(linesOf(id).map((record) => [record.level, record.msg])).toEqual([
+        ['info', 'request refused'],
+        ['info', 'request completed'],
+      ]);
+      const [refused] = linesOf(id);
+      expect(refused).toEqual({
+        level: 'info',
+        time: expect.any(String),
+        service: expect.any(String),
+        correlationId: id,
+        statusCode,
+        code,
+        msg: 'request refused',
+      });
     }
   });
 
@@ -245,9 +264,10 @@ describe('request completed', () => {
     const lines = linesOf('corr-early-query');
     // Written by the exception filter: the middleware's line would carry durationMs.
     expect(lines).toEqual([
+      expect.objectContaining({ msg: 'request refused', statusCode: 400, code: 'MALFORMED_JSON' }),
       expect.objectContaining({ msg: 'request completed', path: '/wallets', statusCode: 400 }),
     ]);
-    expect(lines[0]).not.toContainKey('durationMs');
+    expect(lines[1]).not.toContainKey('durationMs');
     expect(ctx.logs.raw.filter((line) => line.includes(marker))).toEqual([]);
   });
 
@@ -258,6 +278,7 @@ describe('request completed', () => {
     });
 
     expect(linesOf('corr-early-health')).toEqual([
+      expect.objectContaining({ level: 'debug', msg: 'request refused', code: 'MALFORMED_JSON' }),
       expect.objectContaining({
         level: 'debug',
         msg: 'request completed',

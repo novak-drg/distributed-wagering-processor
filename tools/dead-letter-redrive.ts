@@ -10,10 +10,10 @@ import {
   type SendMessageCommandInput,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
-import { ConfigError } from '../config/env.schema.ts';
-import { SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
-import { TRACE_CONTEXT_ATTRIBUTE_NAMES } from '../messaging/sqs/sqs-tracing.ts';
-import { safeErrorFields } from '../shared/error-fields.ts';
+import { ConfigError } from '../src/config/env.schema.ts';
+import { SQS_CALL_TIMEOUT_MS } from '../src/messaging/sqs/sqs.client.ts';
+import { TRACE_CONTEXT_ATTRIBUTE_NAMES } from '../src/messaging/sqs/sqs-tracing.ts';
+import { safeErrorFields } from '../src/shared/error-fields.ts';
 
 // Moves dead letters back to the wager queue in the order the DLQ hands them out, whatever their
 // reason. Each copy keeps the body, the group and the trace attributes under a new deduplication
@@ -35,6 +35,21 @@ const REASON_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 /** Bad arguments; the message never repeats what was typed. */
 export class UsageError extends Error {
   override readonly name = 'UsageError';
+}
+
+/**
+ * The delete of a dead letter failed after its copy was sent: the message is in both queues. The
+ * run stops there; running it again is safe, since the inbox applies the second copy as a
+ * duplicate.
+ */
+export class DeadLetterNotDeletedError extends Error {
+  override readonly name = 'DeadLetterNotDeleted';
+
+  constructor(override readonly cause: unknown) {
+    super(
+      'sent back to the wager queue but not deleted from the DLQ; running again is safe: the message has one effect',
+    );
+  }
 }
 
 /** The most messages to move: --limit, 10 without it. */
@@ -89,10 +104,14 @@ export interface RedriveTarget {
   readonly deadLetterQueueUrl: string;
 }
 
-/** The printed line: what moved, in total and by reason. */
+/**
+ * The printed line: what moved (sent and deleted from the DLQ), in total and by reason; and, only
+ * when there is one, the message sent whose delete failed.
+ */
 export interface RedriveSummary {
   moved: number;
   readonly reasons: Record<string, number>;
+  sentNotDeleted?: number;
 }
 
 const deadline = () => ({ abortSignal: AbortSignal.timeout(SQS_CALL_TIMEOUT_MS) });
@@ -137,10 +156,15 @@ export async function redrive(
         deadline(),
       );
       const { ReceiptHandle } = message;
-      await client.send(
-        new DeleteMessageCommand({ QueueUrl: deadLetterQueueUrl, ReceiptHandle }),
-        deadline(),
-      );
+      try {
+        await client.send(
+          new DeleteMessageCommand({ QueueUrl: deadLetterQueueUrl, ReceiptHandle }),
+          deadline(),
+        );
+      } catch (error) {
+        summary.sentNotDeleted = (summary.sentNotDeleted ?? 0) + 1;
+        throw new DeadLetterNotDeletedError(error);
+      }
       const reason = reasonOf(message);
       summary.reasons[reason] = (summary.reasons[reason] ?? 0) + 1;
       summary.moved += 1;
@@ -148,14 +172,36 @@ export async function redrive(
   }
 }
 
+/** safeErrorFields without the stack: one line on stderr. */
+function errorFields(error: unknown): Record<string, unknown> {
+  const { stack: _stack, ...safe } = safeErrorFields(error);
+  return safe;
+}
+
+/** The fields of the error line: which error, and for our own errors what it means. */
+function failureFields(error: unknown): Record<string, unknown> {
+  if (error instanceof UsageError || error instanceof ConfigError) {
+    // Bad input names options, variables and rules, never values.
+    return { errorName: error.name, reason: error.message };
+  }
+  if (error instanceof DeadLetterNotDeletedError) {
+    // The call's own error by name and code under cause*, so its name is not read as the outcome.
+    const { errorName, ...cause } = errorFields(error.cause);
+    return {
+      errorName: error.name,
+      reason: error.message,
+      causeName: errorName,
+      ...(cause.code === undefined ? {} : { causeCode: cause.code }),
+    };
+  }
+  return errorFields(error);
+}
+
 /** The error line of a failure and its exit code; only bad input names a rule. */
 export function failureOf(error: unknown): { readonly line: string; readonly code: number } {
   const usage = error instanceof UsageError || error instanceof ConfigError;
-  const { stack: _stack, ...safe } = safeErrorFields(error);
-  // Bad input names options, variables and rules, never values.
-  const fields = usage ? { errorName: error.name, reason: error.message } : safe;
   return {
-    line: JSON.stringify({ level: 'error', msg: 'dlq redrive failed', ...fields }),
+    line: JSON.stringify({ level: 'error', msg: 'dlq redrive failed', ...failureFields(error) }),
     code: usage ? EXIT_CODES.usage : EXIT_CODES.failed,
   };
 }

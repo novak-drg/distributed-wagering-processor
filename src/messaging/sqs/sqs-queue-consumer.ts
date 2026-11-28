@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -14,10 +15,10 @@ import {
   type Tracer,
   trace,
 } from '@opentelemetry/api';
-import { resolveCorrelationId } from '../../observability/logging/http-logging.middleware.ts';
 import { runWithCorrelationId } from '../../observability/logging/request-context.ts';
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { exponentialBackoffMs } from '../../shared/backoff.ts';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import { safeErrorFields } from '../../shared/error-fields.ts';
 import type { Metrics } from '../../shared/metrics.ts';
 import {
@@ -98,6 +99,17 @@ function receiveCountOf(value: string | undefined): number {
   return value !== undefined && Number.isSafeInteger(count) && count >= 1 ? count : 1;
 }
 
+/**
+ * The correlationId attribute when it is safe; otherwise the broker's message id, which every
+ * delivery of the message shares, so its handlings can be followed by one id.
+ */
+function correlationIdOf(attribute: string | undefined, brokerMessageId: string): string {
+  if (isCorrelationId(attribute)) {
+    return attribute;
+  }
+  return isCorrelationId(brokerMessageId) ? brokerMessageId : randomUUID();
+}
+
 function receivedFrom(message: Message): Received | undefined {
   const { MessageId, ReceiptHandle, Attributes, MessageAttributes } = message;
   // SQS always sends both; without a receipt handle the message can be neither deleted nor
@@ -111,7 +123,7 @@ function receivedFrom(message: Message): Received | undefined {
       brokerMessageId: MessageId,
       body: message.Body ?? '',
       receiveCount: receiveCountOf(Attributes?.ApproximateReceiveCount),
-      correlationId: resolveCorrelationId(MessageAttributes?.correlationId?.StringValue),
+      correlationId: correlationIdOf(MessageAttributes?.correlationId?.StringValue, MessageId),
     },
     receiptHandle: ReceiptHandle,
     groupId: groupId === undefined || groupId === '' ? UNKNOWN_GROUP : groupId,
@@ -129,6 +141,25 @@ function recordDisposition(span: Span, disposition: Disposition): void {
     span.setStatus({ code: SpanStatusCode.ERROR });
     span.setAttribute('error.type', disposition.reason);
   }
+}
+
+/** "REASON: detail", or the reason alone, cut to the detail limit. */
+function reasonAndDetail(disposition: Exclude<Disposition, { readonly action: 'ACK' }>): string {
+  return boundedDetail(
+    disposition.detail === undefined
+      ? disposition.reason
+      : `${disposition.reason}: ${disposition.detail}`,
+  );
+}
+
+/** What a dead letter whose send failed became: a retry that names the reason it was meant for. */
+function deadLetterSendFailed(disposition: Disposition): Disposition {
+  return {
+    action: 'RETRY',
+    reason: DEAD_LETTER_SEND_FAILED,
+    ...(disposition.action === 'ACK' ? {} : { detail: reasonAndDetail(disposition) }),
+    ...(disposition.messageId === undefined ? {} : { messageId: disposition.messageId }),
+  };
 }
 
 function assertInteger(value: number, min: number, max: number, name: string): void {
@@ -406,21 +437,26 @@ export class SqsQueueConsumer {
     const { message } = handling.received;
     return runWithCorrelationId(message.correlationId, async () => {
       const startedAt = performance.now();
-      const disposition = this.withinLimit(await this.decide(message), message.receiveCount);
-      recordDisposition(span, disposition);
+      const decided = this.withinLimit(await this.decide(message), message.receiveCount);
+      recordDisposition(span, decided);
       if (handling.abandoned) {
         return 'STOP_GROUP';
       }
-      const settled = await this.apply(handling, disposition);
+      const settled = await this.apply(handling, decided);
       if (handling.abandoned) {
         return 'STOP_GROUP';
+      }
+      // A dead letter that could not be sent stayed on the queue with a backoff: a retry.
+      const disposition = settled ? decided : deadLetterSendFailed(decided);
+      if (disposition !== decided) {
+        recordDisposition(span, disposition);
       }
       const durationMs = performance.now() - startedAt;
       this.metrics.observe('queue_message_handling_seconds', durationMs / 1000, {
         disposition: disposition.action,
       });
       this.logHandled(message, disposition, durationMs);
-      return disposition.action === 'RETRY' || !settled ? 'STOP_GROUP' : 'CONTINUE';
+      return disposition.action === 'RETRY' ? 'STOP_GROUP' : 'CONTINUE';
     });
   }
 
@@ -456,11 +492,7 @@ export class SqsQueueConsumer {
     return {
       action: 'DEAD_LETTER',
       reason: RETRIES_EXHAUSTED,
-      detail: boundedDetail(
-        disposition.detail === undefined
-          ? disposition.reason
-          : `${disposition.reason}: ${disposition.detail}`,
-      ),
+      detail: reasonAndDetail(disposition),
       ...(disposition.messageId === undefined ? {} : { messageId: disposition.messageId }),
     };
   }

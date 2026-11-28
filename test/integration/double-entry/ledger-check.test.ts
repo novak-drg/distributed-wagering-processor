@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { MikroORM } from '@mikro-orm/postgresql';
-import { ledgerCheckOrmOptions } from '../../../src/tools/check-ledger.ts';
 import type { WalletRow } from '../../../src/wallet/infrastructure/persistence/wallet.record.ts';
+import { ledgerCheckOrmOptions } from '../../../tools/check-ledger.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
   insertProcessedTransaction,
@@ -61,7 +61,8 @@ describe('stored balances off by +10.00 in one wallet and -10.00 in another', ()
   };
 
   beforeAll(async () => {
-    db = await createTestDatabase();
+    // Two stored balances are forged off their ledger: what ledger:check must find.
+    db = await createTestDatabase({ walletsDivergeOnPurpose: true });
     forged = await forgeCompensatingBalances(db);
   });
 
@@ -185,7 +186,8 @@ describe('three wallets at the maximum, one stored balance a cent below its ledg
   let db: TestDatabase;
 
   beforeAll(async () => {
-    db = await createTestDatabase();
+    // One stored balance is forged a cent below its ledger: what ledger:check must find.
+    db = await createTestDatabase({ walletsDivergeOnPurpose: true });
     const [first] = await openThreeAtTheMaximum(db);
     await db.runner.run(async () => {
       const sql = sqlOf(db.runner.transactionalEntityManager());

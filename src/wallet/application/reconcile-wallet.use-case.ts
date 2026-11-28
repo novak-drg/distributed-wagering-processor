@@ -3,7 +3,6 @@ import type { Metrics } from '../../shared/metrics.ts';
 import { MoneySum } from '../../shared/money-sum.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { LedgerReader } from '../domain/ledger-reader.ts';
-import type { WalletRepository } from '../domain/wallet-repository.ts';
 import type {
   ReconcileWallet,
   ReconcileWalletOutcome,
@@ -18,7 +17,6 @@ import type {
 export class ReconcileWalletUseCase implements ReconcileWallet {
   constructor(
     private readonly runner: TransactionRunner,
-    private readonly wallets: WalletRepository,
     private readonly ledger: LedgerReader,
     private readonly metrics: Metrics,
     private readonly logger: ApplicationLogger,
@@ -26,25 +24,29 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
 
   async execute(walletId: string): Promise<ReconcileWalletOutcome> {
     const outcome = await this.runner.run(async (): Promise<ReconcileWalletOutcome> => {
-      // The wallet lock keeps movements out between reading the balance and summing the ledger:
-      // under READ COMMITTED, an entry committed between the two statements would look like a
-      // divergence. The sums and the counterpart check are one statement, so one snapshot.
-      const wallet = await this.wallets.lockById(walletId);
-      if (wallet === undefined) {
+      // Balance and ledger from one statement, so from one snapshot: under READ COMMITTED, two
+      // statements could see a movement committed between them as a divergence. No wallet lock,
+      // so movements of the wallet do not wait while the ledger is summed.
+      const read = await this.ledger.balanceAndSummary(walletId);
+      if (read === undefined) {
         return { type: 'WALLET_NOT_FOUND' };
       }
-      const summary = await this.ledger.summarize(wallet.id, wallet.currency);
+      const { storedBalance, summary } = read;
       // As sums: credits past the range of Money must not stop the report, and a tampered ledger
       // must come out as a difference, however large.
       const calculatedBalance = summary.totalCredits.subtract(summary.totalDebits);
-      const difference = MoneySum.fromMoney(wallet.balance).subtract(calculatedBalance);
+      const difference = MoneySum.fromMoney(storedBalance).subtract(calculatedBalance);
       return {
         type: 'RECONCILED',
         report: {
-          walletId: wallet.id,
-          storedBalance: wallet.balance,
+          walletId: read.walletId,
+          storedBalance,
           calculatedBalance,
           difference,
+          // One verdict for two checks: the balance against its ledger (difference) and the house
+          // counterpart of every entry (unbalancedEntries). A balance that matches can still sit on
+          // entries without their counterpart, and either defect must reach the divergence log and
+          // metric; the two fields say which one it was.
           consistent: difference.isZero() && summary.unbalancedEntries === 0,
           checkedEntries: summary.entryCount,
           unbalancedEntries: summary.unbalancedEntries,

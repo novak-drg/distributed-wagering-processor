@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { validate } from '../http/validation.ts';
-import { wagerTransactionMessageSchema } from '../wagering/messaging/wager-transaction-message.schema.ts';
+import { validate } from '../src/http/validation.ts';
+import { wagerTransactionMessageSchema } from '../src/wagering/messaging/wager-transaction-message.schema.ts';
 import {
   assertValidMessage,
   exampleMessage,

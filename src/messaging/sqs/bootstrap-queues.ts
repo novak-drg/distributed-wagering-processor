@@ -13,6 +13,19 @@ import { createSqsClient } from './sqs.client.ts';
 
 const VISIBILITY_TIMEOUT_SECONDS = 30;
 
+/** The most receives SQS accepts as the maxReceiveCount of a RedrivePolicy. */
+const SQS_REDRIVE_MAX_RECEIVE_COUNT = 1000;
+
+/**
+ * maxReceiveCount of the wager queue's RedrivePolicy, from the consumer's own limit. The consumer
+ * dead-letters with a reason at its limit; the broker's redrive is only the net for a message that
+ * brings the process down, so it sits above the receives a message gathers before its evaluation.
+ */
+export function redriveMaxReceiveCount(consumerLimit: number): number {
+  // Twice: each retry in a FIFO group releases, and so receives again, the messages behind it.
+  return Math.min(2 * consumerLimit, SQS_REDRIVE_MAX_RECEIVE_COUNT);
+}
+
 export interface EnsuredQueue {
   readonly url: string;
   readonly arn: string;
@@ -71,7 +84,7 @@ async function ensureFifoQueue(
 }
 
 export interface BootstrappedQueues {
-  /** The wager transactions queue, redriving to the DLQ after maxReceiveCount receives. */
+  /** The wager transactions queue, redriving to the DLQ after redriveMaxReceiveCount receives. */
   readonly queue: EnsuredQueue;
   readonly dlq: EnsuredQueue;
   /** Where the outbox publisher sends the events; no redrive, its consumer is outside. */
@@ -97,7 +110,10 @@ export async function bootstrapQueues(
   const dlq = await ensureFifoQueue(client, logger, wagerDlqName, attributes);
   const queue = await ensureFifoQueue(client, logger, wagerQueueName, {
     ...attributes,
-    RedrivePolicy: JSON.stringify({ deadLetterTargetArn: dlq.arn, maxReceiveCount }),
+    RedrivePolicy: JSON.stringify({
+      deadLetterTargetArn: dlq.arn,
+      maxReceiveCount: redriveMaxReceiveCount(maxReceiveCount),
+    }),
   });
   const events = await ensureFifoQueue(client, logger, eventsQueueName, attributes);
   return { queue, dlq, events };

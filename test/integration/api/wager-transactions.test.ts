@@ -665,10 +665,10 @@ describe('POST /wagering/transactions: invalid requests', () => {
     expect(plain.body).toEqual({ ...padded.body, idempotentReplay: true });
   });
 
-  it('accepts an Idempotency-Key that ends in "à", whose UTF-8 bytes end in U+00A0 once read as latin1', async () => {
+  it('accepts an Idempotency-Key with a space inside, and answers it again as a replay', async () => {
     const submission = bet(ctx, wallet, '1.00');
     const port = Number(new URL(ctx.app.baseUrl).port);
-    const request = rawSubmission(submission.body, [`${submission.key}-à`]);
+    const request = rawSubmission(submission.body, [`${submission.key} x`]);
 
     const first = await sendRaw(port, request);
     const again = await sendRaw(port, request);
@@ -681,6 +681,38 @@ describe('POST /wagering/transactions: invalid requests', () => {
     expect(again.status).toBe(200);
     expect(again.body).toEqual({ ...first.body, idempotentReplay: true });
   });
+
+  it.each([
+    ['ends in "à" (UTF-8 bytes, read as latin1)', '-à'],
+    ['has a tab inside', '\tx'],
+  ])(
+    'answers an Idempotency-Key that %s with 400 INVALID_REQUEST, naming the rule and storing nothing',
+    async (_label, suffix) => {
+      const submission = bet(ctx, wallet, '1.00');
+      const port = Number(new URL(ctx.app.baseUrl).port);
+      const before = await rowCounts(ctx);
+
+      const response = await sendRaw(
+        port,
+        rawSubmission(submission.body, [`${submission.key}${suffix}`]),
+      );
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual({
+        code: 'INVALID_REQUEST',
+        message: 'the request is invalid',
+        details: [
+          {
+            field: IDEMPOTENCY_KEY,
+            message:
+              'must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
+          },
+        ],
+        correlationId: expect.any(String),
+      });
+      expect(await rowCounts(ctx)).toEqual(before);
+    },
+  );
 
   const invalid: [string, JsonBody, string][] = [
     ['OPENING', { kind: 'OPENING' }, 'kind'],

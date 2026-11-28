@@ -25,6 +25,13 @@ const optionalHttpUrlVar = z
     'must be empty or an http(s) URL',
   );
 
+/**
+ * Connections per instance when DATABASE_POOL_MAX is absent. With the connection of the metrics
+ * gauges and the one of the readiness check, an instance holds 22 and three instances 66, below
+ * PostgreSQL's default max_connections of 100.
+ */
+export const DEFAULT_DATABASE_POOL_MAX = 20;
+
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 const NODE_ENVS = ['development', 'test', 'production'] as const;
 // Required, with no default: an unauthenticated API has to be asked for explicitly.
@@ -63,6 +70,8 @@ const envSchema = z
     DATABASE_NAME: requiredString,
     DATABASE_USER: requiredString,
     DATABASE_PASSWORD: requiredString,
+    // Optional: absent means DEFAULT_DATABASE_POOL_MAX.
+    DATABASE_POOL_MAX: integerVar(1, 100).optional(),
     AWS_REGION: requiredString,
     AWS_ACCESS_KEY_ID: requiredString,
     AWS_SECRET_ACCESS_KEY: requiredString,
@@ -70,7 +79,10 @@ const envSchema = z
     SQS_WAGER_QUEUE_NAME: requiredString,
     SQS_WAGER_DLQ_NAME: requiredString,
     SQS_EVENTS_QUEUE_NAME: requiredString,
-    // SQS accepts a maxReceiveCount between 1 and 1000.
+    // SQS accepts a maxReceiveCount between 1 and 1000. The wager queue's redrive policy gets twice
+    // this limit, capped at 1000 (redriveMaxReceiveCount): above 500 the room between the two
+    // shrinks, and at 1000 there is none, so a message received again behind the retries of its
+    // group can reach the broker's limit, and the DLQ without a reason, before the consumer's.
     SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
     // Optional: absent or empty turns tracing off.
     OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrlVar,
@@ -112,6 +124,10 @@ export interface AppConfig {
     readonly name: string;
     readonly user: string;
     readonly password: string;
+  };
+  /** The ORM's connection pool of this instance. */
+  readonly databasePool: {
+    readonly maxConnections: number;
   };
   readonly aws: {
     readonly region: string;
@@ -223,6 +239,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       user: e.DATABASE_USER,
       password: e.DATABASE_PASSWORD,
     },
+    databasePool: { maxConnections: e.DATABASE_POOL_MAX ?? DEFAULT_DATABASE_POOL_MAX },
     aws: {
       region: e.AWS_REGION,
       accessKeyId: e.AWS_ACCESS_KEY_ID,

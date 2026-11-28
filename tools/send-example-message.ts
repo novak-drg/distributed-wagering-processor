@@ -5,18 +5,18 @@ import {
   type SendMessageCommandInput,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
-import { ConfigError, loadConfig } from '../config/env.schema.ts';
-import { validate } from '../http/validation.ts';
-import { QueueUrls } from '../messaging/sqs/queue-urls.ts';
-import { createSqsClient, SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
-import { startTracing, stopTracing } from '../observability/tracing/tracing.ts';
-import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
-import { kindRequiresReference } from '../wagering/domain/wager-transaction.ts';
-import { WagerTransactionKind } from '../wagering/domain/wager-transaction-kind.ts';
+import { ConfigError, loadConfig } from '../src/config/env.schema.ts';
+import { validate } from '../src/http/validation.ts';
+import { QueueUrls } from '../src/messaging/sqs/queue-urls.ts';
+import { createSqsClient, SQS_CALL_TIMEOUT_MS } from '../src/messaging/sqs/sqs.client.ts';
+import { startTracing, stopTracing } from '../src/observability/tracing/tracing.ts';
+import { safeErrorFieldsWithoutStack } from '../src/shared/error-fields.ts';
+import { kindRequiresReference } from '../src/wagering/domain/wager-transaction.ts';
+import { WagerTransactionKind } from '../src/wagering/domain/wager-transaction-kind.ts';
 import {
   WAGER_TRANSACTION_REQUESTED,
   wagerTransactionMessageSchema,
-} from '../wagering/messaging/wager-transaction-message.schema.ts';
+} from '../src/wagering/messaging/wager-transaction-message.schema.ts';
 
 // Sends a WagerTransactionRequested message to the wager queue, as a game provider would.
 

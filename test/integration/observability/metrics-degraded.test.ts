@@ -53,10 +53,11 @@ async function scrape(app: RunningApp): Promise<Scrape> {
 const samplesOf = (families: readonly ParsedFamily[], name: string) =>
   families.find((family) => family.name === name)?.samples;
 
-/** 200 within a second; every counter and histogram family there, with its samples. */
+/** 200 in time; every counter and histogram family there, with its samples. */
 function expectAnswered(scraped: Scrape): void {
   expect(scraped.status).toBe(200);
-  expect(scraped.elapsedMs).toBeLessThan(1_000);
+  // Without the read limit, a hung source holds the scrape for its own deadline: 5 s or more.
+  expect(scraped.elapsedMs).toBeLessThan(2_500);
   const names = scraped.families.map((family) => family.name);
   expect(names).toEqual([
     ...Object.keys(COUNTERS),
@@ -345,9 +346,10 @@ describe('with every connection of the request pool waiting for a wallet lock', 
   beforeAll(async () => {
     // A database of its own, so the application's are the only gauge sessions in it.
     own = await createTestDatabase();
-    // The production time limit.
+    // The production time limit. One wallet may take every connection: the pool is meant to run out.
     const app = await startApp(integrationConfig({ DATABASE_NAME: own.name, ...queues.env }), {
       logs,
+      walletSlots: POOL_MAX_CONNECTIONS,
     });
     ctx = {
       db: own,

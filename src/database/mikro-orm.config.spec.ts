@@ -4,6 +4,7 @@ import {
   buildMikroOrmOptions,
   KEEPALIVE_INITIAL_DELAY_MS,
   POOL_ACQUIRE_TIMEOUT_MS,
+  POOL_MAX_CONNECTIONS,
   QUERY_TIMEOUT_MS,
 } from './mikro-orm.config.ts';
 import { DEFAULT_TRANSACTION_RUNNER_OPTIONS } from './mikro-orm-transaction-runner.ts';
@@ -56,6 +57,14 @@ describe('buildMikroOrmOptions', () => {
   it('keeps the query deadline above the statement timeout, so the server reports a slow statement first', () => {
     expect(QUERY_TIMEOUT_MS).toBe(20_000);
     expect(QUERY_TIMEOUT_MS).toBeGreaterThan(DEFAULT_TRANSACTION_RUNNER_OPTIONS.statementTimeoutMs);
+  });
+
+  it('sizes the pool from the configuration, 20 connections by default', () => {
+    const small = loadConfig({ ...env, DATABASE_POOL_MAX: '7' });
+
+    expect(POOL_MAX_CONNECTIONS).toBe(20);
+    expect(buildMikroOrmOptions(config).pool).toEqual({ max: POOL_MAX_CONNECTIONS });
+    expect(buildMikroOrmOptions(small).pool).toEqual({ max: 7 });
   });
 
   it('takes another query deadline for tests', () => {

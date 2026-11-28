@@ -43,7 +43,9 @@ export interface WagerTransactionView {
  * HTTP status of a transaction result. 4xx: the outcome is decided and resending the same request
  * changes nothing; 5xx is left to a server that reached no outcome, where resending with the same
  * key is safe. REJECTED and FAILED are both terminal and recorded, so both answer 422 and the
- * `status` field tells them apart. A replay keeps the status of the original answer.
+ * `status` field tells them apart. A replay answers with the transaction's current status, not
+ * the first answer's: a PENDING_REFERENCE first answered 202 is replayed as 200 or 422 once the
+ * worker has resolved it.
  */
 function resultStatus(status: WagerTransactionStatus): number {
   switch (status) {

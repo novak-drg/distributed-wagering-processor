@@ -18,7 +18,6 @@ import { InMemoryMetrics } from '../../../src/platform/in-memory-metrics.ts';
 import type { Clock } from '../../../src/shared/clock.ts';
 import { ReconcileWalletUseCase } from '../../../src/wallet/application/reconcile-wallet.use-case.ts';
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
-import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
 import type { TestDatabase } from '../support/database.ts';
 import { integrationConfig } from '../support/env.ts';
 import type { TestQueues } from '../support/queues.ts';
@@ -236,7 +235,6 @@ export async function expectReconciled(db: TestDatabase, walletId: string): Prom
   await expectWalletIntact(db, walletId);
   const reconcile = new ReconcileWalletUseCase(
     db.runner,
-    new MikroOrmWalletRepository(db.runner),
     new MikroOrmLedgerReader(db.runner),
     new InMemoryMetrics(),
     new CapturingLogger(),
