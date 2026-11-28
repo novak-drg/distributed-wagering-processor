@@ -5,8 +5,11 @@ export interface WorkersOptions {
     readonly enabled: boolean;
     /** Long poll of one receive; stays below the SQS client's 10 s request timeout. */
     readonly waitTimeSeconds: number;
-    /** Messages per receive; SQS allows 1 to 10. */
-    readonly maxMessages: number;
+    /**
+     * Receive loops, one message per receive each: at most this many messages are handled at once,
+     * each on a connection of the pool.
+     */
+    readonly receivers: number;
     /** After stop(), how long messages already being handled may take before they are released. */
     readonly drainTimeoutMs: number;
   };
@@ -33,7 +36,7 @@ export interface WorkersOptions {
 export const WORKERS_OPTIONS = Symbol('WorkersOptions');
 
 export const DEFAULT_WORKERS_OPTIONS: WorkersOptions = {
-  consumer: { enabled: true, waitTimeSeconds: 5, maxMessages: 10, drainTimeoutMs: 10_000 },
+  consumer: { enabled: true, waitTimeSeconds: 5, receivers: 10, drainTimeoutMs: 10_000 },
   outboxPublisher: { enabled: true, idleDelayMs: 500, batchSize: 10 },
   pendingReferences: {
     enabled: true,

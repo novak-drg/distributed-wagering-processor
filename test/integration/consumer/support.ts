@@ -28,6 +28,7 @@ import { WagerTransactionMessageHandler } from '../../../src/wagering/messaging/
 import { ReconcileWalletUseCase } from '../../../src/wallet/application/reconcile-wallet.use-case.ts';
 import { MikroOrmLedgerReader } from '../../../src/wallet/infrastructure/persistence/mikro-orm-ledger-reader.ts';
 import { MikroOrmWalletRepository } from '../../../src/wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts';
+import { databaseDependency } from '../../../src/workers/database-dependency.ts';
 import type { TestDatabase } from '../support/database.ts';
 import { pollUntil } from '../support/poll.ts';
 import type { TestQueueRole, TestQueues } from '../support/queues.ts';
@@ -92,10 +93,13 @@ export interface ConsumerHarness {
   reconcile(walletId: string): Promise<boolean>;
 }
 
-/** Short long polls and a drain long enough for any test that does not test the drain. */
+/**
+ * Short long polls, a drain long enough for any test that does not test the drain, and three
+ * loops, so a message that waits leaves others to receive.
+ */
 export const TEST_CONSUMER_OPTIONS = {
   waitTimeSeconds: 1,
-  maxMessages: 10,
+  receivers: 3,
   drainTimeoutMs: 10_000,
   maxFailureDelayMs: 1_000,
 } as const;
@@ -152,6 +156,7 @@ export function createConsumerHarness(
           deadLetterQueueName: queues.names.dlq,
           maxReceiveCount: Number(queues.env.SQS_MAX_RECEIVE_COUNT),
           ...TEST_CONSUMER_OPTIONS,
+          dependency: databaseDependency(runner),
           ...overrides,
         },
       ),

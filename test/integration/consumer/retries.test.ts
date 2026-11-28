@@ -211,6 +211,65 @@ describe('retries of a transient failure', () => {
     });
   });
 
+  it('gives the messages behind a dead-lettered one in its group attempts of their own', async () => {
+    await scenario(3, async ({ queues, harness, lock, start }) => {
+      const wallet = await newWallet(db);
+      const held = await lock(wallet.id);
+      const messages = [wagerMessage(wallet), wagerMessage(wallet), wagerMessage(wallet)];
+      for (const message of messages) {
+        await queues.send(JSON.stringify(message), { groupId: wallet.id });
+      }
+      const [first, ...behind] = messages;
+      const handledOf = (messageId: string | undefined) =>
+        harness.logger
+          .withMessage('queue message handled')
+          .filter((line) => line.fields.messageId === messageId)
+          .map((line) => [line.fields.receiveCount, line.fields.reason]);
+      const decided = (messageId: string) =>
+        handledOf(messageId).some(([, reason]) => reason !== 'LOCK_TIMEOUT');
+
+      start();
+      // The first one uses up its three attempts while the lock is held.
+      const [copy] = await receiveAll(queues, 'dlq', 1);
+      await pollUntil('the first message dead-lettered', async () =>
+        decided(first?.messageId ?? '') ? true : undefined,
+      );
+      await held.release();
+      await waitUntilEmpty(queues, 'queue');
+      await pollUntil('the messages behind it decided', async () =>
+        behind.every((message) => decided(message.messageId)) ? true : undefined,
+      );
+
+      expect(handledOf(first?.messageId)).toEqual([
+        [1, 'LOCK_TIMEOUT'],
+        [2, 'LOCK_TIMEOUT'],
+        [3, 'RETRIES_EXHAUSTED'],
+      ]);
+      expect(attributesOf(copy ?? {})).toMatchObject({
+        deadLetterReason: 'RETRIES_EXHAUSTED',
+        receiveCount: '3',
+      });
+      // Each message behind it was first received once the first left the group: every receive of
+      // it was an evaluation of its own, the first one on receive 1, and it was applied.
+      for (const message of behind) {
+        const handled = handledOf(message.messageId);
+        expect(handled.map(([receiveCount]) => receiveCount)).toEqual(
+          handled.map((_, index) => index + 1),
+        );
+        expect(handled.at(-1)).toEqual([handled.length, 'PROCESSED']);
+        expect((await inboxRow(db, message.messageId))?.processedAt).not.toBeNull();
+      }
+      expect(await inboxRow(db, first?.messageId ?? '')).toBeUndefined();
+      const applied = await transactionsOf(db, wallet.id);
+      expect(applied.map((tx) => [tx.idempotencyKey, tx.status]).sort()).toEqual(
+        behind.map((message) => [message.data.idempotencyKey, 'PROCESSED']).sort(),
+      );
+      // Only the first message reached the dead-letter queue.
+      expect(await queues.counts('dlq')).toEqual({ visible: 0, notVisible: 1 });
+      await expectInvariant(db, harness, wallet.id);
+    });
+  });
+
   it('holds the rest of a retried group back while the other groups go on', async () => {
     await scenario(10, async ({ queues, harness, lock, start }) => {
       const walletA = await newWallet(db);
@@ -237,7 +296,7 @@ describe('retries of a transient failure', () => {
           : undefined,
       );
 
-      // A2 was released untouched after A1's retry: only A1 has been tried on wallet A.
+      // A2 waits behind A1's retry without being received: only A1 has been tried on wallet A.
       expect(handledOf(a2.messageId)).toEqual([]);
       expect(handledOf(a1.messageId).every((reason) => reason === 'LOCK_TIMEOUT')).toBe(true);
       expect(handledOf(b1.messageId)).toEqual(['PROCESSED']);

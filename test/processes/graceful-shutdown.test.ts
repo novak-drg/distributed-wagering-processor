@@ -18,12 +18,12 @@ import { type Instance, killAllInstances, SIGNALS_ARE_DELIVERED } from './suppor
 import { KeepAliveConnection } from './support/keep-alive-connection.ts';
 import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
 
-// A real SIGTERM to an instance whose consumer holds three messages of one group, the first of
-// them waiting for a wallet lock the test holds: the instance finishes or retries the message in
-// progress, gives the rest of the group back, stops its workers before the application closes, and
-// the next instance applies each message once. And a SIGTERM while an HTTP bet waits for a lock and
-// keep-alive clients keep reusing their connections: the bet gets its answer, the server ends
-// those connections, and the process exits.
+// A real SIGTERM to an instance whose consumer handles the first of three messages of one group,
+// waiting for a wallet lock the test holds (the two behind it are not received meanwhile): the
+// instance finishes or retries the message in progress, stops its workers before the application
+// closes, and the next instance applies each message once. And a SIGTERM while an HTTP bet waits
+// for a lock and keep-alive clients keep reusing their connections: the bet gets its answer, the
+// server ends those connections, and the process exits.
 
 setDefaultTimeout(120_000);
 
@@ -34,6 +34,8 @@ const EXPECTED_BALANCE = '70.00';
 /** A SIGTERM waits for the consumer's long poll (up to 5 s) and its drain (up to 10 s). */
 const EXIT_TIMEOUT_MS = 20_000;
 const EXIT_INTERVAL_MS = 25;
+/** The long polls open at the SIGTERM (up to 5 s each), well within the drain (10 s). */
+const POLLS_END_TIMEOUT_MS = 8_000;
 /** The stop_grace_period of the compose services: past it, the container gets a SIGKILL. */
 const STOP_GRACE_PERIOD_MS = 30_000;
 /** The 5 s lock timeout of the instances, with room for a slow machine. */
@@ -132,7 +134,10 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
     let lock: LockHolder | undefined;
 
     beforeAll(async () => {
-      env = await createProcessEnv();
+      // The 30 s visibility of the application's queue. With the 5 s default, the message waiting
+      // up to the 5 s lock timeout outlives its visibility, and the long poll of another loop of
+      // the same instance receives it again while it is still being handled.
+      env = await createProcessEnv({ visibilityTimeoutSeconds: 30 });
     });
 
     afterAll(async () => {
@@ -155,7 +160,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
 
     /**
      * Three messages of one group on a new wallet, sent while the test holds the wallet's lock and
-     * before any instance runs, so that the first receive brings the three together.
+     * before any instance runs.
      */
     async function lockedGroup(): Promise<Group> {
       const { wallet } = await openWallet(env.db, { balance: OPENING_BALANCE });
@@ -175,6 +180,13 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
           .map((instance) => instance.kill()),
       );
       await env.waitForCallsOfDeadInstances();
+    }
+
+    /** Receives of the instance that the broker has not answered yet. */
+    function receivesOpen(name: string): number {
+      return (env.proxies.get(name)?.waitingOnBroker() ?? []).filter(
+        (call) => call.action === 'ReceiveMessage',
+      ).length;
     }
 
     /** instance-1 alone, with the first message of the group waiting for the lock. */
@@ -199,8 +211,8 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
 
     /**
      * Exit 0 (an end by the signal would be 143), the three workers stopped before the application
-     * closed, and the consumer finished or retried the message in progress within its drain and
-     * gave the two others back.
+     * closed, and the consumer finished or retried the message in progress within its drain, with
+     * nothing else received to give back.
      */
     function expectGracefulStop(instance: Instance, stop: Stop): void {
       expect(stop.code).toBe(0);
@@ -226,7 +238,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         expect.objectContaining({
           queue: env.queues.names.queue,
           finishedInTime: true,
-          released: 2,
+          released: 0,
           unfinished: 0,
         }),
       ]);
@@ -235,10 +247,14 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       expect(instance.rawStdout).toEqual([]);
     }
 
-    /** The next instance applies each of `messages`, in order, on their second receive. */
+    /**
+     * The next instance applies each of `messages`, in order: the one the first instance tried on
+     * its second receive, the ones it never received on their first.
+     */
     async function expectAppliedBy(
       instance: Instance,
       messages: readonly WagerMessage[],
+      tried: WagerMessage,
     ): Promise<void> {
       for (const [index, message] of messages.entries()) {
         const handled = await instance.waitForLog(
@@ -246,7 +262,11 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
           (line) => line.msg === 'queue message handled' && line.messageId === message.messageId,
           HANDLED_TIMEOUT_MS,
         );
-        expect(handled).toMatchObject({ receiveCount: 2, disposition: 'ACK', reason: 'PROCESSED' });
+        expect(handled).toMatchObject({
+          receiveCount: message === tried ? 2 : 1,
+          disposition: 'ACK',
+          reason: 'PROCESSED',
+        });
       }
     }
 
@@ -297,7 +317,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
     const groups: Group[] = [];
     const httpBets: HttpBet[] = [];
 
-    it('finishes the message in progress, gives the rest of its group back, and the next instance applies each once', async () => {
+    it('finishes the message in progress, leaves the rest of its group unreceived, and the next instance applies each once', async () => {
       await noInstanceRunning();
       const group = await lockedGroup();
       groups.push(group);
@@ -314,6 +334,13 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
         status: 503,
         readiness: 'shutting_down',
       });
+      // The other loops' long polls end without starting again. Once none is open, nothing of this
+      // instance takes the message behind the first when the first is acked.
+      await pollUntil(
+        `no receive of ${first.name} open`,
+        async () => (receivesOpen(first.name) === 0 ? true : undefined),
+        { timeoutMs: POLLS_END_TIMEOUT_MS, intervalMs: EXIT_INTERVAL_MS },
+      );
       // The shutdown began with the first message still waiting: let it finish within the drain.
       await releaseLock();
       const code = await exitWithin(first, exit);
@@ -337,12 +364,12 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       );
       expect(handledAt).toBeGreaterThanOrEqual(0);
       expect(handledAt).toBeLessThan(consumerStoppedAt);
-      // The two others are back on the queue, visible at once.
+      // The two others were never received: they wait on the queue, visible.
       expect(await env.queues.counts('queue')).toEqual({ visible: 2, notVisible: 0 });
 
       await env.waitForCallsOfDeadInstances();
       const second = await env.start('instance-2');
-      await expectAppliedBy(second, [m2, m3]);
+      await expectAppliedBy(second, [m2, m3], m1);
       await expectGroupAppliedOnce(group);
       await expectConsistent(groups);
       console.info(
@@ -350,7 +377,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       );
     });
 
-    it('retries the message in progress after its lock timeout, gives the rest of its group back, and the next instance applies all three', async () => {
+    it('retries the message in progress after its lock timeout, leaves the rest of its group unreceived, and the next instance applies all three', async () => {
       await noInstanceRunning();
       const group = await lockedGroup();
       groups.push(group);
@@ -384,7 +411,7 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
       await releaseLock();
       await env.waitForCallsOfDeadInstances();
       const second = await env.start('instance-2');
-      await expectAppliedBy(second, group.messages);
+      await expectAppliedBy(second, group.messages, m1);
       await expectGroupAppliedOnce(group);
       await expectConsistent(groups);
       console.info(

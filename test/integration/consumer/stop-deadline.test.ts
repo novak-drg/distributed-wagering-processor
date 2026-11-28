@@ -85,16 +85,14 @@ describe('stopping the consumer while SQS hangs', () => {
           worker: 'queue-consumer',
           queue: queues.names.queue,
           finishedInTime: false,
-          released: 2,
+          released: 0,
           unfinished: 1,
         },
       ]);
-      // The delete and the three releases (the message given up and the two behind it) were cut
-      // short; each left a warning with the operation, never the error message.
+      // The delete and the release of the message given up were cut short (the two behind it were
+      // never received); each left a warning with the operation, never the error message.
       const failed = logger.withMessage('queue call failed');
       expect(failed.map((line) => line.fields.operation).sort()).toEqual([
-        'ChangeMessageVisibility',
-        'ChangeMessageVisibility',
         'ChangeMessageVisibility',
         'DeleteMessage',
       ]);
