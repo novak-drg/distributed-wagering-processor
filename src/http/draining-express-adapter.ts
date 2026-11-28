@@ -5,9 +5,19 @@ import type { ApplicationLogger } from '../shared/application-logger.ts';
 
 /**
  * How long the close of the HTTP server waits for the requests still being handled: as long as the
- * consumer's drain gives a message (10 s), since a request waits for the same wallet locks. With
- * the workers' stop before it (up to about 10 s) and the last hooks after it (a few seconds), the
- * stop stays within the 30 s stop_grace_period of the containers.
+ * consumer's drain gives a message (10 s), since a request waits for the same wallet locks. A
+ * request may wait longer (up to 5 s each for its wallet's admission, a connection and the row
+ * lock): it is cut off, its transaction may still commit, and a resend with the same key gets the
+ * recorded result.
+ *
+ * The stop adds up these deadlines, one after another: the workers' stop (up to 11 s, the
+ * consumer's 10 s drain and 1 s for its releases), this close (up to 10 s), then the last hooks.
+ * There the database close waits for the connection of each request cut off here until its
+ * statement ends: up to the 5 s lock_timeout when it waits for a lock, the 15 s statement_timeout,
+ * the 20 s query timeout when the database stops answering; the tracing stop takes up to 2 s. With
+ * a request cut off while it waits for a lock, about 11 + 10 + 5 + 2 = 28 s, within the 30 s
+ * stop_grace_period of the containers; a database that stops answering takes the stop past it,
+ * and the SIGKILL that follows is recovered from like any crash. Deadlines added up, not measured.
  */
 export const HTTP_DRAIN_TIMEOUT_MS = 10_000;
 

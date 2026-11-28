@@ -9,7 +9,10 @@ import { type Instance, startInstance } from './instances.ts';
 export interface ProcessEnvOptions {
   /** Visibility timeout of the file's wager queue and DLQ; 5 s unless given. */
   readonly visibilityTimeoutSeconds?: number;
-  /** Redrive limit of the file's wager queue, also passed as SQS_MAX_RECEIVE_COUNT; 10 unless given. */
+  /**
+   * SQS_MAX_RECEIVE_COUNT of the instances, the consumer's limit; 10 unless given. The redrive
+   * policy of the file's wager queue gets twice it (redriveMaxReceiveCount): 20 by default.
+   */
   readonly maxReceiveCount?: number;
 }
 
@@ -52,8 +55,8 @@ async function settleAll(promises: readonly Promise<unknown>[]): Promise<void> {
 }
 
 /**
- * A database with every migration and three queues of its own (visibility 5 s, redrive limit 10,
- * unless given) for one test file. Call close() in afterAll.
+ * A database with every migration and three queues of its own (visibility 5 s, consumer limit 10
+ * and so a redrive limit of 20, unless given) for one test file. Call close() in afterAll.
  */
 export async function createProcessEnv(options: ProcessEnvOptions = {}): Promise<ProcessEnv> {
   const db = await createTestDatabase();

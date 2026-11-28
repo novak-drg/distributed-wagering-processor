@@ -118,7 +118,8 @@ export class OutboxPublisher {
     }
     if (pass.type === 'CALL_FAILED') {
       // Thrown here, past the transaction, so it is not taken for a database failure. The worker
-      // loop logs it; the counter still sees each event that waits for another attempt.
+      // loop logs it; the counter counts the events this pass claimed (at most batchSize), not
+      // every event still due.
       const reason = failureCodeOf(pass.error);
       for (let index = 0; index < pass.claimed; index += 1) {
         this.metrics.increment('outbox_publish_retries_total', { reason });

@@ -236,8 +236,11 @@ export class ApiExceptionFilter implements ExceptionFilter {
   }
 
   /**
-   * One line per client error, at the level of the request's completion line: the status and the
-   * code of the error body. Never its message or details, which may name fields of the request.
+   * One line per client error answered here, at the level of the request's completion line: the
+   * status and the code of the error body. Never its message or details, which may name fields of
+   * the request. Only the refusals that pass through this filter get it: a 4xx that a presenter
+   * builds from a use-case outcome (the 409 of a conflict, the 404 of a missing wallet) is
+   * returned, not thrown, and has only its `request completed` line.
    */
   private logRefusal(request: HttpRequestLike, result: HttpResult): void {
     const code = refusalCode(result);
