@@ -10,6 +10,7 @@ import { Migration20261127101345_pin_trigger_function_search_path } from '../../
 import { Migration20261127141848_index_settlement_references } from '../../../migrations/Migration20261127141848_index_settlement_references.ts';
 import { Migration20261127190000_add_wager_transaction_correlation_id } from '../../../migrations/Migration20261127190000_add_wager_transaction_correlation_id.ts';
 import { Migration20261128013000_constrain_inbox_payload_hash } from '../../../migrations/Migration20261128013000_constrain_inbox_payload_hash.ts';
+import { Migration20261128110000_guard_inbox_and_outbox_messages } from '../../../migrations/Migration20261128110000_guard_inbox_and_outbox_messages.ts';
 import { InboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
@@ -29,6 +30,7 @@ const MIGRATIONS = [
   Migration20261127141848_index_settlement_references,
   Migration20261127190000_add_wager_transaction_correlation_id,
   Migration20261128013000_constrain_inbox_payload_hash,
+  Migration20261128110000_guard_inbox_and_outbox_messages,
 ] as const;
 
 const MIGRATION_NAMES = MIGRATIONS.map((migration) => migration.name);
@@ -295,6 +297,19 @@ const MIGRATION_OBJECTS: Catalog[] = [
     triggers: [],
     indexes: [],
     constraints: ['inbox_messages.inbox_messages_payload_hash_format'],
+  },
+  {
+    tables: [],
+    columns: [],
+    functions: ['inbox_messages_guard', 'outbox_messages_guard'],
+    triggers: [
+      'CREATE TRIGGER inbox_messages_guard BEFORE DELETE OR UPDATE ON public.inbox_messages FOR EACH ROW EXECUTE FUNCTION inbox_messages_guard()',
+      'CREATE TRIGGER inbox_messages_no_truncate BEFORE TRUNCATE ON public.inbox_messages FOR EACH STATEMENT EXECUTE FUNCTION inbox_messages_guard()',
+      'CREATE TRIGGER outbox_messages_guard BEFORE DELETE OR UPDATE ON public.outbox_messages FOR EACH ROW EXECUTE FUNCTION outbox_messages_guard()',
+      'CREATE TRIGGER outbox_messages_no_truncate BEFORE TRUNCATE ON public.outbox_messages FOR EACH STATEMENT EXECUTE FUNCTION outbox_messages_guard()',
+    ],
+    indexes: [],
+    constraints: [],
   },
 ];
 

@@ -28,6 +28,8 @@ import {
 const PINNED = ['search_path=public, pg_temp'];
 
 const TRIGGER_FUNCTIONS = [
+  'inbox_messages_guard',
+  'outbox_messages_guard',
   'system_ledger_entries_append_only',
   'system_ledger_entries_mirror_wallet_entry',
   'wager_transactions_guard',

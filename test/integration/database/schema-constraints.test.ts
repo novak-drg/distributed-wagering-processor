@@ -71,6 +71,12 @@ async function expectUniqueViolation(work: Promise<unknown>, constraint: string)
   expect(isUniqueViolation(error, constraint)).toBe(true);
 }
 
+/** A refusal by a guard trigger: integrity_constraint_violation, named after the rule. */
+async function expectGuardRefusal(work: Promise<unknown>, rule: string): Promise<void> {
+  const error = await expectViolation(work, rule);
+  expect(error).toMatchObject({ code: '23000' });
+}
+
 /** Raw SQL inside one runner transaction. */
 function inTransaction<T>(work: (sql: Sql) => Promise<T>): Promise<T> {
   return db.runner.run(() => work(sqlOf(db.runner.transactionalEntityManager())));
@@ -2043,6 +2049,101 @@ describe('inbox_messages', () => {
     await insertInbox(inbox({ payloadHash: payloadHash() }));
     await insertInbox(inbox({ payloadHash: '0123456789abcdef'.repeat(4) }));
   });
+
+  describe('inbox_messages_guard', () => {
+    const BY_KEY = 'WHERE consumer_name = ? AND message_id = ?';
+
+    /** A stored message, processed when `processedAt` is given; returns its key. */
+    async function stored(processedAt: Date | null = null): Promise<[string, string]> {
+      const row = inbox({ processedAt });
+      await insertInbox(row);
+      return [row.consumerName, row.messageId];
+    }
+
+    async function processedOf(key: [string, string]): Promise<boolean[]> {
+      const rows = await db.sql<{ processed: boolean }>(
+        `SELECT processed_at IS NOT NULL AS processed FROM inbox_messages ${BY_KEY}`,
+        key,
+      );
+      return rows.map((row) => row.processed);
+    }
+
+    it('accepts marking a received message processed, as the repository does', async () => {
+      const key = await stored();
+
+      await db.sql(
+        `UPDATE inbox_messages SET processed_at = ? ${BY_KEY} AND processed_at IS NULL`,
+        [new Date(), ...key],
+      );
+
+      expect(await processedOf(key)).toEqual([true]);
+    });
+
+    it.each([
+      ['received', null],
+      ['processed', new Date()],
+    ] as const)('inbox_messages_no_delete: refuses to delete a %s message', async (_label, at) => {
+      const key = await stored(at);
+
+      await expectGuardRefusal(
+        db.sql(`DELETE FROM inbox_messages ${BY_KEY}`, key),
+        'inbox_messages_no_delete',
+      );
+      expect(await processedOf(key)).toEqual([at !== null]);
+    });
+
+    it('inbox_messages_no_delete: refuses a TRUNCATE', async () => {
+      const key = await stored(new Date());
+
+      await expectGuardRefusal(db.sql('TRUNCATE inbox_messages'), 'inbox_messages_no_delete');
+      expect(await processedOf(key)).toEqual([true]);
+    });
+
+    it.each([
+      ['clearing processed_at', 'processed_at = NULL', []],
+      ['another processed_at', "processed_at = processed_at + interval '1 second'", []],
+      ['a new payload hash', 'payload_hash = ?', [payloadHash()]],
+      ['an update that changes nothing', 'processed_at = processed_at', []],
+    ] as const)(
+      'inbox_messages_processed_immutable: refuses %s on a processed message',
+      async (_label, assignment, params) => {
+        const key = await stored(new Date());
+
+        await expectGuardRefusal(
+          db.sql(`UPDATE inbox_messages SET ${assignment} ${BY_KEY}`, [...params, ...key]),
+          'inbox_messages_processed_immutable',
+        );
+        expect(await processedOf(key)).toEqual([true]);
+      },
+    );
+
+    it.each([
+      ['consumer_name', (): unknown => 'audit-consumer'],
+      ['message_id', (): unknown => `message-${newId()}`],
+      ['payload_hash', (): unknown => payloadHash()],
+      ['received_at', (): unknown => new Date(Date.now() + 1_000)],
+    ] as const)(
+      'inbox_messages_identity_immutable: refuses a change of %s',
+      async (column, value) => {
+        const key = await stored();
+
+        await expectGuardRefusal(
+          db.sql(`UPDATE inbox_messages SET ${column} = ? ${BY_KEY}`, [value(), ...key]),
+          'inbox_messages_identity_immutable',
+        );
+        // Also when it comes with the one change that is allowed.
+        await expectGuardRefusal(
+          db.sql(`UPDATE inbox_messages SET ${column} = ?, processed_at = ? ${BY_KEY}`, [
+            value(),
+            new Date(),
+            ...key,
+          ]),
+          'inbox_messages_identity_immutable',
+        );
+        expect(await processedOf(key)).toEqual([false]);
+      },
+    );
+  });
 });
 
 describe('outbox_messages', () => {
@@ -2100,6 +2201,122 @@ describe('outbox_messages', () => {
     await expectViolation(
       insertOutbox(outbox({ publishedAt: new Date(), nextAttemptAt: new Date() })),
       'outbox_messages_published_has_no_retry',
+    );
+  });
+
+  describe('outbox_messages_guard', () => {
+    const PUBLISHED = { attempts: 1, publishedAt: new Date() };
+    const REWRITTEN_PAYLOAD = `payload = jsonb_set(payload, '{eventId}', '"e-2"')`;
+
+    /** A stored message, pending unless `overrides` say otherwise; returns its id. */
+    async function stored(
+      overrides: Partial<Record<keyof OutboxMessageRow, unknown>> = {},
+    ): Promise<string> {
+      const id = newId();
+      await insertOutbox(outbox({ ...overrides, id }));
+      return id;
+    }
+
+    /** The whole row as text, to prove a refused statement changed nothing. */
+    async function rowsOf(id: string): Promise<string[]> {
+      const rows = await db.sql<{ row: string }>(
+        'SELECT o::text AS row FROM outbox_messages o WHERE id = ?',
+        [id],
+      );
+      return rows.map((row) => row.row);
+    }
+
+    it('accepts what the publisher writes: a retry, then the publication', async () => {
+      const id = await stored();
+
+      await db.sql(
+        'UPDATE outbox_messages SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ? AND published_at IS NULL',
+        [new Date(Date.now() + 1_000), id],
+      );
+      await db.sql(
+        'UPDATE outbox_messages SET attempts = attempts + 1, next_attempt_at = NULL, published_at = ? WHERE id = ? AND published_at IS NULL',
+        [new Date(), id],
+      );
+
+      expect(
+        await db.sql(
+          'SELECT attempts, next_attempt_at IS NULL AS no_retry, published_at IS NOT NULL AS published FROM outbox_messages WHERE id = ?',
+          [id],
+        ),
+      ).toEqual([{ attempts: 2, no_retry: true, published: true }]);
+    });
+
+    it.each([
+      ['pending', {}],
+      ['published', PUBLISHED],
+    ] as const)(
+      'outbox_messages_no_delete: refuses to delete a %s message',
+      async (_label, state) => {
+        const id = await stored(state);
+        const before = await rowsOf(id);
+
+        await expectGuardRefusal(
+          db.sql('DELETE FROM outbox_messages WHERE id = ?', [id]),
+          'outbox_messages_no_delete',
+        );
+        expect(await rowsOf(id)).toEqual(before);
+      },
+    );
+
+    it('outbox_messages_no_delete: refuses a TRUNCATE', async () => {
+      const id = await stored(PUBLISHED);
+      const before = await rowsOf(id);
+
+      await expectGuardRefusal(db.sql('TRUNCATE outbox_messages'), 'outbox_messages_no_delete');
+      expect(await rowsOf(id)).toEqual(before);
+    });
+
+    it.each([
+      ['going back to pending', 'published_at = NULL'],
+      ['another publication time', "published_at = published_at + interval '1 second'"],
+      ['a retry', 'attempts = attempts + 1'],
+      ['a rewritten payload', REWRITTEN_PAYLOAD],
+      ['an update that changes nothing', 'attempts = attempts'],
+    ])(
+      'outbox_messages_published_immutable: refuses %s on a published message',
+      async (_label, assignment) => {
+        const id = await stored(PUBLISHED);
+        const before = await rowsOf(id);
+
+        await expectGuardRefusal(
+          db.sql(`UPDATE outbox_messages SET ${assignment} WHERE id = ?`, [id]),
+          'outbox_messages_published_immutable',
+        );
+        expect(await rowsOf(id)).toEqual(before);
+      },
+    );
+
+    it.each([
+      ['id', 'id = ?', (): unknown[] => [newId()]],
+      ['aggregate_id', 'aggregate_id = ?', (): unknown[] => [newId()]],
+      ['event_type', 'event_type = ?', (): unknown[] => ['WagerTransactionProcessed']],
+      ['payload', REWRITTEN_PAYLOAD, (): unknown[] => []],
+      ['occurred_at', 'occurred_at = ?', (): unknown[] => [new Date(Date.now() + 1_000)]],
+    ] as const)(
+      'outbox_messages_event_immutable: refuses a change of %s',
+      async (_column, assignment, params) => {
+        const id = await stored();
+        const before = await rowsOf(id);
+
+        await expectGuardRefusal(
+          db.sql(`UPDATE outbox_messages SET ${assignment} WHERE id = ?`, [...params(), id]),
+          'outbox_messages_event_immutable',
+        );
+        // Also when it comes with the publication.
+        await expectGuardRefusal(
+          db.sql(
+            `UPDATE outbox_messages SET ${assignment}, attempts = 1, published_at = ? WHERE id = ?`,
+            [...params(), new Date(), id],
+          ),
+          'outbox_messages_event_immutable',
+        );
+        expect(await rowsOf(id)).toEqual(before);
+      },
     );
   });
 });
