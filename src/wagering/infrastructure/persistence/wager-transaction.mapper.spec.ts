@@ -65,6 +65,7 @@ function snapshot(transaction: WagerTransaction) {
     kind: transaction.kind,
     money: transaction.money.toJSON(),
     referenceExternalTransactionId: transaction.referenceExternalTransactionId,
+    correlationId: transaction.correlationId,
     createdAt: transaction.createdAt.toISOString(),
     status: transaction.status,
     referenceTransactionId: transaction.referenceTransactionId,
@@ -85,7 +86,7 @@ const STATES: ReadonlyArray<readonly [string, () => WagerTransaction]> = [
   [
     'PENDING_REFERENCE',
     () => {
-      const refund = create(WagerTransactionKind.Refund);
+      const refund = create(WagerTransactionKind.Refund, { correlationId: 'request-1' });
       refund.markPendingReference(DECIDED_AT);
       return refund;
     },
@@ -208,14 +209,19 @@ describe('wager transaction mapper', () => {
       nextAttemptAt: null,
       createdAt: CREATED_AT,
       processedAt: null,
+      correlationId: null,
     });
   });
 
   it('writes every optional field that is present', () => {
-    const refund = create(WagerTransactionKind.Refund, { money: brl('7.50') });
+    const refund = create(WagerTransactionKind.Refund, {
+      money: brl('7.50'),
+      correlationId: 'request-1',
+    });
     refund.markProcessed(BET_ID, brl('107.50'), DECIDED_AT);
 
     expect(wagerTransactionToRow(refund)).toMatchObject({
+      correlationId: 'request-1',
       kind: 'REFUND',
       amount: '7.50',
       currency: 'BRL',
@@ -250,6 +256,7 @@ describe('wager transaction mapper', () => {
     expect(read.observedBalance).toBeUndefined();
     expect(read.nextAttemptAt).toBeUndefined();
     expect(read.processedAt).toBeUndefined();
+    expect(read.correlationId).toBeUndefined();
   });
 
   it('keeps an observed balance in another currency than the transaction', () => {

@@ -219,6 +219,9 @@ describe('the house ledger migrated over a database that already holds entries',
   });
 
   it('places every old entry on the account the application gives the same movement now', async () => {
+    // The application writes every column of the schema it ships with, so it runs with every
+    // migration applied; the file then goes back to the house ledger as the last one.
+    await db.orm.migrator.up();
     const opened = await walletApplication(db).open.execute(
       { playerId: `player-${newId()}`, initialBalance: brl('100.00') },
       { correlationId: 'correlation-open' },
@@ -245,6 +248,8 @@ describe('the house ledger migrated over a database that already holds entries',
     await play(Loss);
 
     expect(await compactBookOf(db, wallet.id)).toEqual(await compactBookOf(db, reais.id));
+    await db.orm.migrator.down({ to: HOUSE_LEDGER });
+    expect((await executedMigrations(db)).at(-1)).toBe(HOUSE_LEDGER);
   });
 
   it('down removes the table, its three functions and the deferred check, and keeps every entry', async () => {

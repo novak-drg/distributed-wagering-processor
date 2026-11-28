@@ -129,7 +129,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   ): Promise<ApplyWagerTransactionOutcome> {
     const startedAt = performance.now();
     const receivedAt = this.clock.now();
-    const tx = this.newTransaction(command, receivedAt);
+    const tx = this.newTransaction(command, context.correlationId, receivedAt);
     const delivery =
       context.inbox === undefined
         ? undefined
@@ -166,6 +166,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   /** Pure validation before any I/O: a request the domain refuses never opens a transaction. */
   private newTransaction(
     command: SubmitWagerTransactionCommand,
+    correlationId: string,
     receivedAt: Date,
   ): WagerTransaction {
     assertCommandFields(command);
@@ -185,6 +186,7 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
         kind: command.kind,
         money: command.money,
         referenceExternalTransactionId: command.referenceExternalTransactionId,
+        correlationId,
         createdAt: receivedAt,
       });
     } catch (error) {

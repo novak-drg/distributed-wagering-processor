@@ -132,11 +132,11 @@ describe('a transaction waiting for its reference', () => {
         'WalletBalanceChanged',
       ]);
       const [waiting, processed, changed] = events.map((event) => event.payload);
-      expect(waiting?.correlationId).toBe(ARRIVAL.correlationId);
-      // A correlation id of the resolution, shared by its events, and no causation.
-      const correlationId = processed?.correlationId;
-      expect(correlationId).not.toBe(ARRIVAL.correlationId);
-      expect(changed?.correlationId).toBe(correlationId);
+      // The resolution carries the correlation id of the request that stored it, and no causation.
+      const { correlationId } = ARRIVAL;
+      for (const event of [waiting, processed, changed]) {
+        expect(event?.correlationId).toBe(correlationId);
+      }
       for (const event of [processed, changed]) {
         expect(event).not.toHaveProperty('causationId');
         expect(event?.occurredAt).toBe(at(T0, 1_000).toISOString());
@@ -166,6 +166,45 @@ describe('a transaction waiting for its reference', () => {
         },
       ]);
       expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00', '75.00']);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'gets a correlation id of its own for a row that has none, as one stored before the column existed',
+    async () => {
+      const { clock, arrivals, worker, logger } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refund = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Refund, 'ext-bet-8'),
+      );
+      const correlationOf = async () =>
+        (
+          await db.sql<{ correlation_id: string | null }>(
+            'SELECT correlation_id FROM wager_transactions WHERE id = ?',
+            [refund.id],
+          )
+        )[0]?.correlation_id;
+      expect(await correlationOf()).toBe(ARRIVAL.correlationId);
+      await db.sql('UPDATE wager_transactions SET correlation_id = NULL WHERE id = ?', [refund.id]);
+      clock.set(at(T0, 500));
+      await arrive(arrivals, bet(wallet, 'ext-bet-8'));
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+
+      const [, processed, changed] = (await eventsOf(db, refund.id)).map((event) => event.payload);
+      const correlationId = processed?.correlationId;
+      expect(correlationId).toEqual(expect.any(String));
+      expect(correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(changed?.correlationId).toBe(correlationId);
+      expect(
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.correlationId),
+      ).toEqual([correlationId]);
+      // Never written after the insert, so the resolution leaves the column as it found it.
+      expect(await correlationOf()).toBeNull();
       await expectReconciled(db, wallet.id);
     },
     TIMEOUT_MS,
@@ -224,7 +263,7 @@ describe('a transaction waiting for its reference', () => {
         failureCode: 'REFERENCE_NOT_FOUND',
         rejectedAt: at(T0, 7_000).toISOString(),
       });
-      expect(events[1]?.payload.correlationId).not.toBe(ARRIVAL.correlationId);
+      expect(events[1]?.payload.correlationId).toBe(ARRIVAL.correlationId);
       expect(await ledgerOf(db, wallet.id)).toHaveLength(1);
 
       clock.set(at(T0, 3_600_000));
@@ -244,11 +283,10 @@ describe('a transaction waiting for its reference', () => {
         ['info', 'RESCHEDULED', 2, undefined],
         ['info', 'REJECTED', 2, 'REFERENCE_NOT_FOUND'],
       ]);
-      // Three resolutions, three correlation ids.
+      // Three resolutions, each with the correlation id of the request.
       expect(
-        new Set(linesOf(logger, 'pending reference handled').map((l) => l.fields.correlationId))
-          .size,
-      ).toBe(3);
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.correlationId),
+      ).toEqual([ARRIVAL.correlationId, ARRIVAL.correlationId, ARRIVAL.correlationId]);
       expectNothingSensitive(logger, [wallet.playerId, '25.00', '100.00']);
       await expectReconciled(db, wallet.id);
     },

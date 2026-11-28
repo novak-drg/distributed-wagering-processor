@@ -43,6 +43,7 @@ export const WagerTransactionRecord = defineEntity({
     nextAttemptAt: p.datetime(3).fieldName('next_attempt_at').strictNullable(),
     createdAt: p.datetime(3).fieldName('created_at'),
     processedAt: p.datetime(3).fieldName('processed_at').strictNullable(),
+    correlationId: p.text().fieldName('correlation_id').strictNullable(),
   },
 });
 

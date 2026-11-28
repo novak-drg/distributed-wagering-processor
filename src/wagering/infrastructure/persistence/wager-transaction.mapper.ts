@@ -29,6 +29,7 @@ export function wagerTransactionFromRow(row: WagerTransactionRow): WagerTransact
     kind: knownValue(KINDS, row.kind, 'kind', row.id),
     money: moneyFromColumns(row.amount, row.currency),
     referenceExternalTransactionId: row.referenceExternalTransactionId ?? undefined,
+    correlationId: row.correlationId ?? undefined,
     createdAt: row.createdAt,
     status: knownValue(STATUSES, row.status, 'status', row.id),
     referenceTransactionId: row.referenceTransactionId ?? undefined,
@@ -83,6 +84,7 @@ export function wagerTransactionToRow(transaction: WagerTransaction): WagerTrans
     nextAttemptAt: transaction.nextAttemptAt ?? null,
     createdAt: transaction.createdAt,
     processedAt: transaction.processedAt ?? null,
+    correlationId: transaction.correlationId ?? null,
   };
 }
 

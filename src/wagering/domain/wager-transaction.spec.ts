@@ -153,6 +153,13 @@ describe('WagerTransaction.create', () => {
     expect(tx.money.toJSON()).toEqual({ amount: '25.00', currency: 'BRL' });
   });
 
+  it('keeps the correlation id of the request that created it, which is optional', () => {
+    expect(create(WagerTransactionKind.Bet, { correlationId: 'request-1' }).correlationId).toBe(
+      'request-1',
+    );
+    expect(create(WagerTransactionKind.Bet).correlationId).toBeUndefined();
+  });
+
   it('refuses OPENING, which is internal', () => {
     expect(() => create(WagerTransactionKind.Opening)).toThrow(InvalidWagerTransactionError);
   });
@@ -248,6 +255,7 @@ describe('WagerTransaction.createOpening', () => {
       gameId: 'opening',
       kind: WagerTransactionKind.Opening,
       referenceExternalTransactionId: undefined,
+      correlationId: undefined,
       createdAt: T0,
       status: WagerTransactionStatus.Processed,
       processedAt: T0,
@@ -383,7 +391,11 @@ describe('WagerTransaction.rehydrate', () => {
   it('rebuilds persisted state without revalidating it', () => {
     // create() would refuse an OPENING kind and a zero amount; rehydrate trusts the database.
     const state: WagerTransactionState = {
-      ...props({ kind: WagerTransactionKind.Opening, money: brl('0.00') }),
+      ...props({
+        kind: WagerTransactionKind.Opening,
+        money: brl('0.00'),
+        correlationId: 'request-1',
+      }),
       status: WagerTransactionStatus.PendingReference,
       referenceTransactionId: 'reference-1',
       failureCode: FailureCode.ReferenceNotFound,
@@ -397,6 +409,7 @@ describe('WagerTransaction.rehydrate', () => {
 
     expect(tx).toMatchObject({
       kind: WagerTransactionKind.Opening,
+      correlationId: 'request-1',
       status: WagerTransactionStatus.PendingReference,
       referenceTransactionId: 'reference-1',
       failureCode: FailureCode.ReferenceNotFound,

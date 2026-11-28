@@ -29,6 +29,8 @@ export interface CreateWagerTransactionProps {
   money: Money;
   /** Id at the provider, not the internal id. */
   referenceExternalTransactionId?: string;
+  /** Of the request that created it; a later resolution of its reference carries it too. */
+  correlationId?: string;
   createdAt: Date;
 }
 
@@ -82,6 +84,8 @@ export class WagerTransaction {
   readonly money: Money;
   /** Id at the provider, not the internal id. */
   readonly referenceExternalTransactionId: string | undefined;
+  /** Of the request that created it; undefined for the opening and for rows stored before it was kept. */
+  readonly correlationId: string | undefined;
   private readonly _createdAt: Date;
   private _status: WagerTransactionStatus;
   private _referenceTransactionId: string | undefined;
@@ -104,6 +108,7 @@ export class WagerTransaction {
     this.kind = state.kind;
     this.money = state.money;
     this.referenceExternalTransactionId = state.referenceExternalTransactionId;
+    this.correlationId = state.correlationId;
     // Date is mutable: every date is stored as a private copy and returned as a copy.
     this._createdAt = new Date(state.createdAt);
     this._status = state.status;

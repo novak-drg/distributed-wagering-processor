@@ -291,7 +291,7 @@ export async function openWallet(
   };
   const openingCounterpart = await db.orm.em.fork().transactional(async (em) => {
     await em.insert(WalletRecord, wallet);
-    await em.insert(WagerTransactionRecord, openingTransaction);
+    await insertTransactionRow(em, openingTransaction);
     await em.insert(WalletLedgerEntryRecord, openingEntry);
     return options.withoutCounterpart === true
       ? undefined
@@ -365,6 +365,7 @@ export function transactionRow(options: TransactionRowOptions): WagerTransaction
     nextAttemptAt: status === 'PENDING_REFERENCE' ? new Date(createdAt.getTime() + 1_000) : null,
     createdAt,
     processedAt: TERMINAL_STATUSES.has(status) ? createdAt : null,
+    correlationId: null,
     ...options,
   };
   markGeneratedTexts(row.playerId, row.idempotencyKey);
@@ -373,6 +374,15 @@ export function transactionRow(options: TransactionRowOptions): WagerTransaction
     markGeneratedAmounts(row.observedBalanceAmount);
   }
   return row;
+}
+
+/**
+ * INSERT of a transaction row. A correlationId of null is left out of the statement, so the same
+ * row also fits a schema from before that column, as the migration tests build one.
+ */
+async function insertTransactionRow(em: EntityManager, row: WagerTransactionRow): Promise<void> {
+  const { correlationId, ...withoutCorrelation } = row;
+  await em.insert(WagerTransactionRecord, correlationId === null ? withoutCorrelation : row);
 }
 
 /**
@@ -385,7 +395,7 @@ export async function insertTransaction(
   em: EntityManager = db.orm.em.fork(),
 ): Promise<WagerTransactionRow> {
   const row = transactionRow(options);
-  await em.insert(WagerTransactionRecord, row);
+  await insertTransactionRow(em, row);
   return row;
 }
 
@@ -579,7 +589,7 @@ export async function insertProcessedTransaction(
       ...draft,
       observedBalanceAmount: options.observedBalanceAmount ?? wallet.balance,
     };
-    await em.insert(WagerTransactionRecord, transaction);
+    await insertTransactionRow(em, transaction);
     return { transaction, wallet };
   }
   const planned = await planMovement(em, draft);
@@ -587,7 +597,7 @@ export async function insertProcessedTransaction(
     ...draft,
     observedBalanceAmount: options.observedBalanceAmount ?? planned.after.toJSON().amount,
   };
-  await em.insert(WagerTransactionRecord, transaction);
+  await insertTransactionRow(em, transaction);
   const { wallet, entry } = await writeMovement(em, transaction, planned, at);
   const counterpart = withoutCounterpart
     ? undefined

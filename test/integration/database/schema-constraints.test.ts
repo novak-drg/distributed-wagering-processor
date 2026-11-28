@@ -700,6 +700,23 @@ describe('wager_transactions', () => {
       );
     });
 
+    it.each([
+      ['an empty one', ''],
+      ['a space', 'request 1'],
+      ['a line break', 'request-1\nforged'],
+      ['129 characters', 'a'.repeat(129)],
+    ])('wager_transactions_correlation_id_format: refuses %s', async (_label, correlationId) => {
+      await expectViolation(insert({ correlationId }), 'wager_transactions_correlation_id_format');
+    });
+
+    it.each([
+      ['none', null],
+      ['a UUID', newId()],
+      ['128 characters of every allowed kind', `Az09._:-${'a'.repeat(120)}`],
+    ])('wager_transactions_correlation_id_format: accepts %s', async (_label, correlationId) => {
+      await insert({ correlationId });
+    });
+
     it('wager_transactions_kind_valid: refuses an unknown kind', async () => {
       await expectViolation(insert({ kind: 'DEPOSIT' }), 'wager_transactions_kind_valid');
     });

@@ -138,8 +138,9 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   /** One candidate, from settlement to log line. Undefined when nothing could be recorded. */
   private async resolve(candidate: WagerTransaction): Promise<Outcome | undefined> {
     const startedAt = performance.now();
-    // One correlation id per resolution, shared by its events and its log lines.
-    const correlationId = this.ids.next();
+    // The one of the request that stored it, shared by the events and log lines of the resolution;
+    // a new one for a row stored before it was kept.
+    const correlationId = candidate.correlationId ?? this.ids.next();
     let resolution: Resolution;
     try {
       resolution = await this.runner.run(() => this.settle(candidate, correlationId));
