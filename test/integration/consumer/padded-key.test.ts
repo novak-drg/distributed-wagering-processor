@@ -24,11 +24,11 @@ import {
 
 markSensitiveAmount('75.00');
 
-// Section 9 (idempotency): an idempotency key is visible ASCII on both channels. The HTTP parser
-// strips a space or a tab at the ends of a header and refuses a line break, and reads the header
-// byte by byte, while a queue body is UTF-8. A queue key with any of those, or with a character
-// outside ASCII, is refused as an invalid message, so the queue does not take as another key what
-// the API takes as the same one.
+// Section 9 (idempotency): an idempotency key is printable ASCII with no space at either end, on
+// both channels. The HTTP parser strips a space or a tab at the ends of a header and refuses a line
+// break, and reads the header byte by byte, while a queue body is UTF-8. A queue key with any of
+// those at its ends, or with a character outside ASCII, is refused as an invalid message, so the
+// queue does not take as another key what the API takes as the same one.
 
 setDefaultTimeout(60_000);
 
@@ -88,7 +88,7 @@ afterAll(async () => {
   await db?.drop();
 });
 
-describe('a queue message whose idempotency key is not visible ASCII', () => {
+describe('a queue message whose idempotency key breaks the character rule', () => {
   it('is dead-lettered as an invalid message, naming the rule and not the key', () => {
     expect(deadLetters).toHaveLength(6);
     expect(deadLetters.map((copy) => attributesOf(copy).sourceMessageId).sort()).toEqual(
@@ -97,7 +97,8 @@ describe('a queue message whose idempotency key is not visible ASCII', () => {
     for (const copy of deadLetters) {
       expect(attributesOf(copy)).toMatchObject({
         deadLetterReason: 'INVALID_MESSAGE',
-        deadLetterDetail: 'data.idempotencyKey: must contain only visible ASCII characters',
+        deadLetterDetail:
+          'data.idempotencyKey: must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
       });
     }
     expect(

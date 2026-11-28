@@ -75,20 +75,25 @@ export function toSubmitWagerTransactionBody(
   return command;
 }
 
-/** `!` (0x21) to `~` (0x7E): no space, no control character, nothing outside ASCII. */
-const VISIBLE_ASCII = /^[\x21-\x7E]+$/;
+/**
+ * Space (0x20) to `~` (0x7E), the first and the last not a space: no control character, no tab,
+ * nothing outside ASCII.
+ */
+const PRINTABLE_ASCII_UNPADDED = /^[\x21-\x7E](?:[\x20-\x7E]*[\x21-\x7E])?$/;
 
 /**
- * An idempotency key: 1 to 255 visible ASCII characters, without the internal prefix. The header is
- * read byte by byte (latin1) and a queue body as UTF-8, so a key outside ASCII would be one key on
- * the API and another on the queue; and the HTTP parser strips or refuses spaces and control
- * characters at the ends, which the queue would keep. With one rule on both channels, the same
- * operation has the same key on either.
+ * An idempotency key: 1 to 255 printable ASCII characters, no space at either end, without the
+ * internal prefix. The header is read byte by byte (latin1) and a queue body as UTF-8, so a key
+ * outside ASCII would be one key on the API and another on the queue; and the HTTP parser strips
+ * spaces and tabs at the ends and refuses line breaks, which the queue would keep. A space inside
+ * reaches both channels unchanged, so it is accepted, as in `{providerId}:{externalTransactionId}`
+ * with a space in the external id. With one rule on both channels, the same operation has the same
+ * key on either.
  */
 export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH)
   .refine(
-    (key) => isBlank(key) || VISIBLE_ASCII.test(key),
-    'must contain only visible ASCII characters',
+    (key) => isBlank(key) || PRINTABLE_ASCII_UNPADDED.test(key),
+    'must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
   )
   .refine(
     (key) => !key.startsWith(RESERVED_KEY_PREFIX),
@@ -98,7 +103,7 @@ export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGT
 /**
  * The Idempotency-Key header, as every value received (Node's `headersDistinct`; `headers` would
  * join repeated values with ", " into one key). Missing or empty: IdempotencyKeyRequiredError.
- * Repeated, or invalid (too long, blank, outside visible ASCII, reserved prefix):
+ * Repeated, or invalid (too long, blank, outside printable ASCII, reserved prefix):
  * RequestValidationError.
  */
 export function parseIdempotencyKey(values: readonly string[] | undefined): string {

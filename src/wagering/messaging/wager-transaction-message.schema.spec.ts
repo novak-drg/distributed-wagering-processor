@@ -128,15 +128,27 @@ describe('wagerTransactionMessageSchema', () => {
     ]);
     for (const idempotencyKey of [
       ' provider-a:transaction-123 ',
+      '\tprovider-a:transaction-123',
+      'provider-a:transaction\t123',
       'provider-a:transaction-123\n',
       '\rprovider-a:transaction-123',
       'provider-a:transaction-123\v',
       'provider-a:transação-123',
     ]) {
       expect(detailsOf(message({}, { idempotencyKey }))).toEqual([
-        { field: 'data.idempotencyKey', message: 'must contain only visible ASCII characters' },
+        {
+          field: 'data.idempotencyKey',
+          message:
+            'must contain only printable ASCII characters (0x20 to 0x7E), with no space at either end',
+        },
       ]);
     }
+    const spaced = validate(
+      wagerTransactionMessageSchema,
+      message({}, { idempotencyKey: 'provider-a:transaction 123' }),
+      'message',
+    );
+    expect(spaced.success && spaced.data.data.idempotencyKey).toBe('provider-a:transaction 123');
     expect(detailsOf(message({}, { idempotencyKey: 'k'.repeat(256) }))).toEqual([
       { field: 'data.idempotencyKey', message: 'must have at most 255 characters' },
     ]);
