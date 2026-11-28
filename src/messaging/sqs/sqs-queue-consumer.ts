@@ -310,8 +310,9 @@ export class SqsQueueConsumer {
     );
   }
 
+  /** Ends once every loop has; a loop that failed does not end the others' wait early. */
   private async loops(): Promise<void> {
-    await Promise.all(Array.from({ length: this.options.receivers }, () => this.loop()));
+    await Promise.allSettled(Array.from({ length: this.options.receivers }, () => this.loop()));
   }
 
   private async loop(): Promise<void> {
@@ -360,26 +361,32 @@ export class SqsQueueConsumer {
   private async probeUntilUp(dependency: QueueDependency, outage: Outage): Promise<void> {
     const pausedAt = performance.now();
     let failedProbes = 0;
-    while (this.outage === outage && !(await this.answers(dependency))) {
-      failedProbes += 1;
-      await this.pause(
-        Math.min(exponentialBackoffMs(failedProbes), this.options.maxFailureDelayMs),
-      );
+    try {
+      while (this.outage === outage && !(await this.answers(dependency))) {
+        failedProbes += 1;
+        await this.pause(
+          Math.min(exponentialBackoffMs(failedProbes), this.options.maxFailureDelayMs),
+        );
+      }
+      // stop() clears the outage it ends.
+      if (this.outage === outage) {
+        this.logger.info(
+          {
+            worker: WORKER,
+            queue: this.options.queueName,
+            failedProbes,
+            pausedMs: performance.now() - pausedAt,
+          },
+          'queue receiving resumed',
+        );
+      }
+    } finally {
+      // However the probing ended, no loop waits for this outage any more.
+      if (this.outage === outage) {
+        this.outage = undefined;
+      }
+      outage.resume();
     }
-    // stop() clears the outage it ends.
-    if (this.outage === outage) {
-      this.outage = undefined;
-      this.logger.info(
-        {
-          worker: WORKER,
-          queue: this.options.queueName,
-          failedProbes,
-          pausedMs: performance.now() - pausedAt,
-        },
-        'queue receiving resumed',
-      );
-    }
-    outage.resume();
   }
 
   private async answers(dependency: QueueDependency): Promise<boolean> {

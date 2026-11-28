@@ -134,7 +134,10 @@ describe.skipIf(!SIGNALS_ARE_DELIVERED)(
     let lock: LockHolder | undefined;
 
     beforeAll(async () => {
-      env = await createProcessEnv();
+      // The 30 s visibility of the application's queue. With the 5 s default, the message waiting
+      // up to the 5 s lock timeout outlives its visibility, and the long poll of another loop of
+      // the same instance receives it again while it is still being handled.
+      env = await createProcessEnv({ visibilityTimeoutSeconds: 30 });
     });
 
     afterAll(async () => {

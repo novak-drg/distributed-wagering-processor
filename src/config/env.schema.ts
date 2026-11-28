@@ -81,8 +81,9 @@ const envSchema = z
     SQS_EVENTS_QUEUE_NAME: requiredString,
     // SQS accepts a maxReceiveCount between 1 and 1000. The wager queue's redrive policy gets twice
     // this limit, capped at 1000 (redriveMaxReceiveCount): above 500 the room between the two
-    // shrinks, and at 1000 there is none, so a message received again behind the retries of its
-    // group can reach the broker's limit, and the DLQ without a reason, before the consumer's.
+    // shrinks, and at 1000 there is none, so the receives that are not evaluations (the releases
+    // of a stop, the deliveries a crash left) can take a message to the broker's limit, and the
+    // DLQ without a reason, before the consumer's.
     SQS_MAX_RECEIVE_COUNT: integerVar(1, 1000),
     // Optional: absent or empty turns tracing off.
     OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrlVar,

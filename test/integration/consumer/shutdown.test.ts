@@ -27,7 +27,11 @@ import {
 
 setDefaultTimeout(60_000);
 
-const DRAIN_TIMEOUT_MS = 300;
+/**
+ * The message given back at the drain timeout waits for the other loops' long polls (1 s), and the
+ * release must start before the cut-off a second after the drain timeout: 1 s leaves 1 s to spare.
+ */
+const DRAIN_TIMEOUT_MS = 1_000;
 
 let db: TestDatabase;
 let observer: MikroORM;

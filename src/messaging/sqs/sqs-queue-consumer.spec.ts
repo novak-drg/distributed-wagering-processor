@@ -897,6 +897,50 @@ describe('SqsQueueConsumer', () => {
     ).toEqual([1, 1]);
   });
 
+  it('waits on stop() for every loop, even after one of them failed', async () => {
+    const sqs = new FakeSqs();
+    const logger = new CapturingLogger();
+    let broken = true;
+    // Fails once, on the line of a failed pass: the loop that writes it ends with the error.
+    const breaking: ApplicationLogger = {
+      debug: (fields, message) => logger.debug(fields, message),
+      info: (fields, message) => logger.info(fields, message),
+      warn: (fields, message) => {
+        if (broken && message === 'worker pass failed') {
+          broken = false;
+          throw new Error('log down');
+        }
+        logger.warn(fields, message);
+      },
+      error: (fields, message) => logger.error(fields, message),
+    };
+    const consumer = new SqsQueueConsumer(
+      sqs.client,
+      new QueueUrls(sqs.client),
+      scriptedHandler().handler,
+      new RecordingMetrics(),
+      breaking,
+      options({ receivers: 2 }),
+    );
+    sqs.fail('ReceiveMessage', new Error('first'));
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await turns(5);
+    // One loop ended with the error of its log line; the other one still receives.
+    expect(broken).toBe(false);
+    let settled = false;
+    const stopped = consumer.stop().then(() => {
+      settled = true;
+    });
+    await turns(5);
+
+    expect(settled).toBe(false);
+    sqs.endPoll();
+    await stopped;
+    expect(logger.withMessage('worker stopped')).toHaveLength(1);
+  });
+
   it('holds every receive after a retry the dependency calls down, until a probe answers', async () => {
     const { dependency, probes } = scriptedDependency();
     const { sqs, script, logger, consumer, stop } = setup(
