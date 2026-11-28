@@ -15,7 +15,13 @@ import {
 import { newId } from '../integration/support/fixtures.ts';
 import { markSensitiveAmount, markSensitiveText } from '../integration/support/log-hygiene.ts';
 import { pollUntil } from '../integration/support/poll.ts';
-import type { SqsCall } from '../integration/support/proxies.ts';
+import type {
+  HeldCall,
+  Hold,
+  HoldRule,
+  HoldTurn,
+  SqsCall,
+} from '../integration/support/proxies.ts';
 import { wagerMessage } from '../integration/support/wager-messages.ts';
 import { expectWalletIntact } from '../integration/wagering-application/support.ts';
 import { waitForWaitersFrom } from './support/database-sessions.ts';
@@ -44,6 +50,17 @@ const QUEUED_MESSAGES = 30;
 
 const QUEUE_DRAINED_TIMEOUT_MS = 30_000;
 const QUEUE_DRAINED_INTERVAL_MS = 50;
+
+/** The publisher of each instance looks for due rows every 500 ms. */
+const HELD_TIMEOUT_MS = 15_000;
+const HELD_INTERVAL_MS = 5;
+/**
+ * Half the 10 s deadline of an SQS call: a held batch is released before that, or its publisher
+ * could give it up and send its events again.
+ */
+const RELEASE_WITHIN_MS = 5_000;
+const PUBLISHED_TIMEOUT_MS = 20_000;
+const PUBLISHED_INTERVAL_MS = 25;
 
 /** Log levels of a line that tells of a failure: a lock timeout, a 5xx, a queue call that failed. */
 const FAILURE_LEVELS = new Set(['warn', 'error', 'fatal']);
@@ -522,6 +539,181 @@ function resultIdsOf(call: SqsCall, field: 'Successful' | 'Failed'): string[] {
     : [];
 }
 
+const sorted = (ids: readonly string[]): string[] => [...ids].sort();
+
+/**
+ * The first SendMessageBatch to the events queue that any instance sends, held at its proxy before
+ * the broker sees it. cancel() disarms the other proxies, so a test that fails before any batch
+ * matched holds nothing later.
+ */
+function holdFirstBatch(): Hold {
+  const rule: HoldRule = {
+    action: 'SendMessageBatch',
+    when: 'before-forward',
+    queueName: env.queues.names.events,
+  };
+  const turn: HoldTurn = { taken: false };
+  const holds = [...env.proxies.values()].map((proxy) => proxy.hold(rule, turn));
+  return {
+    held: Promise.race(holds.map((hold) => hold.held)),
+    cancel: () => {
+      for (const hold of holds) {
+        hold.cancel();
+      }
+    },
+  };
+}
+
+/** A BET through `instance`, answered PROCESSED; the ids of its two outbox events. */
+async function committedBet(instance: string, bet: Bet): Promise<string[]> {
+  const response = await submitTo(instance, bet);
+  expect({ status: response.status, outcome: response.body.status }).toEqual({
+    status: 200,
+    outcome: 'PROCESSED',
+  });
+  const rows = await env.db.sql<{ id: string }>(
+    `SELECT id FROM outbox_messages WHERE payload -> 'data' ->> 'transactionId' = ?`,
+    [String(response.body.transactionId)],
+  );
+  expect(rows).toHaveLength(2);
+  return rows.map((row) => row.id);
+}
+
+/** The ones of `ids` still unpublished; every outbox row when `ids` is undefined. */
+async function unpublished(ids?: readonly string[]): Promise<string[]> {
+  const rows = await env.db.sql<{ id: string }>(
+    ids === undefined
+      ? 'SELECT id FROM outbox_messages WHERE published_at IS NULL'
+      : `SELECT id FROM outbox_messages
+          WHERE published_at IS NULL AND id IN (${ids.map(() => '?').join(', ')})`,
+    ids === undefined ? [] : [...ids],
+  );
+  return sorted(rows.map((row) => row.id));
+}
+
+function waitForPublished(
+  description: string,
+  ids?: readonly string[],
+  timeoutMs = PUBLISHED_TIMEOUT_MS,
+): Promise<true> {
+  return pollUntil(
+    description,
+    async () => ((await unpublished(ids)).length === 0 ? true : undefined),
+    { timeoutMs, intervalMs: PUBLISHED_INTERVAL_MS },
+  );
+}
+
+/**
+ * The rows among `ids` that no transaction holds locked, read as a claim reads them (FOR UPDATE
+ * SKIP LOCKED) in a short transaction of the test that is rolled back at once.
+ */
+async function unlockedRows(ids: readonly string[]): Promise<string[]> {
+  const em = env.db.orm.em.fork();
+  await em.begin();
+  try {
+    const rows = await em.execute<{ id: string }[]>(
+      `SELECT id FROM outbox_messages WHERE id IN (${ids.map(() => '?').join(', ')})
+          FOR UPDATE SKIP LOCKED`,
+      [...ids],
+    );
+    return rows.map((row) => row.id);
+  } finally {
+    await em.rollback();
+  }
+}
+
+/** For each of `ids`, the instances whose SendMessageBatch to the events queue the broker accepted it from. */
+function acceptedFrom(ids: readonly string[]): Record<string, string[]> {
+  const senders: Record<string, string[]> = Object.fromEntries(ids.map((id) => [id, []]));
+  for (const proxy of env.proxies.values()) {
+    for (const call of proxy.callsOf('SendMessageBatch')) {
+      if (
+        call.status === 200 &&
+        String(call.input.QueueUrl).endsWith(`/${env.queues.names.events}`)
+      ) {
+        for (const id of resultIdsOf(call, 'Successful')) {
+          senders[id]?.push(proxy.name);
+        }
+      }
+    }
+  }
+  return senders;
+}
+
+describe('publishers of separate processes at once', () => {
+  it('while the batch of one instance is held at its proxy with its claim open, another instance claims the next events and publishes them: disjoint batches, each event once', async () => {
+    const expectations = scenarioExpectations();
+    const firstWallet = await openWalletOn('instance-1', '100.00', '99.00', expectations);
+    const secondWallet = await openWalletOn('instance-2', '100.00', '99.00', expectations);
+    // Armed with nothing due, so the batch held is the next bet's.
+    await waitForPublished('nothing due before the hold is armed');
+    const hold = holdFirstBatch();
+    let held: HeldCall | undefined;
+    let heldAt = 0;
+    let callerGone = false;
+    void hold.held.then((call) => {
+      heldAt = performance.now();
+      void call.callerGone.then(() => {
+        callerGone = true;
+      });
+      held = call;
+    });
+    try {
+      const firstEvents = await committedBet(
+        'instance-1',
+        betOn(firstWallet, '1.00', expectations),
+      );
+      const holder = await pollUntil('a batch of the first bet held', async () => held, {
+        timeoutMs: HELD_TIMEOUT_MS,
+        intervalMs: HELD_INTERVAL_MS,
+      });
+      const heldIds = entryIdsOf(holder.call);
+      // The held batch is of the first bet (a publisher of another process may have claimed part
+      // of it at the same moment), the broker has not seen it, and the claim keeps its rows locked.
+      expect(heldIds.length).toBeGreaterThan(0);
+      expect(heldIds.filter((id) => !firstEvents.includes(id))).toEqual([]);
+      expect(holder.call.status).toBeUndefined();
+      expect(await unlockedRows(heldIds)).toEqual([]);
+
+      // The holder's publisher waits on its batch, so publishers of the other processes take the
+      // next events, and whatever of the first bet the held batch left, with the claim still open.
+      const secondEvents = await committedBet(
+        'instance-2',
+        betOn(secondWallet, '1.00', expectations),
+      );
+      const others = [...firstEvents.filter((id) => !heldIds.includes(id)), ...secondEvents];
+      await waitForPublished(
+        'the events outside the held batch published',
+        others,
+        RELEASE_WITHIN_MS,
+      );
+      expect(await unpublished(heldIds)).toEqual(sorted(heldIds));
+      expect(await unlockedRows(heldIds)).toEqual([]);
+      const othersFrom = acceptedFrom(others);
+      expect(
+        Object.entries(othersFrom).filter(
+          ([, senders]) => senders.length !== 1 || senders.includes(holder.instance),
+        ),
+      ).toEqual([]);
+
+      // Released before its SQS client could give it up: the holder publishes its batch and commits.
+      expect({ callerGone, inTime: performance.now() - heldAt < RELEASE_WITHIN_MS }).toEqual({
+        callerGone: false,
+        inTime: true,
+      });
+      holder.release();
+      await waitForPublished('the held batch published', heldIds);
+      expect(holder.call.status).toBe(200);
+      expect(sorted(resultIdsOf(holder.call, 'Successful'))).toEqual(sorted(heldIds));
+      expect(Object.values(acceptedFrom(heldIds))).toEqual(heldIds.map(() => [holder.instance]));
+      await expectFinalConsistency(env, expectations);
+    } finally {
+      hold.cancel();
+      held?.release();
+    }
+  });
+});
+
 describe('the file as a whole', () => {
   it('two or more publishers over the same outbox, in separate processes: disjoint batches, each event published once, every wallet equal to its ledger', async () => {
     const report = await expectFinalConsistency(env, fileExpectations());
@@ -563,7 +755,8 @@ describe('the file as a whole', () => {
     );
     expect([...sentBy.keys()].sort()).toEqual(outboxIds.sort());
     expect(report.events).toBe(outboxIds.length);
-    // The rows were claimed by more than one process.
+    // The rows were claimed by more than one process, whatever the timing of their polls: the
+    // held batch above made sure of it.
     const publishers = new Set([...sentBy.values()].flat());
     expect(publishers.size).toBeGreaterThan(1);
 
