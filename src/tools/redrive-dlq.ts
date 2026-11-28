@@ -6,14 +6,17 @@ import { failureOf, parseLimit, type RedriveSummary, redrive } from './dead-lett
 
 // bun run dlq:redrive -- [--limit <n>]: moves dead letters back to the wager queue (see
 // dead-letter-redrive.ts) and prints one JSON line of what moved; a failure adds an error line.
+// Bad arguments or configuration print only the error line: the run never started.
 
 async function main(): Promise<void> {
   const summary: RedriveSummary = { moved: 0, reasons: {} };
   let client: SQSClient | undefined;
+  let started = false;
   try {
     const limit = parseLimit(process.argv.slice(2));
     // On the host this needs the .env file, as the setup script does.
     const config = loadConfig(process.env);
+    started = true;
     // Without tracing, whose send span would replace the trace context a dead letter carries.
     client = createSqsClient({ aws: config.aws, sqs: config.sqs });
     const urls = new QueueUrls(client);
@@ -27,7 +30,9 @@ async function main(): Promise<void> {
   } finally {
     client?.destroy();
   }
-  console.log(JSON.stringify(summary));
+  if (started) {
+    console.log(JSON.stringify(summary));
+  }
 }
 
 if (import.meta.main) {

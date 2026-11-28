@@ -370,10 +370,17 @@ describe('bun run dlq:redrive', () => {
       await waitForDeadLetters(queues, 1);
       expect(await queues.counts('queue')).toEqual({ visible: 0, notVisible: 0 });
 
-      // The send goes and the delete fails: the message is in both queues.
+      // The send goes and the delete fails: the message is in both queues, and the run says so.
       expect(await runOver(failedDelete)).toEqual({
-        summary: { moved: 0, reasons: {} },
-        error: failure,
+        summary: { moved: 0, reasons: {}, sentNotDeleted: 1 },
+        error: {
+          level: 'error',
+          msg: 'dlq redrive failed',
+          errorName: 'DeadLetterNotDeleted',
+          reason:
+            'sent back to the wager queue but not deleted from the DLQ; running again is safe: the message has one effect',
+          causeName: 'NetworkingError',
+        },
       });
       await waitForHandled(harness, message.messageId, 'PROCESSED');
       await waitForDeadLetters(queues, 1);
@@ -394,6 +401,55 @@ describe('bun run dlq:redrive', () => {
       failedSend.destroy();
       failedDelete.destroy();
       await consumer.stop();
+      await queues.delete();
+    }
+  });
+
+  it('prints only the error line, with exit code 2, for an argument it refuses before starting', async () => {
+    const queues = await createTestQueues();
+    try {
+      const wallet = await newWallet(db);
+      await sendDeadLetter(
+        queues,
+        JSON.stringify(wagerMessage(wallet)),
+        wallet,
+        'RETRIES_EXHAUSTED',
+      );
+      const child = Bun.spawn(
+        [process.execPath, 'run', '--silent', 'dlq:redrive', '--', '--limit', 'abc'],
+        {
+          cwd: ROOT,
+          env: { ...process.env, ...integrationEnv(queues.env) },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      for (const line of `${stdout}\n${stderr}`.split('\n')) {
+        recordLogLine('dlq-redrive', line);
+      }
+
+      expect({ code, stdout }).toEqual({ code: 2, stdout: '' });
+      expect(
+        stderr
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line)),
+      ).toEqual([
+        {
+          level: 'error',
+          msg: 'dlq redrive failed',
+          errorName: 'UsageError',
+          reason: 'the only option is --limit <n>, with n a positive integer',
+        },
+      ]);
+      // Nothing was received: the dead letter is still there, visible.
+      expect(await queues.counts('dlq')).toEqual({ visible: 1, notVisible: 0 });
+    } finally {
       await queues.delete();
     }
   });

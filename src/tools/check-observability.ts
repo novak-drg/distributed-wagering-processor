@@ -7,9 +7,11 @@ import { parseArgs } from 'node:util';
 // player or the amount in them, and every query of the provisioned dashboard answers.
 // It only talks HTTP to the published ports and imports nothing from the application.
 
-const USAGE = `bun run observability:check [-- --token <jwt>] [--skip-app]
-  --token <jwt>  bearer token for the API, when authentication is on
-  --skip-app     check only Grafana, the scrape targets and the dashboard (no traffic, no trace)
+const USAGE = `bun run observability:check [-- --token <jwt>] [--provider <id>] [--skip-app]
+  --token <jwt>    bearer token for the API, when authentication is on
+  --provider <id>  provider of the bets; by default the provider_id claim of --token, without
+                   a token provider-check
+  --skip-app       check only Grafana, the scrape targets and the dashboard (no traffic, no trace)
 Ports come from GRAFANA_HOST_PORT (3300), APP_HOST_PORT (3000) and SQS_HOST_PORT (4566).`;
 
 const GRAFANA = `http://127.0.0.1:${process.env.GRAFANA_HOST_PORT ?? '3300'}`;
@@ -32,7 +34,12 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 // Unusual values, so a leak into a span is easy to tell from anything else in the trace.
 const CHECK_AMOUNT = '73.19';
+/** The provider of the bets without a token: the anonymous API takes any. */
 const CHECK_PROVIDER = 'provider-check';
+/** The claim of an access token that names the provider it acts for, as the API reads it. */
+const PROVIDER_CLAIM = 'provider_id';
+/** A provider id the API accepts in a token: no ":", which separates the key namespace. */
+const PROVIDER_ID = /^[A-Za-z0-9._-]{1,100}$/;
 
 /** Queries that must return a value once the application has handled traffic and been scraped twice. */
 const REQUIRED_VALUES: readonly { readonly panel: string; readonly refId?: string }[] = [
@@ -65,7 +72,44 @@ async function pollUntil<T>(
 }
 
 /** A failure the check itself words: a status it got or a thing it did not find. */
-class CheckError extends Error {}
+export class CheckError extends Error {}
+
+/** The provider_id claim of a JWT, read without verifying it (the API does); undefined if none. */
+function providerClaimOf(token: string): string | undefined {
+  try {
+    const payload: unknown = JSON.parse(
+      Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    );
+    const claim =
+      typeof payload === 'object' && payload !== null
+        ? Reflect.get(payload, PROVIDER_CLAIM)
+        : undefined;
+    return typeof claim === 'string' && PROVIDER_ID.test(claim) ? claim : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The provider the bets are sent for: --provider; else, with --token, the provider the token acts
+ * for, since the API refuses a bet of another one (403); else provider-check.
+ */
+export function betProvider(options: { readonly token?: string; readonly provider?: string }) {
+  if (options.provider !== undefined) {
+    if (!PROVIDER_ID.test(options.provider)) {
+      throw new CheckError('--provider must be 1 to 100 letters, digits, ".", "_" or "-"');
+    }
+    return options.provider;
+  }
+  if (options.token === undefined) {
+    return CHECK_PROVIDER;
+  }
+  const claimed = providerClaimOf(options.token);
+  if (claimed === undefined) {
+    throw new CheckError(`the token has no ${PROVIDER_CLAIM} claim; pass --provider <id>`);
+  }
+  return claimed;
+}
 
 /** Its own wording, else only the name of the error and its code: never the text of another's. */
 function describeFailure(error: unknown): string {
@@ -231,7 +275,10 @@ class Traffic {
   private walletId: string | undefined;
   private sent = 0;
 
-  constructor(private readonly token: string | undefined) {}
+  constructor(
+    private readonly token: string | undefined,
+    private readonly provider: string,
+  ) {}
 
   private headers(extra: Record<string, string> = {}): Record<string, string> {
     return {
@@ -268,7 +315,7 @@ class Traffic {
     }
     this.sent += 1;
     return {
-      providerId: CHECK_PROVIDER,
+      providerId: this.provider,
       externalTransactionId: `check-${randomUUID()}`,
       playerId: this.playerId,
       walletId: this.walletId,
@@ -285,7 +332,8 @@ class Traffic {
     const response = await request(`${APP}/wagering/transactions`, {
       method: 'POST',
       headers: this.headers({
-        'idempotency-key': randomUUID(),
+        // A caller bound to a provider may only use keys of its namespace.
+        'idempotency-key': `${this.provider}:${String(body.externalTransactionId)}`,
         ...(traceparent === undefined ? {} : { traceparent }),
       }),
       body: JSON.stringify(body),
@@ -311,7 +359,7 @@ class Traffic {
         occurredAt: new Date().toISOString(),
         data: {
           ...data,
-          idempotencyKey: `${CHECK_PROVIDER}:${String(data.externalTransactionId)}`,
+          idempotencyKey: `${this.provider}:${String(data.externalTransactionId)}`,
         },
       }),
       MessageGroupId: this.walletId,
@@ -625,6 +673,7 @@ async function main(): Promise<number> {
   const { values } = parseArgs({
     options: {
       token: { type: 'string' },
+      provider: { type: 'string' },
       'skip-app': { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
     },
@@ -635,6 +684,8 @@ async function main(): Promise<number> {
     console.log(USAGE);
     return 0;
   }
+  // Before any check, so a token without a provider stops the run at once.
+  const provider = betProvider(values);
 
   const grafanaUp = await pollUntil(async () => {
     const { status } = await grafanaJson('/api/health');
@@ -663,7 +714,7 @@ async function main(): Promise<number> {
       return 1;
     }
     const since = Date.now();
-    traffic = new Traffic(values.token);
+    traffic = new Traffic(values.token, provider);
     await traffic.openWallet();
     await checkHttpTrace(traffic);
     await checkQueueTrace(traffic);
@@ -678,10 +729,12 @@ async function main(): Promise<number> {
   return failures === 0 ? 0 : 1;
 }
 
-main()
-  .then((code) => process.exit(code))
-  .catch((error: unknown) => {
-    // The messages above are written here and never carry a response body.
-    console.error(`observability check aborted: ${describeFailure(error)}`);
-    process.exit(1);
-  });
+if (import.meta.main) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((error: unknown) => {
+      // The messages above are written here and never carry a response body.
+      console.error(`observability check aborted: ${describeFailure(error)}`);
+      process.exit(1);
+    });
+}
