@@ -1,9 +1,9 @@
 # Relatório do teste de carga
 
-- **Execução:** `99414fee`
-- **Início:** 2026-11-28T03:20:29.593Z
-- **Fim:** 2026-11-28T03:30:46.335Z (duração: 617 s)
-- **Código:** commit `137605a`, árvore limpa
+- **Execução:** `096b033c`
+- **Início:** 2026-11-28T13:54:41.949Z
+- **Fim:** 2026-11-28T14:05:40.606Z (duração: 659 s)
+- **Código:** commit `1cf6ca2`, árvore limpa
 - **Resultado:** ✓ aprovado
 
 O resultado depende só da corretude (seção 6). Não há meta de vazão: um número baixo não reprova a execução.
@@ -25,7 +25,7 @@ Teste de carga da API de apostas contra instâncias, banco e filas criados só p
 | PostgreSQL                         | PostgreSQL 17.12 on x86_64-pc-linux-musl; max_connections 100                                  |
 | MiniStack                          | 1.5.44                                                                                         |
 | Bibliotecas                        | @nestjs/core 12.6.3, @mikro-orm/core 7.2.12, pg 8.23.1, @aws-sdk/client-sqs 3.1178.0           |
-| Ida e volta ao banco               | 0,70 ms (mediana de `SELECT 1` a partir do gerador)                                            |
+| Ida e volta ao banco               | 0,61 ms (mediana de `SELECT 1` a partir do gerador)                                            |
 | Pool de conexões por instância     | 20 conexões; espera máxima por conexão 5000 ms                                                 |
 | Transação                          | lock_timeout 5000 ms; statement_timeout 15000 ms; idle_in_transaction_session_timeout 30000 ms |
 | Publisher da outbox                | lote de 10 eventos; pausa ociosa de 500 ms                                                     |
@@ -72,23 +72,23 @@ Gerador de carga, instâncias da aplicação, PostgreSQL e MiniStack rodam na me
 
 Mediana das repetições e, entre parênteses, o mínimo e o máximo; um bloco com 1 repetição não tem dispersão e mostra só o valor.
 
-| Bloco | Cenário          | Instâncias | Clientes | Repetições | Vazão (req/s; operações/s no mixed; msg/s na fila) | p50 (ms)               | p95 (ms)                  | p99 (ms)                  | Taxa de erro (%; na fila, fração não aplicada) | 503 (total) | LOCK_TIMEOUT (total) | Deadlocks (total, aprox.) | Outbox lag p99 (ms)                               | Esvaziamento da outbox (ms) | Corretude |
-| ----- | ---------------- | ---------- | -------- | ---------- | -------------------------------------------------- | ---------------------- | ------------------------- | ------------------------- | ---------------------------------------------- | ----------- | -------------------- | ------------------------- | ------------------------------------------------- | --------------------------- | --------- |
-| 1     | distinct         | 1          | 1        | 3          | 85 (77–87)                                         | 11,56 (11,35–12,40)    | 13,65 (13,49–16,34)       | 15,85 (15,15–18,86)       | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 515 (514–517)                                     | 334 (230–389)               | ✓         |
-| 2     | distinct         | 1          | 32       | 3          | 519 (487–524)                                      | 61,19 (61,07–64,74)    | 81,51 (72,44–84,81)       | 88,14 (79,50–99,79)       | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 13267 (11563–13575) (inclui o limite do emulador) | 13473 (11672–13742)         | ✓         |
-| 3     | hot              | 1          | 32       | 3          | 116 (111–116)                                      | 276,99 (276,24–279,69) | 298,76 (297,55–343,39)    | 318,32 (314,95–355,67)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 6334 (6243–6520)                                  | 1543 (1528–1544)            | ✓         |
-| 4     | hot-cold         | 1          | 4        | 3          | 298 (287–304)                                      | 12,88 (12,70–13,38)    | 17,08 (16,80–17,90)       | 20,43 (19,99–23,29)       | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 520 (516–528)                                     | 344 (237–440)               | ✓         |
-| 5     | hot-cold: frias  | 1          | 4        | 3          | 12 (11–12)                                         | 350,00 (344,99–359,00) | 374,02 (373,15–430,68)    | 412,75 (403,04–438,45)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 8420 (8398–8508)                                  | 2374 (2331–2617)            | ✓         |
-| 5     | hot-cold: quente | 1          | 60       | 3          | 120 (114–120)                                      | 502,40 (500,73–517,94) | 547,03 (533,27–623,31)    | 578,67 (558,99–646,93)    | 0,00 (0,00–0,00)                               | 0           | —                    | —                         | —                                                 | —                           | —         |
-| 6     | mixed            | 1          | 32       | 3          | 594 (566–600)                                      | 51,19 (50,07–52,58)    | 95,27 (94,20–100,72)      | 127,59 (124,28–138,80)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 7838 (7726–8451) (inclui o limite do emulador)    | 7919 (7851–8593)            | ✓         |
-| 7     | queue            | 1          | —        | 3          | 238 (233–256)                                      | sem amostra            | sem amostra               | sem amostra               | 0,00 (0,00–0,00)                               | —           | 0                    | 0                         | 535 (534–535)                                     | 415 (323–487)               | ✓         |
-| 8     | distinct         | 3          | 64       | 3          | 1234 (1204–1300)                                   | 49,76 (48,37–52,00)    | 67,06 (61,01–70,07)       | 75,40 (70,98–83,44)       | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 35059 (30472–38575) (inclui o limite do emulador) | 35888 (31136–39488)         | ✓         |
-| 9     | hot              | 3          | 64       | 3          | 111 (110–113)                                      | 615,46 (609,51–623,50) | 732,73 (714,37–740,68)    | 768,95 (751,44–780,17)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 497 (496–506)                                     | 630 (623–658)               | ✓         |
-| 10    | hot-cold         | 3          | 4        | 3          | 314 (311–320)                                      | 12,31 (12,16–12,44)    | 15,42 (15,11–15,72)       | 18,98 (17,62–19,45)       | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 512 (510–515) (inclui o limite do emulador)       | 362 (260–369)               | ✓         |
-| 11    | hot-cold: frias  | 3          | 4        | 3          | 105 (95–105)                                       | 33,08 (32,25–33,80)    | 89,63 (83,84–101,72)      | 178,61 (145,43–244,64)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 500 (485–522)                                     | 717 (584–719)               | ✓         |
-| 11    | hot-cold: quente | 3          | 60       | 3          | 115 (109–116)                                      | 57,34 (54,30–61,06)    | 1820,38 (1612,43–1884,11) | 1996,69 (1858,18–2091,24) | 0,00 (0,00–0,00)                               | 0           | —                    | —                         | —                                                 | —                           | —         |
-| 12    | mixed            | 3          | 64       | 3          | 1305 (1257–1327)                                   | 35,83 (34,68–36,02)    | 143,35 (141,97–158,37)    | 255,11 (253,74–260,17)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 10530 (10071–10745) (inclui o limite do emulador) | 10881 (10436–11033)         | ✓         |
-| 13    | queue            | 3          | —        | 3          | 451 (394–538)                                      | sem amostra            | sem amostra               | sem amostra               | 0,00 (0,00–0,00)                               | —           | 0                    | 0                         | 535 (530–536)                                     | 428 (409–537)               | ✓         |
+| Bloco | Cenário          | Instâncias | Clientes | Repetições | Vazão (req/s; operações/s no mixed; msg/s na fila) | p50 (ms)               | p95 (ms)               | p99 (ms)               | Taxa de erro (%; na fila, fração não aplicada) | 503 (total) | LOCK_TIMEOUT (total) | Deadlocks (total, aprox.) | Outbox lag p99 (ms)                               | Esvaziamento da outbox (ms) | Corretude |
+| ----- | ---------------- | ---------- | -------- | ---------- | -------------------------------------------------- | ---------------------- | ---------------------- | ---------------------- | ---------------------------------------------- | ----------- | -------------------- | ------------------------- | ------------------------------------------------- | --------------------------- | --------- |
+| 1     | distinct         | 1          | 1        | 3          | 87 (82–87)                                         | 11,24 (11,23–11,84)    | 13,28 (13,24–14,49)    | 15,61 (14,96–17,32)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 514 (514–516)                                     | 338 (219–478)               | ✓         |
+| 2     | distinct         | 1          | 32       | 3          | 651 (633–670)                                      | 49,42 (47,87–49,61)    | 64,12 (62,96–68,51)    | 70,83 (70,04–76,72)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 18355 (17143–19211) (inclui o limite do emulador) | 18594 (17425–19473)         | ✓         |
+| 3     | hot              | 1          | 32       | 3          | 116 (112–116)                                      | 274,13 (273,47–284,27) | 298,54 (285,21–310,90) | 311,80 (287,77–316,92) | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 516 (515–517)                                     | 553 (440–605)               | ✓         |
+| 4     | hot-cold         | 1          | 4        | 3          | 298 (270–300)                                      | 12,86 (12,75–13,03)    | 17,12 (17,05–18,20)    | 21,81 (21,72–27,50)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 527 (515–801)                                     | 233 (227–282)               | ✓         |
+| 5     | hot-cold: frias  | 1          | 4        | 3          | 254 (241–270)                                      | 15,16 (14,06–16,15)    | 20,31 (19,20–21,06)    | 25,13 (22,82–25,24)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 1011 (794–1111) (inclui o limite do emulador)     | 1247 (1030–1305)            | ✓         |
+| 5     | hot-cold: quente | 1          | 60       | 3          | 87 (79–94)                                         | 656,23 (634,03–767,89) | 777,96 (686,99–800,23) | 788,91 (695,69–811,89) | 0,00 (0,00–0,00)                               | 0           | —                    | —                         | —                                                 | —                           | —         |
+| 6     | mixed            | 1          | 32       | 3          | 739 (686–748)                                      | 40,09 (39,36–43,10)    | 82,40 (81,25–90,86)    | 109,42 (107,99–117,39) | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 10353 (10240–10420) (inclui o limite do emulador) | 10499 (10390–10582)         | ✓         |
+| 7     | queue            | 1          | —        | 3          | 252 (238–265)                                      | sem amostra            | sem amostra            | sem amostra            | 0,00 (0,00–0,00)                               | —           | 0                    | 0                         | 538 (531–550)                                     | 520 (351–530)               | ✓         |
+| 8     | distinct         | 3          | 64       | 3          | 1466 (1429–1493)                                   | 42,62 (41,99–43,61)    | 55,61 (54,67–58,01)    | 66,86 (63,96–70,58)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 47049 (39956–48805) (inclui o limite do emulador) | 48096 (40869–49847)         | ✓         |
+| 9     | hot              | 3          | 64       | 3          | 116 (116–116)                                      | 548,45 (540,70–548,77) | 608,30 (603,48–612,90) | 632,89 (617,13–637,52) | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 507 (505–510)                                     | 1021 (972–1033)             | ✓         |
+| 10    | hot-cold         | 3          | 4        | 3          | 326 (325–326)                                      | 11,88 (11,80–11,90)    | 14,86 (14,76–14,88)    | 19,07 (18,08–20,20)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 513 (512–514) (inclui o limite do emulador)       | 309 (245–438)               | ✓         |
+| 11    | hot-cold: frias  | 3          | 4        | 3          | 308 (304–313)                                      | 12,67 (12,42–12,74)    | 15,65 (15,54–16,16)    | 19,74 (18,71–20,20)    | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 513 (512–516) (inclui o limite do emulador)       | 848 (789–1018)              | ✓         |
+| 11    | hot-cold: quente | 3          | 60       | 3          | 105 (104–106)                                      | 574,03 (567,90–577,87) | 633,34 (613,36–647,56) | 647,97 (638,44–685,93) | 0,00 (0,00–0,00)                               | 0           | —                    | —                         | —                                                 | —                           | —         |
+| 12    | mixed            | 3          | 64       | 3          | 1283 (1142–1322)                                   | 33,79 (33,29–37,72)    | 162,60 (150,83–188,98) | 270,09 (241,16–313,22) | 0,00 (0,00–0,00)                               | 0           | 0                    | 0                         | 9603 (7525–10332) (inclui o limite do emulador)   | 9900 (7692–10637)           | ✓         |
+| 13    | queue            | 3          | —        | 3          | 486 (395–545)                                      | sem amostra            | sem amostra            | sem amostra            | 0,00 (0,00–0,00)                               | —           | 0                    | 0                         | 522 (463–529)                                     | 341 (334–345)               | ✓         |
 
 Na fila, a vazão é de mensagens por segundo e não há latência de pedido nem 503: o tempo até aplicar fica na seção do bloco. As latências de blocos saturados incluem a fila dos clientes (laço fechado, seção 3).
 
@@ -102,25 +102,25 @@ No `hot-cold`, um bloco com carteira quente tem duas linhas: "frias" com os clie
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 77            | 12,40    | 16,34    | 18,86    | 22,22       | 617                            | 617                  | 1             | 0,00 %       | 2,7                             | 92                        |
-| 2         | 8,0        | 85            | 11,56    | 13,65    | 15,85    | 18,70       | 677                            | 677                  | 1             | 0,00 %       | 2,6                             | 105                       |
-| 3         | 8,0        | 87            | 11,35    | 13,49    | 15,15    | 20,91       | 692                            | 692                  | 1             | 0,00 %       | 2,7                             | 104                       |
+| 1         | 8,0        | 82            | 11,84    | 14,49    | 17,32    | 30,55       | 655                            | 655                  | 1             | 0,00 %       | 2,5                             | 95                        |
+| 2         | 8,0        | 87            | 11,23    | 13,24    | 14,96    | 38,60       | 694                            | 694                  | 1             | 0,00 %       | 2,5                             | 118                       |
+| 3         | 8,0        | 87            | 11,24    | 13,28    | 15,61    | 19,69       | 694                            | 694                  | 1             | 0,00 %       | 1,2                             | 112                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 76, último 80, mínimo 70, máximo 83.
-- Repetição 2 (8 segundos): primeiro segundo 83, último 86, mínimo 82, máximo 88.
-- Repetição 3 (8 segundos): primeiro segundo 86, último 88, mínimo 84, máximo 91.
+- Repetição 1 (8 segundos): primeiro segundo 78, último 83, mínimo 78, máximo 86.
+- Repetição 2 (8 segundos): primeiro segundo 85, último 87, mínimo 85, máximo 90.
+- Repetição 3 (8 segundos): primeiro segundo 84, último 85, mínimo 84, máximo 89.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 617                                               | nenhum           |
-| 2         | 200 × 677                                               | nenhum           |
-| 3         | 200 × 692                                               | nenhum           |
+| 1         | 200 × 655                                               | nenhum           |
+| 2         | 200 × 694                                               | nenhum           |
+| 3         | 200 × 694                                               | nenhum           |
 
 #### CPU durante a medição
 
@@ -128,9 +128,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host         | load-instance-1 |
 | --------- | ------------ | --------------- |
-| 1         | 698,0 / 21,8 | 39,4 / 1,2      |
-| 2         | 491,9 / 15,4 | 36,4 / 1,1      |
-| 3         | 448,9 / 14,0 | 33,4 / 1,0      |
+| 1         | 418,5 / 13,1 | 45,9 / 1,4      |
+| 2         | 374,3 / 11,7 | 34,9 / 1,1      |
+| 3         | 400,8 / 12,5 | 31,1 / 1,0      |
 
 #### Conflitos de concorrência
 
@@ -146,9 +146,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 617              | 0,99       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-| 2         | 677              | 0,86       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-| 3         | 692              | 0,85       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
+| 1         | 655              | 0,93       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
+| 2         | 694              | 0,88       | 0,14 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
+| 3         | 694              | 0,87       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
 
 #### Outbox
 
@@ -156,31 +156,31 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 1234              | 265,00   | 494,00   | 517,00   | 530,00      | 230               | — (primeira do grupo)               | —          |
-| 2         | 1352              | 272,00   | 490,00   | 514,00   | 521,00      | 334               | 13,2                                | —          |
-| 3         | 1384              | 269,00   | 492,00   | 515,00   | 519,00      | 389               | 12,9                                | —          |
+| 1         | 1310              | 262,00   | 491,00   | 514,00   | 521,00      | 219               | — (primeira do grupo)               | —          |
+| 2         | 1390              | 275,00   | 491,00   | 516,00   | 521,00      | 338               | 12,2                                | —          |
+| 3         | 1388              | 263,00   | 491,00   | 514,00   | 521,00      | 478               | 12,7                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 82                                        | 0,5                                                             |
-| 2         | 76                                        | 0,5                                                             |
-| 3         | 84                                        | 0,5                                                             |
+| 1         | 84                                        | 0,5                                                             |
+| 2         | 84                                        | 0,5                                                             |
+| 3         | 90                                        | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 1278                  | 1234                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 1384                  | 1352                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 1470                  | 1384                 | não comparável                     | não comparável   | não comparável   |
+| 1         | 1356                  | 1310                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 1390                  | 1390                 | ≤ 500                              | ≤ 500            | ≤ 1000           |
+| 3         | 1462                  | 1388                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 44 pendentes, mais antigo 0,3 s; 1 s → 14 pendentes, mais antigo 0,1 s; 2 s → 82 pendentes, mais antigo 0,5 s; 3 s → 46 pendentes, mais antigo 0,3 s; 4 s → 16 pendentes, mais antigo 0,1 s; 5 s → 78 pendentes, mais antigo 0,5 s; 6 s → 52 pendentes, mais antigo 0,3 s; 7 s → 22 pendentes, mais antigo 0,1 s; 8 s → 60 pendentes, mais antigo 0,4 s.
-- Repetição 2 (9 leituras): 0 s → 38 pendentes, mais antigo 0,2 s; 1 s → 64 pendentes, mais antigo 0,4 s; 2 s → 30 pendentes, mais antigo 0,2 s; 3 s → 4 pendentes, mais antigo 0,0 s; 4 s → 76 pendentes, mais antigo 0,4 s; 5 s → 42 pendentes, mais antigo 0,2 s; 6 s → 10 pendentes, mais antigo 0,1 s; 7 s → 76 pendentes, mais antigo 0,5 s; 8 s → 44 pendentes, mais antigo 0,3 s.
-- Repetição 3 (9 leituras): 0 s → 84 pendentes, mais antigo 0,5 s; 1 s → 54 pendentes, mais antigo 0,3 s; 2 s → 22 pendentes, mais antigo 0,1 s; 3 s → 66 pendentes, mais antigo 0,4 s; 4 s → 62 pendentes, mais antigo 0,4 s; 5 s → 28 pendentes, mais antigo 0,2 s; 6 s → 36 pendentes, mais antigo 0,2 s; 7 s → 68 pendentes, mais antigo 0,4 s; 8 s → 26 pendentes, mais antigo 0,2 s.
+- Repetição 1 (9 leituras): 0 s → 46 pendentes, mais antigo 0,3 s; 1 s → 16 pendentes, mais antigo 0,1 s; 2 s → 84 pendentes, mais antigo 0,5 s; 3 s → 54 pendentes, mais antigo 0,3 s; 4 s → 26 pendentes, mais antigo 0,2 s; 5 s → 36 pendentes, mais antigo 0,2 s; 6 s → 66 pendentes, mais antigo 0,4 s; 7 s → 32 pendentes, mais antigo 0,2 s; 8 s → 10 pendentes, mais antigo 0,1 s.
+- Repetição 2 (9 leituras): 0 s → 10 pendentes, mais antigo 0,1 s; 1 s → 72 pendentes, mais antigo 0,4 s; 2 s → 44 pendentes, mais antigo 0,3 s; 3 s → 12 pendentes, mais antigo 0,1 s; 4 s → 82 pendentes, mais antigo 0,5 s; 5 s → 48 pendentes, mais antigo 0,3 s; 6 s → 16 pendentes, mais antigo 0,1 s; 7 s → 84 pendentes, mais antigo 0,5 s; 8 s → 48 pendentes, mais antigo 0,3 s.
+- Repetição 3 (9 leituras): 0 s → 72 pendentes, mais antigo 0,4 s; 1 s → 42 pendentes, mais antigo 0,2 s; 2 s → 10 pendentes, mais antigo 0,1 s; 3 s → 80 pendentes, mais antigo 0,5 s; 4 s → 50 pendentes, mais antigo 0,3 s; 5 s → 18 pendentes, mais antigo 0,1 s; 6 s → 90 pendentes, mais antigo 0,5 s; 7 s → 48 pendentes, mais antigo 0,3 s; 8 s → 16 pendentes, mais antigo 0,1 s.
 
 ### Bloco 2: carteiras distintas (distinct), 1 instância, 32 clientes
 
@@ -188,25 +188,25 @@ Série dos gauges (uma leitura por segundo de janela):
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 519           | 61,07    | 81,51    | 88,14    | 96,18       | 4149                           | 4149                 | 32            | 0,00 %       | 7,8                             | 519                       |
-| 2         | 8,0        | 487           | 64,74    | 84,81    | 99,79    | 111,31      | 3892                           | 3892                 | 32            | 0,00 %       | 7,4                             | 480                       |
-| 3         | 8,0        | 524           | 61,19    | 72,44    | 79,50    | 85,30       | 4195                           | 4195                 | 32            | 0,00 %       | 8,6                             | 536                       |
+| 1         | 8,0        | 651           | 49,42    | 64,12    | 70,83    | 81,40       | 5204                           | 5204                 | 32            | 0,00 %       | 12,5                            | 661                       |
+| 2         | 8,0        | 633           | 49,61    | 68,51    | 76,72    | 107,69      | 5060                           | 5060                 | 32            | 0,00 %       | 13,1                            | 650                       |
+| 3         | 8,0        | 670           | 47,87    | 62,96    | 70,04    | 80,12       | 5362                           | 5362                 | 32            | 0,00 %       | 11,3                            | 698                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 566, último 509, mínimo 465, máximo 566.
-- Repetição 2 (8 segundos): primeiro segundo 493, último 502, mínimo 389, máximo 512.
-- Repetição 3 (8 segundos): primeiro segundo 554, último 514, mínimo 501, máximo 558.
+- Repetição 1 (8 segundos): primeiro segundo 621, último 642, mínimo 621, máximo 684.
+- Repetição 2 (8 segundos): primeiro segundo 640, último 618, mínimo 587, máximo 692.
+- Repetição 3 (8 segundos): primeiro segundo 673, último 680, mínimo 635, máximo 692.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 4149                                              | nenhum           |
-| 2         | 200 × 3892                                              | nenhum           |
-| 3         | 200 × 4195                                              | nenhum           |
+| 1         | 200 × 5204                                              | nenhum           |
+| 2         | 200 × 5060                                              | nenhum           |
+| 3         | 200 × 5362                                              | nenhum           |
 
 #### CPU durante a medição
 
@@ -214,9 +214,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host          | load-instance-1 |
 | --------- | ------------- | --------------- |
-| 1         | 1138,4 / 35,6 | 107,4 / 3,4     |
-| 2         | 1218,1 / 38,1 | 105,2 / 3,3     |
-| 3         | 1039,1 / 32,5 | 102,6 / 3,2     |
+| 1         | 1057,2 / 33,0 | 111,5 / 3,5     |
+| 2         | 1037,9 / 32,4 | 107,2 / 3,3     |
+| 3         | 1088,6 / 34,0 | 104,3 / 3,3     |
 
 #### Conflitos de concorrência
 
@@ -232,9 +232,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 4160             | 2,93       | 5,46 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
-| 2         | 3898             | 3,35       | 6,41 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
-| 3         | 4203             | 3,11       | 4,95 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 5              | ≤ 10             |
+| 1         | 5213             | 2,51       | 3,80 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
+| 2         | 5071             | 2,42       | 4,50 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
+| 3         | 5366             | 2,40       | 2,66 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
 
 #### Outbox
 
@@ -242,33 +242,33 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
-| 1         | 8296              | 10074,00 | 12973,00 | 13267,00 | 13350,00    | 13473             | 12,6                                | inclui o limite do emulador |
-| 2         | 7790              | 9338,00  | 11314,00 | 11563,00 | 11617,00    | 11672             | 32,8                                | inclui o limite do emulador |
-| 3         | 8382              | 10216,00 | 13276,00 | 13575,00 | 13665,00    | 13742             | 32,9                                | inclui o limite do emulador |
+| 1         | 10408             | 10990,00 | 16537,00 | 17143,00 | 17293,00    | 17425             | 12,4                                | inclui o limite do emulador |
+| 2         | 10128             | 12275,00 | 17792,00 | 18355,00 | 18515,00    | 18594             | 35,9                                | inclui o limite do emulador |
+| 3         | 10728             | 11952,00 | 18519,00 | 19211,00 | 19386,00    | 19473             | 35,3                                | inclui o limite do emulador |
 
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 1894 para 8322 na repetição 1; pendentes de 1834 para 7918 na repetição 2; pendentes de 1950 para 8590 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 2172 para 10226 na repetição 1; pendentes de 2268 para 10110 na repetição 2; pendentes de 2344 para 10648 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 8322                                      | 8,1                                                             |
-| 2         | 7918                                      | 8,2                                                             |
-| 3         | 8590                                      | 8,2                                                             |
+| 1         | 10226                                     | 7,9                                                             |
+| 2         | 10110                                     | 8,0                                                             |
+| 3         | 10648                                     | 8,0                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 10254                 | 8296                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 9670                  | 7790                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 10400                 | 8382                 | não comparável                     | não comparável   | não comparável   |
+| 1         | 12624                 | 10408                | não comparável                     | não comparável   | não comparável   |
+| 2         | 12448                 | 10128                | não comparável                     | não comparável   | não comparável   |
+| 3         | 13118                 | 10728                | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 1894 pendentes, mais antigo 1,9 s; 1 s → 2780 pendentes, mais antigo 2,6 s; 2 s → 3622 pendentes, mais antigo 3,4 s; 3 s → 4334 pendentes, mais antigo 4,1 s; 4 s → 5110 pendentes, mais antigo 4,9 s; 5 s → 5978 pendentes, mais antigo 5,7 s; 6 s → 6780 pendentes, mais antigo 6,5 s; 7 s → 7548 pendentes, mais antigo 7,3 s; 8 s → 8322 pendentes, mais antigo 8,1 s.
-- Repetição 2 (9 leituras): 0 s → 1834 pendentes, mais antigo 1,9 s; 1 s → 2600 pendentes, mais antigo 2,6 s; 2 s → 3358 pendentes, mais antigo 3,4 s; 3 s → 4160 pendentes, mais antigo 4,2 s; 4 s → 4936 pendentes, mais antigo 4,9 s; 5 s → 5540 pendentes, mais antigo 5,7 s; 6 s → 6302 pendentes, mais antigo 6,5 s; 7 s → 7098 pendentes, mais antigo 7,3 s; 8 s → 7918 pendentes, mais antigo 8,2 s.
-- Repetição 3 (9 leituras): 0 s → 1950 pendentes, mais antigo 1,8 s; 1 s → 2830 pendentes, mais antigo 2,6 s; 2 s → 3704 pendentes, mais antigo 3,4 s; 3 s → 4532 pendentes, mais antigo 4,2 s; 4 s → 5368 pendentes, mais antigo 5,0 s; 5 s → 6172 pendentes, mais antigo 5,8 s; 6 s → 6964 pendentes, mais antigo 6,5 s; 7 s → 7766 pendentes, mais antigo 7,4 s; 8 s → 8590 pendentes, mais antigo 8,2 s.
+- Repetição 1 (9 leituras): 0 s → 2172 pendentes, mais antigo 1,8 s; 1 s → 3138 pendentes, mais antigo 2,5 s; 2 s → 4112 pendentes, mais antigo 3,3 s; 3 s → 5140 pendentes, mais antigo 4,0 s; 4 s → 6136 pendentes, mais antigo 4,8 s; 5 s → 7222 pendentes, mais antigo 5,6 s; 6 s → 8240 pendentes, mais antigo 6,3 s; 7 s → 9216 pendentes, mais antigo 7,1 s; 8 s → 10226 pendentes, mais antigo 7,9 s.
+- Repetição 2 (9 leituras): 0 s → 2268 pendentes, mais antigo 1,7 s; 1 s → 3276 pendentes, mais antigo 2,5 s; 2 s → 4328 pendentes, mais antigo 3,3 s; 3 s → 5354 pendentes, mais antigo 4,1 s; 4 s → 6384 pendentes, mais antigo 4,8 s; 5 s → 7348 pendentes, mais antigo 5,6 s; 6 s → 8252 pendentes, mais antigo 6,4 s; 7 s → 9162 pendentes, mais antigo 7,2 s; 8 s → 10110 pendentes, mais antigo 8,0 s.
+- Repetição 3 (9 leituras): 0 s → 2344 pendentes, mais antigo 1,8 s; 1 s → 3368 pendentes, mais antigo 2,5 s; 2 s → 4388 pendentes, mais antigo 3,3 s; 3 s → 5484 pendentes, mais antigo 4,1 s; 4 s → 6534 pendentes, mais antigo 4,8 s; 5 s → 7536 pendentes, mais antigo 5,6 s; 6 s → 8542 pendentes, mais antigo 6,4 s; 7 s → 9578 pendentes, mais antigo 7,2 s; 8 s → 10648 pendentes, mais antigo 8,0 s.
 
 ### Bloco 3: carteira quente (hot), 1 instância, 32 clientes
 
@@ -276,25 +276,25 @@ Série dos gauges (uma leitura por segundo de janela):
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 116           | 276,99   | 297,55   | 318,32   | 320,49      | 928                            | 928                  | 32            | 0,00 %       | 2,3                             | 132                       |
-| 2         | 8,0        | 111           | 279,69   | 343,39   | 355,67   | 356,77      | 891                            | 891                  | 32            | 0,00 %       | 3,3                             | 136                       |
-| 3         | 8,0        | 116           | 276,24   | 298,76   | 314,95   | 320,08      | 927                            | 927                  | 32            | 0,00 %       | 3,7                             | 136                       |
+| 1         | 8,0        | 116           | 274,13   | 285,21   | 287,77   | 293,23      | 930                            | 930                  | 32            | 0,00 %       | 2,2                             | 263                       |
+| 2         | 8,0        | 116           | 273,47   | 298,54   | 311,80   | 322,60      | 930                            | 930                  | 32            | 0,00 %       | 2,9                             | 270                       |
+| 3         | 8,0        | 112           | 284,27   | 310,90   | 316,92   | 322,52      | 897                            | 897                  | 32            | 0,00 %       | 4,9                             | 257                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 116, último 116, mínimo 114, máximo 118.
-- Repetição 2 (8 segundos): primeiro segundo 114, último 102, mínimo 95, máximo 118.
-- Repetição 3 (8 segundos): primeiro segundo 113, último 117, mínimo 113, máximo 118.
+- Repetição 1 (8 segundos): primeiro segundo 116, último 118, mínimo 115, máximo 119.
+- Repetição 2 (8 segundos): primeiro segundo 118, último 116, mínimo 110, máximo 119.
+- Repetição 3 (8 segundos): primeiro segundo 107, último 112, mínimo 107, máximo 118.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 928                                               | nenhum           |
-| 2         | 200 × 891                                               | nenhum           |
-| 3         | 200 × 927                                               | nenhum           |
+| 1         | 200 × 930                                               | nenhum           |
+| 2         | 200 × 930                                               | nenhum           |
+| 3         | 200 × 897                                               | nenhum           |
 
 #### CPU durante a medição
 
@@ -302,9 +302,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host         | load-instance-1 |
 | --------- | ------------ | --------------- |
-| 1         | 548,9 / 17,2 | 36,5 / 1,1      |
-| 2         | 672,6 / 21,0 | 33,6 / 1,1      |
-| 3         | 575,6 / 18,0 | 37,7 / 1,2      |
+| 1         | 456,3 / 14,3 | 43,4 / 1,4      |
+| 2         | 465,0 / 14,5 | 45,5 / 1,4      |
+| 3         | 556,5 / 17,4 | 41,2 / 1,3      |
 
 #### Conflitos de concorrência
 
@@ -320,11 +320,11 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 957              | 161,34     | 100,00 %      | 98,12 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
-| 2         | 920              | 167,90     | 100,00 %      | 98,91 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
-| 3         | 957              | 161,53     | 100,00 %      | 98,64 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
+| 1         | 1917             | 130,43     | 100,00 %      | 49,92 %        | 0,00 %          | 0,00 %           | ≤ 50             | ≤ 250            | ≤ 500            |
+| 2         | 1915             | 130,56     | 100,00 %      | 49,92 %        | 0,00 %          | 0,00 %           | ≤ 50             | ≤ 500            | ≤ 500            |
+| 3         | 1843             | 135,47     | 100,00 %      | 49,92 %        | 0,00 %          | 0,00 %           | ≤ 50             | ≤ 500            | ≤ 500            |
 
-Linha de base, sem disputa por construção (bloco 2, `distinct` com 1 instância e 32 clientes): repetição 1: média 2,93 ms, p99 ≤ 10 ms; repetição 2: média 3,35 ms, p99 ≤ 10 ms; repetição 3: média 3,11 ms, p99 ≤ 10 ms. O que passa disso é disputa pela trava.
+Linha de base, sem disputa por construção (bloco 2, `distinct` com 1 instância e 32 clientes): repetição 1: média 2,51 ms, p99 ≤ 10 ms; repetição 2: média 2,42 ms, p99 ≤ 10 ms; repetição 3: média 2,40 ms, p99 ≤ 10 ms. O que passa disso é disputa pela trava.
 
 Neste bloco todos os clientes disputam uma carteira. Parte da espera de um pedido é pela conexão do pool, que nenhuma métrica separa: a latência do cliente soma as duas esperas, e `wallet_lock_wait_seconds` enxerga só a da trava.
 
@@ -334,33 +334,31 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 1856              | 4130,00  | 6078,00  | 6243,00  | 6316,00     | 1528              | 34,8                                | —          |
-| 2         | 1782              | 4389,00  | 6349,00  | 6520,00  | 6569,00     | 1543              | 14,7                                | —          |
-| 3         | 1854              | 4275,00  | 6162,00  | 6334,00  | 6394,00     | 1544              | 14,4                                | —          |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 280 para 1440 na repetição 1; pendentes de 324 para 1438 na repetição 2; pendentes de 324 para 1472 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+| 1         | 1862              | 275,00   | 490,00   | 515,00   | 521,00      | 440               | 40,2                                | —          |
+| 2         | 1860              | 257,00   | 490,00   | 516,00   | 522,00      | 605               | 19,9                                | —          |
+| 3         | 1794              | 262,00   | 492,00   | 517,00   | 523,00      | 553               | 14,1                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 1440                                      | 6,2                                                             |
-| 2         | 1438                                      | 6,5                                                             |
-| 3         | 1472                                      | 6,3                                                             |
+| 1         | 114                                       | 0,5                                                             |
+| 2         | 110                                       | 0,5                                                             |
+| 3         | 116                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 2200                  | 1856                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 2170                  | 1782                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 2242                  | 1854                 | não comparável                     | não comparável   | não comparável   |
+| 1         | 1958                  | 1862                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 2012                  | 1860                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 1922                  | 1794                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 280 pendentes, mais antigo 1,2 s; 1 s → 424 pendentes, mais antigo 1,8 s; 2 s → 574 pendentes, mais antigo 2,5 s; 3 s → 712 pendentes, mais antigo 3,1 s; 4 s → 852 pendentes, mais antigo 3,7 s; 5 s → 1006 pendentes, mais antigo 4,4 s; 6 s → 1154 pendentes, mais antigo 5,0 s; 7 s → 1294 pendentes, mais antigo 5,6 s; 8 s → 1440 pendentes, mais antigo 6,2 s.
-- Repetição 2 (9 leituras): 0 s → 324 pendentes, mais antigo 1,4 s; 1 s → 464 pendentes, mais antigo 2,0 s; 2 s → 608 pendentes, mais antigo 2,6 s; 3 s → 762 pendentes, mais antigo 3,3 s; 4 s → 900 pendentes, mais antigo 3,9 s; 5 s → 1038 pendentes, mais antigo 4,5 s; 6 s → 1192 pendentes, mais antigo 5,1 s; 7 s → 1312 pendentes, mais antigo 5,9 s; 8 s → 1438 pendentes, mais antigo 6,5 s.
-- Repetição 3 (9 leituras): 0 s → 324 pendentes, mais antigo 1,4 s; 1 s → 460 pendentes, mais antigo 2,0 s; 2 s → 606 pendentes, mais antigo 2,7 s; 3 s → 752 pendentes, mais antigo 3,3 s; 4 s → 898 pendentes, mais antigo 3,9 s; 5 s → 1042 pendentes, mais antigo 4,5 s; 6 s → 1186 pendentes, mais antigo 5,1 s; 7 s → 1324 pendentes, mais antigo 5,7 s; 8 s → 1472 pendentes, mais antigo 6,3 s.
+- Repetição 1 (9 leituras): 0 s → 44 pendentes, mais antigo 0,2 s; 1 s → 80 pendentes, mais antigo 0,3 s; 2 s → 16 pendentes, mais antigo 0,1 s; 3 s → 104 pendentes, mais antigo 0,4 s; 4 s → 40 pendentes, mais antigo 0,2 s; 5 s → 114 pendentes, mais antigo 0,5 s; 6 s → 50 pendentes, mais antigo 0,2 s; 7 s → 90 pendentes, mais antigo 0,4 s; 8 s → 56 pendentes, mais antigo 0,2 s.
+- Repetição 2 (9 leituras): 0 s → 90 pendentes, mais antigo 0,4 s; 1 s → 32 pendentes, mais antigo 0,1 s; 2 s → 110 pendentes, mais antigo 0,5 s; 3 s → 54 pendentes, mais antigo 0,3 s; 4 s → 28 pendentes, mais antigo 0,1 s; 5 s → 76 pendentes, mais antigo 0,3 s; 6 s → 4 pendentes, mais antigo 0,0 s; 7 s → 82 pendentes, mais antigo 0,4 s; 8 s → 8 pendentes, mais antigo 0,0 s.
+- Repetição 3 (9 leituras): 0 s → 66 pendentes, mais antigo 0,4 s; 1 s → 30 pendentes, mais antigo 0,1 s; 2 s → 116 pendentes, mais antigo 0,5 s; 3 s → 54 pendentes, mais antigo 0,2 s; 4 s → 24 pendentes, mais antigo 0,1 s; 5 s → 76 pendentes, mais antigo 0,3 s; 6 s → 2 pendentes, mais antigo 0,0 s; 7 s → 80 pendentes, mais antigo 0,4 s; 8 s → 12 pendentes, mais antigo 0,1 s.
 
 ### Bloco 4: carteiras frias ao lado de uma quente (hot-cold), 1 instância, 4 clientes
 
@@ -368,219 +366,25 @@ Série dos gauges (uma leitura por segundo de janela):
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 298           | 12,88    | 17,08    | 20,43    | 31,46       | 2382                           | 2382                 | 4             | 0,00 %       | 5,7                             | 387                       |
-| 2         | 8,0        | 287           | 13,38    | 17,90    | 23,29    | 32,26       | 2297                           | 2297                 | 4             | 0,00 %       | 4,7                             | 329                       |
-| 3         | 8,0        | 304           | 12,70    | 16,80    | 19,99    | 25,17       | 2434                           | 2434                 | 4             | 0,00 %       | 5,7                             | 340                       |
+| 1         | 8,0        | 298           | 12,86    | 17,12    | 21,81    | 33,05       | 2384                           | 2384                 | 4             | 0,00 %       | 6,6                             | 348                       |
+| 2         | 8,0        | 300           | 12,75    | 17,05    | 21,72    | 32,97       | 2402                           | 2402                 | 4             | 0,00 %       | 5,7                             | 381                       |
+| 3         | 8,0        | 270           | 13,03    | 18,20    | 27,50    | 575,17      | 2160                           | 2160                 | 4             | 0,00 %       | 5,5                             | 335                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 300, último 286, mínimo 286, máximo 312.
-- Repetição 2 (8 segundos): primeiro segundo 287, último 280, mínimo 253, máximo 310.
-- Repetição 3 (8 segundos): primeiro segundo 298, último 304, mínimo 294, máximo 315.
+- Repetição 1 (8 segundos): primeiro segundo 297, último 293, mínimo 292, máximo 312.
+- Repetição 2 (8 segundos): primeiro segundo 293, último 300, mínimo 292, máximo 309.
+- Repetição 3 (8 segundos): primeiro segundo 302, último 284, mínimo 84, máximo 319.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 2382                                              | nenhum           |
-| 2         | 200 × 2297                                              | nenhum           |
-| 3         | 200 × 2434                                              | nenhum           |
-
-#### CPU durante a medição
-
-Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
-
-| Repetição | Host         | load-instance-1 |
-| --------- | ------------ | --------------- |
-| 1         | 806,0 / 25,2 | 80,1 / 2,5      |
-| 2         | 932,7 / 29,1 | 77,4 / 2,4      |
-| 3         | 775,4 / 24,2 | 76,3 / 2,4      |
-
-#### Conflitos de concorrência
-
-Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
-
-| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
-| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
-| 1         | 0                       | nenhuma                                   | 0                           |
-| 2         | 0                       | nenhuma                                   | 0                           |
-| 3         | 0                       | nenhuma                                   | 0                           |
-
-Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
-
-| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2382             | 0,98       | 0,21 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 5              |
-| 2         | 2297             | 1,00       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 5              |
-| 3         | 2434             | 0,94       | 0,04 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-
-#### Outbox
-
-Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
-
-| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
-| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 4762              | 323,00   | 496,00   | 520,00   | 533,00      | 344               | 16,1                                | —          |
-| 2         | 4598              | 274,00   | 489,00   | 516,00   | 530,00      | 237               | 20,7                                | —          |
-| 3         | 4870              | 386,00   | 515,00   | 528,00   | 537,00      | 440               | 21,5                                | —          |
-
-Gauges lidos a cada 1 s (o máximo é o das leituras):
-
-| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
-| --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 276                                       | 0,5                                                             |
-| 2         | 250                                       | 0,4                                                             |
-| 3         | 332                                       | 0,5                                                             |
-
-Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
-
-| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 4796                  | 4762                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 4798                  | 4598                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 5200                  | 4870                 | não comparável                     | não comparável   | não comparável   |
-
-Série dos gauges (uma leitura por segundo de janela):
-
-- Repetição 1 (9 leituras): 0 s → 26 pendentes, mais antigo 0,0 s; 1 s → 104 pendentes, mais antigo 0,2 s; 2 s → 260 pendentes, mais antigo 0,4 s; 3 s → 22 pendentes, mais antigo 0,0 s; 4 s → 234 pendentes, mais antigo 0,4 s; 5 s → 86 pendentes, mais antigo 0,1 s; 6 s → 276 pendentes, mais antigo 0,5 s; 7 s → 214 pendentes, mais antigo 0,4 s; 8 s → 172 pendentes, mais antigo 0,3 s.
-- Repetição 2 (9 leituras): 0 s → 196 pendentes, mais antigo 0,3 s; 1 s → 14 pendentes, mais antigo 0,0 s; 2 s → 180 pendentes, mais antigo 0,3 s; 3 s → 176 pendentes, mais antigo 0,3 s; 4 s → 140 pendentes, mais antigo 0,3 s; 5 s → 70 pendentes, mais antigo 0,1 s; 6 s → 250 pendentes, mais antigo 0,4 s; 7 s → 142 pendentes, mais antigo 0,3 s; 8 s → 86 pendentes, mais antigo 0,2 s.
-- Repetição 3 (9 leituras): 0 s → 332 pendentes, mais antigo 0,5 s; 1 s → 136 pendentes, mais antigo 0,2 s; 2 s → 116 pendentes, mais antigo 0,2 s; 3 s → 300 pendentes, mais antigo 0,5 s; 4 s → 118 pendentes, mais antigo 0,2 s; 5 s → 22 pendentes, mais antigo 0,0 s; 6 s → 314 pendentes, mais antigo 0,5 s; 7 s → 270 pendentes, mais antigo 0,5 s; 8 s → 250 pendentes, mais antigo 0,4 s.
-
-### Bloco 5: carteiras frias ao lado de uma quente (hot-cold), 1 instância, 64 clientes
-
-#### Repetições (clientes das carteiras frias)
-
-| Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 11            | 359,00   | 430,68   | 438,45   | 438,45      | 88                             | 88                   | 4             | 0,00 %       | 3,3                             | 139                       |
-| 2         | 8,0        | 12            | 344,99   | 373,15   | 412,75   | 412,75      | 92                             | 92                   | 4             | 0,00 %       | 3,9                             | 141                       |
-| 3         | 8,0        | 12            | 350,00   | 374,02   | 403,04   | 403,04      | 92                             | 92                   | 4             | 0,00 %       | 4,9                             | 141                       |
-
-#### Vazão por segundo da janela
-
-Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
-
-- Repetição 1 (8 segundos): primeiro segundo 8, último 12, mínimo 8, máximo 12.
-- Repetição 2 (8 segundos): primeiro segundo 12, último 12, mínimo 8, máximo 12.
-- Repetição 3 (8 segundos): primeiro segundo 12, último 12, mínimo 8, máximo 12.
-
-#### Erros por status e código (clientes das carteiras frias)
-
-| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
-| --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 88                                                | nenhum           |
-| 2         | 200 × 92                                                | nenhum           |
-| 3         | 200 × 92                                                | nenhum           |
-
-#### Carteiras frias com e sem a carteira quente
-
-Mediana das repetições e, entre parênteses, o mínimo e o máximo. A linha de base são os mesmos clientes das frias, nas mesmas instâncias, sem a carteira quente. Num laço fechado a vazão das frias é o número de clientes delas ÷ a latência: ela cai porque cada pedido demora mais.
-
-| Clientes                                     | Bloco | Número de clientes | Vazão (req/s) | p50 (ms)               | p95 (ms)               | p99 (ms)               | Taxa de erro (%) | 503 (total) |
-| -------------------------------------------- | ----- | ------------------ | ------------- | ---------------------- | ---------------------- | ---------------------- | ---------------- | ----------- |
-| frias, sem a carteira quente (linha de base) | 4     | 4                  | 298 (287–304) | 12,88 (12,70–13,38)    | 17,08 (16,80–17,90)    | 20,43 (19,99–23,29)    | 0,00 (0,00–0,00) | 0           |
-| frias, com a carteira quente                 | 5     | 4                  | 12 (11–12)    | 350,00 (344,99–359,00) | 374,02 (373,15–430,68) | 412,75 (403,04–438,45) | 0,00 (0,00–0,00) | 0           |
-| carteira quente                              | 5     | 60                 | 120 (114–120) | 502,40 (500,73–517,94) | 547,03 (533,27–623,31) | 578,67 (558,99–646,93) | 0,00 (0,00–0,00) | 0           |
-
-#### Clientes da carteira quente (60)
-
-| Repetição | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | Respostas por status HTTP | Erros por código |
-| --------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------- | ---------------- |
-| 1         | 114           | 517,94   | 623,31   | 646,93   | 666,46      | 914                            | 914                  | 60            | 0,00 %       | 200 × 914                 | nenhum           |
-| 2         | 120           | 500,73   | 533,27   | 558,99   | 582,01      | 958                            | 958                  | 60            | 0,00 %       | 200 × 958                 | nenhum           |
-| 3         | 120           | 502,40   | 547,03   | 578,67   | 580,63      | 956                            | 956                  | 60            | 0,00 %       | 200 × 956                 | nenhum           |
-
-#### CPU durante a medição
-
-Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
-
-| Repetição | Host         | load-instance-1 |
-| --------- | ------------ | --------------- |
-| 1         | 534,8 / 16,7 | 36,7 / 1,1      |
-| 2         | 483,3 / 15,1 | 37,3 / 1,2      |
-| 3         | 487,6 / 15,2 | 34,4 / 1,1      |
-
-#### Conflitos de concorrência
-
-Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
-
-| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
-| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
-| 1         | 0                       | nenhuma                                   | 0                           |
-| 2         | 0                       | nenhuma                                   | 0                           |
-| 3         | 0                       | nenhuma                                   | 0                           |
-
-Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
-
-| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 1064             | 149,47     | 91,26 %       | 86,75 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
-| 2         | 1112             | 142,44     | 91,10 %       | 87,50 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
-| 3         | 1110             | 142,80     | 90,99 %       | 86,67 %        | 0,00 %          | 0,00 %           | ≤ 250            | ≤ 250            | ≤ 250            |
-
-Neste bloco as falhas transitórias por motivo e a espera de trava somam as carteiras frias e a quente: as métricas são por instância, não por carteira. Uma carteira fria nunca tem dois pedidos em voo, então um 503 de uma fria não vem de espera pela trava dela: vem do pool (`POOL_EXHAUSTED`) ou do banco. A espera por uma conexão do pool não aparece em nenhuma métrica: está só na latência do cliente.
-
-#### Outbox
-
-Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
-
-| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
-| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 2004              | 5151,00  | 8086,00  | 8398,00  | 8496,00     | 2331              | 20,6                                | —          |
-| 2         | 2100              | 5290,00  | 8104,00  | 8420,00  | 8482,00     | 2374              | 12,6                                | —          |
-| 3         | 2096              | 5445,00  | 8259,00  | 8508,00  | 8575,00     | 2617              | 12,9                                | —          |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 410 para 2196 na repetição 1; pendentes de 444 para 2316 na repetição 2; pendentes de 514 para 2382 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
-
-Gauges lidos a cada 1 s (o máximo é o das leituras):
-
-| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
-| --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 2196                                      | 8,9                                                             |
-| 2         | 2316                                      | 9,0                                                             |
-| 3         | 2382                                      | 9,1                                                             |
-
-Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
-
-| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 2542                  | 2004                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 2672                  | 2100                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 2738                  | 2096                 | não comparável                     | não comparável   | não comparável   |
-
-Série dos gauges (uma leitura por segundo de janela):
-
-- Repetição 1 (9 leituras): 0 s → 410 pendentes, mais antigo 2,0 s; 1 s → 600 pendentes, mais antigo 2,9 s; 2 s → 820 pendentes, mais antigo 3,7 s; 3 s → 1050 pendentes, mais antigo 4,6 s; 4 s → 1270 pendentes, mais antigo 5,5 s; 5 s → 1500 pendentes, mais antigo 6,4 s; 6 s → 1732 pendentes, mais antigo 7,2 s; 7 s → 1960 pendentes, mais antigo 8,1 s; 8 s → 2196 pendentes, mais antigo 8,9 s.
-- Repetição 2 (9 leituras): 0 s → 444 pendentes, mais antigo 2,0 s; 1 s → 676 pendentes, mais antigo 2,9 s; 2 s → 912 pendentes, mais antigo 3,8 s; 3 s → 1144 pendentes, mais antigo 4,7 s; 4 s → 1380 pendentes, mais antigo 5,6 s; 5 s → 1600 pendentes, mais antigo 6,4 s; 6 s → 1836 pendentes, mais antigo 7,3 s; 7 s → 2076 pendentes, mais antigo 8,2 s; 8 s → 2316 pendentes, mais antigo 9,0 s.
-- Repetição 3 (9 leituras): 0 s → 514 pendentes, mais antigo 1,9 s; 1 s → 744 pendentes, mais antigo 2,8 s; 2 s → 992 pendentes, mais antigo 3,7 s; 3 s → 1224 pendentes, mais antigo 4,6 s; 4 s → 1434 pendentes, mais antigo 5,5 s; 5 s → 1674 pendentes, mais antigo 6,4 s; 6 s → 1906 pendentes, mais antigo 7,3 s; 7 s → 2146 pendentes, mais antigo 8,2 s; 8 s → 2382 pendentes, mais antigo 9,1 s.
-
-### Bloco 6: mistura com replays, conflitos e reversão (mixed), 1 instância, 32 clientes
-
-#### Repetições
-
-| Repetição | Janela (s) | Vazão (operações/s; um par disputado conta como uma operação) | Pedidos HTTP/s | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ---------- | ------------------------------------------------------------- | -------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 566                                                           | 580            | 52,58    | 100,72   | 138,80   | 301,79      | 4526                           | 4526                 | 32            | 0,00 %       | 10,5                            | 602                       |
-| 2         | 8,0        | 600                                                           | 616            | 50,07    | 94,20    | 127,59   | 199,13      | 4800                           | 4800                 | 32            | 0,00 %       | 15,2                            | 648                       |
-| 3         | 8,0        | 594                                                           | 610            | 51,19    | 95,27    | 124,28   | 190,81      | 4752                           | 4752                 | 32            | 0,00 %       | 10,2                            | 651                       |
-
-#### Vazão por segundo da janela
-
-Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
-
-- Repetição 1 (8 segundos): primeiro segundo 591, último 615, mínimo 467, máximo 615.
-- Repetição 2 (8 segundos): primeiro segundo 608, último 616, mínimo 555, máximo 628.
-- Repetição 3 (8 segundos): primeiro segundo 587, último 573, mínimo 573, máximo 606.
-
-#### Erros por status e código
-
-| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código                                                                           |
-| --------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| 1         | 200 × 3542; 409 × 446; 422 × 538                        | IDEMPOTENCY_KEY_CONFLICT × 446; INSUFFICIENT_FUNDS × 396; REFERENCE_ALREADY_REVERSED × 142 |
-| 2         | 200 × 3738; 409 × 476; 422 × 586                        | IDEMPOTENCY_KEY_CONFLICT × 476; INSUFFICIENT_FUNDS × 435; REFERENCE_ALREADY_REVERSED × 151 |
-| 3         | 200 × 3691; 409 × 465; 422 × 596                        | IDEMPOTENCY_KEY_CONFLICT × 465; INSUFFICIENT_FUNDS × 441; REFERENCE_ALREADY_REVERSED × 155 |
+| 1         | 200 × 2384                                              | nenhum           |
+| 2         | 200 × 2402                                              | nenhum           |
+| 3         | 200 × 2160                                              | nenhum           |
 
 #### CPU durante a medição
 
@@ -588,9 +392,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host          | load-instance-1 |
 | --------- | ------------- | --------------- |
-| 1         | 1177,0 / 36,8 | 109,2 / 3,4     |
-| 2         | 1025,3 / 32,0 | 103,1 / 3,2     |
-| 3         | 1078,4 / 33,7 | 101,7 / 3,2     |
+| 1         | 773,3 / 24,2  | 79,2 / 2,5      |
+| 2         | 721,0 / 22,5  | 77,6 / 2,4      |
+| 3         | 1063,0 / 33,2 | 71,1 / 2,2      |
 
 #### Conflitos de concorrência
 
@@ -606,53 +410,85 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 3294             | 15,83      | 52,79 %       | 6,71 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 100            | ≤ 100            |
-| 2         | 3497             | 14,86      | 51,93 %       | 5,29 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 100            | ≤ 100            |
-| 3         | 3462             | 14,84      | 53,12 %       | 5,34 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 100            | ≤ 100            |
+| 1         | 2384             | 0,97       | 0,21 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 5              |
+| 2         | 2402             | 0,95       | 0,21 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 5              |
+| 3         | 2160             | 1,10       | 0,32 %        | 0,14 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 5              |
 
 #### Outbox
 
 Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
 
-| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
-| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
-| 1         | 6085              | 7191,00  | 7628,00  | 7726,00  | 7760,00     | 7851              | 13,1                                | inclui o limite do emulador |
-| 2         | 6468              | 7178,00  | 8295,00  | 8451,00  | 8488,00     | 8593              | 24,8                                | inclui o limite do emulador |
-| 3         | 6386              | 6961,00  | 7754,00  | 7838,00  | 7868,00     | 7919              | 29,3                                | inclui o limite do emulador |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 1292 para 5516 na repetição 1; pendentes de 1263 para 5759 na repetição 2; pendentes de 1123 para 5555 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
+| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
+| 1         | 4768              | 290,00   | 504,00   | 527,00   | 532,00      | 282               | 13,9                                | —          |
+| 2         | 4804              | 278,00   | 491,00   | 515,00   | 529,00      | 227               | 20,4                                | —          |
+| 3         | 4322              | 295,00   | 507,00   | 801,00   | 819,00      | 233               | 23,6                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 5516                                      | 7,3                                                             |
-| 2         | 5759                                      | 7,2                                                             |
-| 3         | 5555                                      | 7,0                                                             |
+| 1         | 272                                       | 0,5                                                             |
+| 2         | 246                                       | 0,4                                                             |
+| 3         | 330                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 7442                  | 6085                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 7775                  | 6468                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 7559                  | 6386                 | não comparável                     | não comparável   | não comparável   |
+| 1         | 4830                  | 4768                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 5032                  | 4804                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 4658                  | 4322                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 1292 pendentes, mais antigo 1,5 s; 1 s → 1872 pendentes, mais antigo 2,2 s; 2 s → 2422 pendentes, mais antigo 3,0 s; 3 s → 2970 pendentes, mais antigo 3,7 s; 4 s → 3416 pendentes, mais antigo 4,5 s; 5 s → 3892 pendentes, mais antigo 5,2 s; 6 s → 4398 pendentes, mais antigo 5,9 s; 7 s → 4958 pendentes, mais antigo 6,6 s; 8 s → 5516 pendentes, mais antigo 7,3 s.
-- Repetição 2 (9 leituras): 0 s → 1263 pendentes, mais antigo 1,5 s; 1 s → 1837 pendentes, mais antigo 2,2 s; 2 s → 2411 pendentes, mais antigo 2,9 s; 3 s → 2981 pendentes, mais antigo 3,6 s; 4 s → 3535 pendentes, mais antigo 4,4 s; 5 s → 4056 pendentes, mais antigo 5,1 s; 6 s → 4623 pendentes, mais antigo 5,7 s; 7 s → 5183 pendentes, mais antigo 6,5 s; 8 s → 5759 pendentes, mais antigo 7,2 s.
-- Repetição 3 (9 leituras): 0 s → 1123 pendentes, mais antigo 1,5 s; 1 s → 1672 pendentes, mais antigo 2,2 s; 2 s → 2257 pendentes, mais antigo 2,9 s; 3 s → 2780 pendentes, mais antigo 3,5 s; 4 s → 3384 pendentes, mais antigo 4,2 s; 5 s → 3920 pendentes, mais antigo 4,9 s; 6 s → 4473 pendentes, mais antigo 5,6 s; 7 s → 5014 pendentes, mais antigo 6,2 s; 8 s → 5555 pendentes, mais antigo 7,0 s.
+- Repetição 1 (9 leituras): 0 s → 54 pendentes, mais antigo 0,1 s; 1 s → 98 pendentes, mais antigo 0,2 s; 2 s → 266 pendentes, mais antigo 0,4 s; 3 s → 22 pendentes, mais antigo 0,0 s; 4 s → 232 pendentes, mais antigo 0,4 s; 5 s → 76 pendentes, mais antigo 0,1 s; 6 s → 272 pendentes, mais antigo 0,5 s; 7 s → 186 pendentes, mais antigo 0,3 s; 8 s → 140 pendentes, mais antigo 0,3 s.
+- Repetição 2 (9 leituras): 0 s → 220 pendentes, mais antigo 0,3 s; 1 s → 14 pendentes, mais antigo 0,0 s; 2 s → 182 pendentes, mais antigo 0,3 s; 3 s → 192 pendentes, mais antigo 0,3 s; 4 s → 174 pendentes, mais antigo 0,3 s; 5 s → 28 pendentes, mais antigo 0,1 s; 6 s → 246 pendentes, mais antigo 0,4 s; 7 s → 148 pendentes, mais antigo 0,3 s; 8 s → 118 pendentes, mais antigo 0,2 s.
+- Repetição 3 (9 leituras): 0 s → 330 pendentes, mais antigo 0,5 s; 1 s → 110 pendentes, mais antigo 0,2 s; 2 s → 120 pendentes, mais antigo 0,2 s; 3 s → 308 pendentes, mais antigo 0,5 s; 4 s → 120 pendentes, mais antigo 0,2 s; 5 s → 58 pendentes, mais antigo 0,1 s; 6 s → 290 pendentes, mais antigo 0,5 s; 7 s → 188 pendentes, mais antigo 0,3 s; 8 s → 84 pendentes, mais antigo 0,2 s.
 
-### Bloco 7: entrada pela fila (queue), 1 instância
+### Bloco 5: carteiras frias ao lado de uma quente (hot-cold), 1 instância, 64 clientes
 
-#### Repetições
+#### Repetições (clientes das carteiras frias)
 
-| Repetição | Duração (s) | Vazão (msg/s) | Fração não aplicada | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ----------- | ------------- | ------------------- | ------------------------------- | ------------------------- |
-| 1         | 7,8         | 256           | 0,00 %              | 5,9                             | 306                       |
-| 2         | 8,4         | 238           | 0,00 %              | 5,0                             | 296                       |
-| 3         | 8,6         | 233           | 0,00 %              | 4,2                             | 284                       |
+| Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
+| 1         | 8,0        | 241           | 16,15    | 21,06    | 25,24    | 47,88       | 1926                           | 1926                 | 4             | 0,00 %       | 3,3                             | 463                       |
+| 2         | 8,0        | 254           | 15,16    | 20,31    | 25,13    | 36,54       | 2028                           | 2028                 | 4             | 0,00 %       | 5,7                             | 488                       |
+| 3         | 8,0        | 270           | 14,06    | 19,20    | 22,82    | 35,91       | 2162                           | 2162                 | 4             | 0,00 %       | 6,1                             | 500                       |
+
+#### Vazão por segundo da janela
+
+Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
+
+- Repetição 1 (8 segundos): primeiro segundo 259, último 234, mínimo 232, máximo 259.
+- Repetição 2 (8 segundos): primeiro segundo 231, último 273, mínimo 231, máximo 276.
+- Repetição 3 (8 segundos): primeiro segundo 265, último 273, mínimo 255, máximo 280.
+
+#### Erros por status e código (clientes das carteiras frias)
+
+| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
+| --------- | ------------------------------------------------------- | ---------------- |
+| 1         | 200 × 1926                                              | nenhum           |
+| 2         | 200 × 2028                                              | nenhum           |
+| 3         | 200 × 2162                                              | nenhum           |
+
+#### Carteiras frias com e sem a carteira quente
+
+Mediana das repetições e, entre parênteses, o mínimo e o máximo. A linha de base são os mesmos clientes das frias, nas mesmas instâncias, sem a carteira quente. Num laço fechado a vazão das frias é o número de clientes delas ÷ a latência: ela cai porque cada pedido demora mais.
+
+| Clientes                                     | Bloco | Número de clientes | Vazão (req/s) | p50 (ms)               | p95 (ms)               | p99 (ms)               | Taxa de erro (%) | 503 (total) |
+| -------------------------------------------- | ----- | ------------------ | ------------- | ---------------------- | ---------------------- | ---------------------- | ---------------- | ----------- |
+| frias, sem a carteira quente (linha de base) | 4     | 4                  | 298 (270–300) | 12,86 (12,75–13,03)    | 17,12 (17,05–18,20)    | 21,81 (21,72–27,50)    | 0,00 (0,00–0,00) | 0           |
+| frias, com a carteira quente                 | 5     | 4                  | 254 (241–270) | 15,16 (14,06–16,15)    | 20,31 (19,20–21,06)    | 25,13 (22,82–25,24)    | 0,00 (0,00–0,00) | 0           |
+| carteira quente                              | 5     | 60                 | 87 (79–94)    | 656,23 (634,03–767,89) | 777,96 (686,99–800,23) | 788,91 (695,69–811,89) | 0,00 (0,00–0,00) | 0           |
+
+#### Clientes da carteira quente (60)
+
+| Repetição | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | Respostas por status HTTP | Erros por código |
+| --------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------- | ---------------- |
+| 1         | 79            | 767,89   | 800,23   | 811,89   | 829,91      | 632                            | 632                  | 60            | 0,00 %       | 200 × 632                 | nenhum           |
+| 2         | 87            | 656,23   | 777,96   | 788,91   | 797,31      | 698                            | 698                  | 60            | 0,00 %       | 200 × 698                 | nenhum           |
+| 3         | 94            | 634,03   | 686,99   | 695,69   | 700,60      | 752                            | 752                  | 60            | 0,00 %       | 200 × 752                 | nenhum           |
 
 #### CPU durante a medição
 
@@ -660,9 +496,171 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host         | load-instance-1 |
 | --------- | ------------ | --------------- |
-| 1         | 813,4 / 25,4 | 79,1 / 2,5      |
-| 2         | 979,9 / 30,6 | 69,8 / 2,2      |
-| 3         | 776,8 / 24,3 | 69,9 / 2,2      |
+| 1         | 723,8 / 22,6 | 84,8 / 2,7      |
+| 2         | 973,3 / 30,4 | 87,1 / 2,7      |
+| 3         | 849,4 / 26,5 | 95,0 / 3,0      |
+
+#### Conflitos de concorrência
+
+Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
+
+| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
+| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
+| 1         | 0                       | nenhuma                                   | 0                           |
+| 2         | 0                       | nenhuma                                   | 0                           |
+| 3         | 0                       | nenhuma                                   | 0                           |
+
+Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
+
+| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| 1         | 3303             | 152,89     | 41,87 %       | 21,25 %        | 20,80 %         | 0,00 %           | ≤ 2,5            | ≤ 1000           | ≤ 1000           |
+| 2         | 3537             | 142,67     | 42,86 %       | 21,35 %        | 21,29 %         | 0,00 %           | ≤ 2,5            | ≤ 1000           | ≤ 1000           |
+| 3         | 3777             | 132,30     | 42,97 %       | 21,53 %        | 21,23 %         | 0,00 %           | ≤ 2,5            | ≤ 1000           | ≤ 1000           |
+
+Neste bloco as falhas transitórias por motivo e a espera de trava somam as carteiras frias e a quente: as métricas são por instância, não por carteira. Uma carteira fria nunca tem dois pedidos em voo, então um 503 de uma fria não vem de espera pela trava dela: vem do pool (`POOL_EXHAUSTED`) ou do banco. A espera por uma conexão do pool não aparece em nenhuma métrica: está só na latência do cliente.
+
+#### Outbox
+
+Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
+
+| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
+| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
+| 1         | 5122              | 536,00   | 993,00   | 1011,00  | 1020,00     | 1247              | 22,8                                | inclui o limite do emulador |
+| 2         | 5450              | 217,00   | 748,00   | 794,00   | 816,00      | 1030              | 22,4                                | inclui o limite do emulador |
+| 3         | 5826              | 489,00   | 1084,00  | 1111,00  | 1126,00     | 1305              | 22,9                                | inclui o limite do emulador |
+
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 98 para 578 na repetição 1; pendentes de 292 para 496 na repetição 2; pendentes de 144 para 730 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+
+Gauges lidos a cada 1 s (o máximo é o das leituras):
+
+| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
+| --------- | ----------------------------------------- | --------------------------------------------------------------- |
+| 1         | 578                                       | 0,9                                                             |
+| 2         | 496                                       | 0,7                                                             |
+| 3         | 730                                       | 1,0                                                             |
+
+Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
+
+| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
+| 1         | 5332                  | 5122                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 5862                  | 5450                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 6086                  | 5826                 | não comparável                     | não comparável   | não comparável   |
+
+Série dos gauges (uma leitura por segundo de janela):
+
+- Repetição 1 (9 leituras): 0 s → 98 pendentes, mais antigo 0,1 s; 1 s → 358 pendentes, mais antigo 0,5 s; 2 s → 300 pendentes, mais antigo 0,5 s; 3 s → 288 pendentes, mais antigo 0,5 s; 4 s → 300 pendentes, mais antigo 0,5 s; 5 s → 348 pendentes, mais antigo 0,6 s; 6 s → 392 pendentes, mais antigo 0,7 s; 7 s → 472 pendentes, mais antigo 0,7 s; 8 s → 578 pendentes, mais antigo 0,9 s.
+- Repetição 2 (9 leituras): 0 s → 292 pendentes, mais antigo 0,5 s; 1 s → 170 pendentes, mais antigo 0,3 s; 2 s → 102 pendentes, mais antigo 0,2 s; 3 s → 88 pendentes, mais antigo 0,1 s; 4 s → 90 pendentes, mais antigo 0,1 s; 5 s → 132 pendentes, mais antigo 0,2 s; 6 s → 192 pendentes, mais antigo 0,3 s; 7 s → 330 pendentes, mais antigo 0,5 s; 8 s → 496 pendentes, mais antigo 0,7 s.
+- Repetição 3 (9 leituras): 0 s → 144 pendentes, mais antigo 0,2 s; 1 s → 182 pendentes, mais antigo 0,2 s; 2 s → 312 pendentes, mais antigo 0,4 s; 3 s → 296 pendentes, mais antigo 0,4 s; 4 s → 316 pendentes, mais antigo 0,4 s; 5 s → 372 pendentes, mais antigo 0,5 s; 6 s → 438 pendentes, mais antigo 0,6 s; 7 s → 568 pendentes, mais antigo 0,8 s; 8 s → 730 pendentes, mais antigo 1,0 s.
+
+### Bloco 6: mistura com replays, conflitos e reversão (mixed), 1 instância, 32 clientes
+
+#### Repetições
+
+| Repetição | Janela (s) | Vazão (operações/s; um par disputado conta como uma operação) | Pedidos HTTP/s | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ---------- | ------------------------------------------------------------- | -------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
+| 1         | 8,0        | 739                                                           | 758            | 40,09    | 82,40    | 107,99   | 177,19      | 5914                           | 5914                 | 32            | 0,00 %       | 11,3                            | 850                       |
+| 2         | 8,0        | 748                                                           | 767            | 39,36    | 81,25    | 109,42   | 162,30      | 5987                           | 5987                 | 32            | 0,00 %       | 12,3                            | 868                       |
+| 3         | 8,0        | 686                                                           | 703            | 43,10    | 90,86    | 117,39   | 173,13      | 5485                           | 5485                 | 32            | 0,00 %       | 11,7                            | 798                       |
+
+#### Vazão por segundo da janela
+
+Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
+
+- Repetição 1 (8 segundos): primeiro segundo 737, último 764, mínimo 713, máximo 764.
+- Repetição 2 (8 segundos): primeiro segundo 712, último 785, mínimo 683, máximo 789.
+- Repetição 3 (8 segundos): primeiro segundo 738, último 705, mínimo 614, máximo 738.
+
+#### Erros por status e código
+
+| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código                                                                           |
+| --------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| 1         | 200 × 4563; 409 × 587; 422 × 764                        | IDEMPOTENCY_KEY_CONFLICT × 587; INSUFFICIENT_FUNDS × 574; REFERENCE_ALREADY_REVERSED × 190 |
+| 2         | 200 × 4604; 409 × 597; 422 × 786                        | IDEMPOTENCY_KEY_CONFLICT × 597; INSUFFICIENT_FUNDS × 596; REFERENCE_ALREADY_REVERSED × 190 |
+| 3         | 200 × 4228; 409 × 544; 422 × 713                        | IDEMPOTENCY_KEY_CONFLICT × 544; INSUFFICIENT_FUNDS × 536; REFERENCE_ALREADY_REVERSED × 177 |
+
+#### CPU durante a medição
+
+Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
+
+| Repetição | Host          | load-instance-1 |
+| --------- | ------------- | --------------- |
+| 1         | 983,0 / 30,7  | 106,5 / 3,3     |
+| 2         | 998,1 / 31,2  | 110,5 / 3,5     |
+| 3         | 1126,6 / 35,2 | 107,1 / 3,3     |
+
+#### Conflitos de concorrência
+
+Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
+
+| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
+| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
+| 1         | 0                       | nenhuma                                   | 0                           |
+| 2         | 0                       | nenhuma                                   | 0                           |
+| 3         | 0                       | nenhuma                                   | 0                           |
+
+Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
+
+| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| 1         | 4537             | 10,60      | 51,18 %       | 0,51 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 50             | ≤ 50             |
+| 2         | 4619             | 10,47      | 50,75 %       | 0,50 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 50             | ≤ 50             |
+| 3         | 4210             | 11,77      | 54,09 %       | 1,09 %         | 0,00 %          | 0,00 %           | ≤ 10             | ≤ 50             | ≤ 100            |
+
+#### Outbox
+
+Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
+
+| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
+| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
+| 1         | 7989              | 7826,00  | 10155,00 | 10420,00 | 10484,00    | 10582             | 23,2                                | inclui o limite do emulador |
+| 2         | 8063              | 7834,00  | 10085,00 | 10353,00 | 10414,00    | 10499             | 30,0                                | inclui o limite do emulador |
+| 3         | 7401              | 8332,00  | 10047,00 | 10240,00 | 10302,00    | 10390             | 28,7                                | inclui o limite do emulador |
+
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 1461 para 7036 na repetição 1; pendentes de 1452 para 7053 na repetição 2; pendentes de 1507 para 6668 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+
+Gauges lidos a cada 1 s (o máximo é o das leituras):
+
+| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
+| --------- | ----------------------------------------- | --------------------------------------------------------------- |
+| 1         | 7036                                      | 7,1                                                             |
+| 2         | 7053                                      | 7,0                                                             |
+| 3         | 6668                                      | 7,3                                                             |
+
+Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
+
+| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
+| 1         | 9494                  | 7989                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 9568                  | 8063                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 8952                  | 7401                 | não comparável                     | não comparável   | não comparável   |
+
+Série dos gauges (uma leitura por segundo de janela):
+
+- Repetição 1 (9 leituras): 0 s → 1461 pendentes, mais antigo 1,4 s; 1 s → 2194 pendentes, mais antigo 2,1 s; 2 s → 2891 pendentes, mais antigo 2,8 s; 3 s → 3584 pendentes, mais antigo 3,5 s; 4 s → 4252 pendentes, mais antigo 4,2 s; 5 s → 4953 pendentes, mais antigo 5,0 s; 6 s → 5603 pendentes, mais antigo 5,7 s; 7 s → 6302 pendentes, mais antigo 6,4 s; 8 s → 7036 pendentes, mais antigo 7,1 s.
+- Repetição 2 (9 leituras): 0 s → 1452 pendentes, mais antigo 1,5 s; 1 s → 2143 pendentes, mais antigo 2,2 s; 2 s → 2841 pendentes, mais antigo 2,8 s; 3 s → 3534 pendentes, mais antigo 3,5 s; 4 s → 4216 pendentes, mais antigo 4,2 s; 5 s → 4923 pendentes, mais antigo 4,9 s; 6 s → 5665 pendentes, mais antigo 5,6 s; 7 s → 6318 pendentes, mais antigo 6,3 s; 8 s → 7053 pendentes, mais antigo 7,0 s.
+- Repetição 3 (9 leituras): 0 s → 1507 pendentes, mais antigo 1,4 s; 1 s → 2223 pendentes, mais antigo 2,1 s; 2 s → 2789 pendentes, mais antigo 2,9 s; 3 s → 3436 pendentes, mais antigo 3,6 s; 4 s → 4058 pendentes, mais antigo 4,3 s; 5 s → 4681 pendentes, mais antigo 5,1 s; 6 s → 5311 pendentes, mais antigo 5,8 s; 7 s → 5975 pendentes, mais antigo 6,6 s; 8 s → 6668 pendentes, mais antigo 7,3 s.
+
+### Bloco 7: entrada pela fila (queue), 1 instância
+
+#### Repetições
+
+| Repetição | Duração (s) | Vazão (msg/s) | Fração não aplicada | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ----------- | ------------- | ------------------- | ------------------------------- | ------------------------- |
+| 1         | 7,5         | 265           | 0,00 %              | 5,1                             | 331                       |
+| 2         | 7,9         | 252           | 0,00 %              | 3,7                             | 308                       |
+| 3         | 8,4         | 238           | 0,00 %              | 4,4                             | 298                       |
+
+#### CPU durante a medição
+
+Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
+
+| Repetição | Host         | load-instance-1 |
+| --------- | ------------ | --------------- |
+| 1         | 702,3 / 21,9 | 78,6 / 2,5      |
+| 2         | 840,4 / 26,3 | 73,9 / 2,3      |
+| 3         | 755,2 / 23,6 | 72,0 / 2,3      |
 
 #### Conflitos de concorrência
 
@@ -678,9 +676,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2000             | 1,57       | 1,40 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
-| 2         | 2000             | 1,57       | 0,65 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 2,5            | ≤ 5              |
-| 3         | 2000             | 1,49       | 0,30 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 2,5            | ≤ 5              |
+| 1         | 2000             | 1,53       | 0,90 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 2,5            | ≤ 5              |
+| 2         | 2000             | 1,56       | 1,60 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 2,5            | ≤ 10             |
+| 3         | 2000             | 1,46       | 0,15 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 2,5            | ≤ 5              |
 
 #### Outbox
 
@@ -688,17 +686,17 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 4000              | 314,00   | 517,00   | 535,00   | 545,00      | 487               | 26,1                                | —          |
-| 2         | 4000              | 345,00   | 518,00   | 534,00   | 549,00      | 415               | 15,4                                | —          |
-| 3         | 4000              | 309,00   | 520,00   | 535,00   | 545,00      | 323               | 18,9                                | —          |
+| 1         | 4000              | 304,00   | 514,00   | 531,00   | 540,00      | 530               | 26,1                                | —          |
+| 2         | 4000              | 328,00   | 524,00   | 538,00   | 545,00      | 520               | 15,9                                | —          |
+| 3         | 4000              | 324,00   | 532,00   | 550,00   | 568,00      | 351               | 17,0                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 290                                       | 0,5                                                             |
-| 2         | 256                                       | 0,5                                                             |
-| 3         | 266                                       | 0,5                                                             |
+| 1         | 306                                       | 0,5                                                             |
+| 2         | 298                                       | 0,5                                                             |
+| 3         | 290                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
@@ -710,25 +708,25 @@ Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude d
 
 Série dos gauges (uma leitura por segundo, do primeiro envio até a quietude):
 
-- Repetição 1 (9 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 14 pendentes, mais antigo 0,0 s; 2 s → 156 pendentes, mais antigo 0,3 s; 3 s → 290 pendentes, mais antigo 0,5 s; 4 s → 10 pendentes, mais antigo 0,1 s; 5 s → 168 pendentes, mais antigo 0,4 s; 6 s → 184 pendentes, mais antigo 0,3 s; 7 s → 150 pendentes, mais antigo 0,3 s; 8 s → 200 pendentes, mais antigo 0,3 s.
-- Repetição 2 (10 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 60 pendentes, mais antigo 0,5 s; 2 s → 218 pendentes, mais antigo 0,4 s; 3 s → 256 pendentes, mais antigo 0,4 s; 4 s → 40 pendentes, mais antigo 0,1 s; 5 s → 190 pendentes, mais antigo 0,4 s; 6 s → 180 pendentes, mais antigo 0,3 s; 7 s → 166 pendentes, mais antigo 0,4 s; 8 s → 108 pendentes, mais antigo 0,2 s; 9 s → 12 pendentes, mais antigo 0,4 s.
-- Repetição 3 (10 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 32 pendentes, mais antigo 0,3 s; 2 s → 130 pendentes, mais antigo 0,3 s; 3 s → 230 pendentes, mais antigo 0,4 s; 4 s → 200 pendentes, mais antigo 0,3 s; 5 s → 84 pendentes, mais antigo 0,2 s; 6 s → 266 pendentes, mais antigo 0,5 s; 7 s → 38 pendentes, mais antigo 0,1 s; 8 s → 242 pendentes, mais antigo 0,5 s; 9 s → 0 pendentes, mais antigo 0,0 s.
+- Repetição 1 (9 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 72 pendentes, mais antigo 0,1 s; 2 s → 102 pendentes, mais antigo 0,2 s; 3 s → 248 pendentes, mais antigo 0,4 s; 4 s → 164 pendentes, mais antigo 0,3 s; 5 s → 110 pendentes, mais antigo 0,2 s; 6 s → 306 pendentes, mais antigo 0,5 s; 7 s → 104 pendentes, mais antigo 0,2 s; 8 s → 162 pendentes, mais antigo 0,5 s.
+- Repetição 2 (9 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 30 pendentes, mais antigo 0,2 s; 2 s → 158 pendentes, mais antigo 0,3 s; 3 s → 298 pendentes, mais antigo 0,5 s; 4 s → 46 pendentes, mais antigo 0,1 s; 5 s → 212 pendentes, mais antigo 0,4 s; 6 s → 162 pendentes, mais antigo 0,3 s; 7 s → 160 pendentes, mais antigo 0,4 s; 8 s → 164 pendentes, mais antigo 0,2 s.
+- Repetição 3 (10 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 32 pendentes, mais antigo 0,3 s; 2 s → 160 pendentes, mais antigo 0,3 s; 3 s → 268 pendentes, mais antigo 0,5 s; 4 s → 110 pendentes, mais antigo 0,2 s; 5 s → 134 pendentes, mais antigo 0,3 s; 6 s → 290 pendentes, mais antigo 0,5 s; 7 s → 126 pendentes, mais antigo 0,2 s; 8 s → 258 pendentes, mais antigo 0,4 s; 9 s → 0 pendentes, mais antigo 0,0 s.
 
 #### Fila
 
 | Repetição | Mensagens enviadas | Duplicatas enviadas | Entregas duplicadas vistas (`duplicate_deliveries_total`) | Mensagens na DLQ | Retentativas (informativo) | Envio (ms) | Do último envio à última aplicada (ms) |
 | --------- | ------------------ | ------------------- | --------------------------------------------------------- | ---------------- | -------------------------- | ---------- | -------------------------------------- |
-| 1         | 2000               | 200                 | 200                                                       | 0                | 0                          | 371        | 7429                                   |
-| 2         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1024       | 7377                                   |
-| 3         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1442       | 7128                                   |
+| 1         | 2000               | 200                 | 200                                                       | 0                | 0                          | 347        | 7201                                   |
+| 2         | 2000               | 200                 | 200                                                       | 0                | 0                          | 822        | 7115                                   |
+| 3         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1446       | 6967                                   |
 
 As retentativas de entrega são informativas: registradas, não conferidas. O tempo até aplicar (relógio do host: instante de `processed_at` da inbox menos o envio do lote) é sobretudo tempo em fila, porque a fila é despejada de uma vez. O tratamento por mensagem vem do histograma `queue_message_handling_seconds` e é aproximado pelas faixas.
 
 | Repetição | Mensagens com tempo | Tempo até aplicar p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Tratamento por mensagem, média (ms) | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ------------------- | -------------------------- | -------- | -------- | ----------- | ----------------------------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2000                | 3882,00                    | 7166,00  | 7397,00  | 7451,00     | 24,03                               | ≤ 25             | ≤ 50             | ≤ 50             |
-| 2         | 2000                | 4134,00                    | 7112,00  | 7373,00  | 7437,00     | 25,12                               | ≤ 25             | ≤ 50             | ≤ 100            |
-| 3         | 2000                | 4246,00                    | 6873,00  | 7129,00  | 7194,00     | 24,93                               | ≤ 25             | ≤ 50             | ≤ 100            |
+| 1         | 2000                | 3755,00                    | 6910,00  | 7166,00  | 7220,00     | 23,59                               | ≤ 25             | ≤ 50             | ≤ 50             |
+| 2         | 2000                | 3909,00                    | 6892,00  | 7109,00  | 7154,00     | 24,13                               | ≤ 25             | ≤ 50             | ≤ 100            |
+| 3         | 2000                | 4223,00                    | 6723,00  | 6964,00  | 7028,00     | 24,61                               | ≤ 25             | ≤ 50             | ≤ 100            |
 
 ### Bloco 8: carteiras distintas (distinct), 3 instâncias, 64 clientes
 
@@ -736,25 +734,25 @@ As retentativas de entrega são informativas: registradas, não conferidas. O te
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 1204          | 52,00    | 67,06    | 75,40    | 99,31       | 9631                           | 9631                 | 64            | 0,00 %       | 14,6                            | 1278                      |
-| 2         | 8,0        | 1300          | 48,37    | 61,01    | 70,98    | 96,19       | 10403                          | 10403                | 64            | 0,00 %       | 24,0                            | 1379                      |
-| 3         | 8,0        | 1234          | 49,76    | 70,07    | 83,44    | 108,91      | 9873                           | 9873                 | 64            | 0,00 %       | 23,4                            | 1332                      |
+| 1         | 8,0        | 1429          | 43,61    | 58,01    | 66,86    | 81,69       | 11430                          | 11430                | 64            | 0,00 %       | 24,0                            | 1510                      |
+| 2         | 8,0        | 1493          | 41,99    | 54,67    | 63,96    | 78,30       | 11945                          | 11945                | 64            | 0,00 %       | 25,0                            | 1566                      |
+| 3         | 8,0        | 1466          | 42,62    | 55,61    | 70,58    | 118,39      | 11727                          | 11727                | 64            | 0,00 %       | 25,6                            | 1549                      |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 1096, último 1260, mínimo 1096, máximo 1267.
-- Repetição 2 (8 segundos): primeiro segundo 1290, último 1261, mínimo 1261, máximo 1361.
-- Repetição 3 (8 segundos): primeiro segundo 1272, último 995, mínimo 995, máximo 1318.
+- Repetição 1 (8 segundos): primeiro segundo 1307, último 1467, mínimo 1307, máximo 1496.
+- Repetição 2 (8 segundos): primeiro segundo 1472, último 1531, mínimo 1463, máximo 1543.
+- Repetição 3 (8 segundos): primeiro segundo 1459, último 1482, mínimo 1362, máximo 1508.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 9631                                              | nenhum           |
-| 2         | 200 × 10403                                             | nenhum           |
-| 3         | 200 × 9873                                              | nenhum           |
+| 1         | 200 × 11430                                             | nenhum           |
+| 2         | 200 × 11945                                             | nenhum           |
+| 3         | 200 × 11727                                             | nenhum           |
 
 #### CPU durante a medição
 
@@ -762,9 +760,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
 | --------- | ------------- | --------------- | --------------- | --------------- |
-| 1         | 2000,1 / 62,5 | 120,7 / 3,8     | 116,2 / 3,6     | 116,8 / 3,6     |
-| 2         | 1966,8 / 61,5 | 110,4 / 3,4     | 110,2 / 3,4     | 110,4 / 3,4     |
-| 3         | 2152,0 / 67,2 | 104,0 / 3,3     | 103,8 / 3,2     | 100,7 / 3,1     |
+| 1         | 2058,4 / 64,3 | 121,4 / 3,8     | 131,3 / 4,1     | 121,6 / 3,8     |
+| 2         | 2051,3 / 64,1 | 111,5 / 3,5     | 109,5 / 3,4     | 111,7 / 3,5     |
+| 3         | 2095,2 / 65,5 | 107,1 / 3,3     | 107,5 / 3,4     | 107,1 / 3,3     |
 
 #### Conflitos de concorrência
 
@@ -780,9 +778,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 9576             | 3,92       | 10,88 %       | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
-| 2         | 10404            | 3,60       | 7,45 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
-| 3         | 9873             | 3,78       | 11,05 %       | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
+| 1         | 11374            | 3,21       | 5,57 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
+| 2         | 11943            | 3,01       | 5,38 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 10             | ≤ 10             |
+| 3         | 11727            | 2,93       | 4,51 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 5              | ≤ 5              | ≤ 10             |
 
 #### Outbox
 
@@ -790,33 +788,33 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
-| 1         | 19246             | 13471,00 | 28635,00 | 30472,00 | 30970,00    | 31136             | — (primeira do grupo)               | inclui o limite do emulador |
-| 2         | 20824             | 14885,00 | 35991,00 | 38575,00 | 39312,00    | 39488             | 75,4                                | inclui o limite do emulador |
-| 3         | 19750             | 14663,00 | 32510,00 | 35059,00 | 35734,00    | 35888             | 67,4                                | inclui o limite do emulador |
+| 1         | 22856             | 15335,00 | 37021,00 | 39956,00 | 40683,00    | 40869             | — (primeira do grupo)               | inclui o limite do emulador |
+| 2         | 23898             | 18198,00 | 45346,00 | 48805,00 | 49635,00    | 49847             | 64,6                                | inclui o limite do emulador |
+| 3         | 23448             | 17780,00 | 43788,00 | 47049,00 | 47886,00    | 48096             | 71,9                                | inclui o limite do emulador |
 
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 3550 para 17326 na repetição 1; pendentes de 3504 para 18828 na repetição 2; pendentes de 3636 para 18222 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 3832 para 20718 na repetição 1; pendentes de 4356 para 22462 na repetição 2; pendentes de 4502 para 22226 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 17326                                     | 7,1                                                             |
-| 2         | 18828                                     | 7,3                                                             |
-| 3         | 18222                                     | 7,4                                                             |
+| 1         | 20718                                     | 7,2                                                             |
+| 2         | 22462                                     | 7,5                                                             |
+| 3         | 22226                                     | 7,6                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 22804                 | 19246                | não comparável                     | não comparável   | não comparável   |
-| 2         | 24400                 | 20824                | não comparável                     | não comparável   | não comparável   |
-| 3         | 23500                 | 19750                | não comparável                     | não comparável   | não comparável   |
+| 1         | 26680                 | 22856                | não comparável                     | não comparável   | não comparável   |
+| 2         | 28332                 | 23898                | não comparável                     | não comparável   | não comparável   |
+| 3         | 28026                 | 23448                | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 3550 pendentes, mais antigo 1,6 s; 1 s → 4934 pendentes, mais antigo 2,2 s; 2 s → 6396 pendentes, mais antigo 2,9 s; 3 s → 8134 pendentes, mais antigo 3,6 s; 4 s → 9844 pendentes, mais antigo 4,3 s; 5 s → 11592 pendentes, mais antigo 5,0 s; 6 s → 13436 pendentes, mais antigo 5,7 s; 7 s → 15344 pendentes, mais antigo 6,4 s; 8 s → 17326 pendentes, mais antigo 7,1 s.
-- Repetição 2 (9 leituras): 0 s → 3504 pendentes, mais antigo 1,4 s; 1 s → 5256 pendentes, mais antigo 2,1 s; 2 s → 7184 pendentes, mais antigo 2,8 s; 3 s → 9050 pendentes, mais antigo 3,5 s; 4 s → 10930 pendentes, mais antigo 4,2 s; 5 s → 12832 pendentes, mais antigo 4,9 s; 6 s → 14800 pendentes, mais antigo 5,7 s; 7 s → 16808 pendentes, mais antigo 6,5 s; 8 s → 18828 pendentes, mais antigo 7,3 s.
-- Repetição 3 (9 leituras): 0 s → 3636 pendentes, mais antigo 1,4 s; 1 s → 5418 pendentes, mais antigo 2,1 s; 2 s → 7274 pendentes, mais antigo 2,9 s; 3 s → 9094 pendentes, mais antigo 3,6 s; 4 s → 10994 pendentes, mais antigo 4,3 s; 5 s → 12920 pendentes, mais antigo 5,0 s; 6 s → 14918 pendentes, mais antigo 5,8 s; 7 s → 16652 pendentes, mais antigo 6,6 s; 8 s → 18222 pendentes, mais antigo 7,4 s.
+- Repetição 1 (9 leituras): 0 s → 3832 pendentes, mais antigo 1,6 s; 1 s → 5506 pendentes, mais antigo 2,2 s; 2 s → 7458 pendentes, mais antigo 2,8 s; 3 s → 9474 pendentes, mais antigo 3,5 s; 4 s → 11572 pendentes, mais antigo 4,2 s; 5 s → 13778 pendentes, mais antigo 4,9 s; 6 s → 16048 pendentes, mais antigo 5,7 s; 7 s → 18366 pendentes, mais antigo 6,4 s; 8 s → 20718 pendentes, mais antigo 7,2 s.
+- Repetição 2 (9 leituras): 0 s → 4356 pendentes, mais antigo 1,5 s; 1 s → 6452 pendentes, mais antigo 2,2 s; 2 s → 8550 pendentes, mais antigo 2,9 s; 3 s → 10736 pendentes, mais antigo 3,7 s; 4 s → 12924 pendentes, mais antigo 4,4 s; 5 s → 15148 pendentes, mais antigo 5,2 s; 6 s → 17572 pendentes, mais antigo 5,9 s; 7 s → 19952 pendentes, mais antigo 6,7 s; 8 s → 22462 pendentes, mais antigo 7,5 s.
+- Repetição 3 (9 leituras): 0 s → 4502 pendentes, mais antigo 1,6 s; 1 s → 6538 pendentes, mais antigo 2,3 s; 2 s → 8546 pendentes, mais antigo 3,0 s; 3 s → 10694 pendentes, mais antigo 3,8 s; 4 s → 12936 pendentes, mais antigo 4,5 s; 5 s → 15150 pendentes, mais antigo 5,2 s; 6 s → 17458 pendentes, mais antigo 6,0 s; 7 s → 19846 pendentes, mais antigo 6,8 s; 8 s → 22226 pendentes, mais antigo 7,6 s.
 
 ### Bloco 9: carteira quente (hot), 3 instâncias, 64 clientes
 
@@ -824,25 +822,25 @@ Série dos gauges (uma leitura por segundo de janela):
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 110           | 623,50   | 732,73   | 768,95   | 802,94      | 883                            | 883                  | 64            | 0,00 %       | 1,9                             | 138                       |
-| 2         | 8,0        | 113           | 609,51   | 714,37   | 751,44   | 852,17      | 902                            | 902                  | 64            | 0,00 %       | 4,9                             | 138                       |
-| 3         | 8,0        | 111           | 615,46   | 740,68   | 780,17   | 853,73      | 886                            | 886                  | 64            | 0,00 %       | 2,0                             | 134                       |
+| 1         | 8,0        | 116           | 548,77   | 603,48   | 617,13   | 626,34      | 926                            | 926                  | 64            | 0,00 %       | 2,7                             | 295                       |
+| 2         | 8,0        | 116           | 548,45   | 608,30   | 632,89   | 643,16      | 924                            | 924                  | 64            | 0,00 %       | 1,4                             | 281                       |
+| 3         | 8,0        | 116           | 540,70   | 612,90   | 637,52   | 643,97      | 927                            | 927                  | 64            | 0,00 %       | 3,3                             | 279                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 106, último 116, mínimo 101, máximo 116.
-- Repetição 2 (8 segundos): primeiro segundo 111, último 115, mínimo 109, máximo 116.
-- Repetição 3 (8 segundos): primeiro segundo 114, último 111, mínimo 102, máximo 115.
+- Repetição 1 (8 segundos): primeiro segundo 113, último 115, mínimo 113, máximo 118.
+- Repetição 2 (8 segundos): primeiro segundo 113, último 116, mínimo 113, máximo 117.
+- Repetição 3 (8 segundos): primeiro segundo 113, último 116, mínimo 113, máximo 120.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 883                                               | nenhum           |
-| 2         | 200 × 902                                               | nenhum           |
-| 3         | 200 × 886                                               | nenhum           |
+| 1         | 200 × 926                                               | nenhum           |
+| 2         | 200 × 924                                               | nenhum           |
+| 3         | 200 × 927                                               | nenhum           |
 
 #### CPU durante a medição
 
@@ -850,9 +848,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host         | load-instance-2 | load-instance-3 | load-instance-4 |
 | --------- | ------------ | --------------- | --------------- | --------------- |
-| 1         | 645,9 / 20,2 | 14,4 / 0,5      | 13,3 / 0,4      | 16,4 / 0,5      |
-| 2         | 607,8 / 19,0 | 16,6 / 0,5      | 18,6 / 0,6      | 17,6 / 0,5      |
-| 3         | 561,5 / 17,5 | 14,5 / 0,5      | 14,8 / 0,5      | 17,8 / 0,6      |
+| 1         | 500,3 / 15,6 | 19,1 / 0,6      | 18,9 / 0,6      | 18,7 / 0,6      |
+| 2         | 496,7 / 15,5 | 20,9 / 0,7      | 20,7 / 0,6      | 17,8 / 0,6      |
+| 3         | 488,6 / 15,3 | 18,0 / 0,6      | 14,5 / 0,5      | 20,5 / 0,6      |
 
 #### Conflitos de concorrência
 
@@ -868,11 +866,11 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 944              | 532,15     | 100,00 %      | 92,16 %        | 84,00 %         | 0,00 %           | ≤ 1000           | ≤ 1000           | ≤ 1000           |
-| 2         | 963              | 520,26     | 100,00 %      | 91,90 %        | 85,25 %         | 0,00 %           | ≤ 1000           | ≤ 1000           | ≤ 1000           |
-| 3         | 947              | 529,02     | 100,00 %      | 92,29 %        | 85,01 %         | 0,00 %           | ≤ 1000           | ≤ 1000           | ≤ 1000           |
+| 1         | 1963             | 268,54     | 100,00 %      | 99,69 %        | 2,14 %          | 0,00 %           | ≤ 250            | ≤ 500            | ≤ 1000           |
+| 2         | 1961             | 268,85     | 100,00 %      | 99,49 %        | 2,60 %          | 0,00 %           | ≤ 250            | ≤ 500            | ≤ 1000           |
+| 3         | 1965             | 268,26     | 100,00 %      | 99,85 %        | 3,87 %          | 0,00 %           | ≤ 250            | ≤ 500            | ≤ 1000           |
 
-Linha de base, sem disputa por construção (bloco 8, `distinct` com 3 instâncias e 64 clientes): repetição 1: média 3,92 ms, p99 ≤ 10 ms; repetição 2: média 3,60 ms, p99 ≤ 10 ms; repetição 3: média 3,78 ms, p99 ≤ 10 ms. O que passa disso é disputa pela trava.
+Linha de base, sem disputa por construção (bloco 8, `distinct` com 3 instâncias e 64 clientes): repetição 1: média 3,21 ms, p99 ≤ 10 ms; repetição 2: média 3,01 ms, p99 ≤ 10 ms; repetição 3: média 2,93 ms, p99 ≤ 10 ms. O que passa disso é disputa pela trava.
 
 Neste bloco todos os clientes disputam uma carteira. Parte da espera de um pedido é pela conexão do pool, que nenhuma métrica separa: a latência do cliente soma as duas esperas, e `wallet_lock_wait_seconds` enxerga só a da trava.
 
@@ -882,31 +880,31 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 1766              | 201,00   | 470,00   | 496,00   | 520,00      | 623               | 62,6                                | —          |
-| 2         | 1804              | 162,00   | 453,00   | 497,00   | 516,00      | 630               | 13,2                                | —          |
-| 3         | 1772              | 194,00   | 462,00   | 506,00   | 525,00      | 658               | 17,8                                | —          |
+| 1         | 1852              | 256,00   | 486,00   | 505,00   | 512,00      | 1021              | 72,9                                | —          |
+| 2         | 1848              | 256,00   | 488,00   | 510,00   | 518,00      | 972               | 13,1                                | —          |
+| 3         | 1854              | 257,00   | 487,00   | 507,00   | 515,00      | 1033              | 13,5                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 80                                        | 0,4                                                             |
-| 2         | 50                                        | 0,2                                                             |
-| 3         | 106                                       | 0,5                                                             |
+| 1         | 102                                       | 0,4                                                             |
+| 2         | 112                                       | 0,5                                                             |
+| 3         | 120                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 1952                  | 1766                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 1940                  | 1804                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 1898                  | 1772                 | não comparável                     | não comparável   | não comparável   |
+| 1         | 2034                  | 1852                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 2040                  | 1848                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 2032                  | 1854                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 58 pendentes, mais antigo 0,3 s; 1 s → 14 pendentes, mais antigo 0,1 s; 2 s → 58 pendentes, mais antigo 0,3 s; 3 s → 76 pendentes, mais antigo 0,3 s; 4 s → 80 pendentes, mais antigo 0,4 s; 5 s → 2 pendentes, mais antigo 0,0 s; 6 s → 12 pendentes, mais antigo 0,1 s; 7 s → 32 pendentes, mais antigo 0,1 s; 8 s → 44 pendentes, mais antigo 0,2 s.
-- Repetição 2 (9 leituras): 0 s → 8 pendentes, mais antigo 0,0 s; 1 s → 22 pendentes, mais antigo 0,1 s; 2 s → 36 pendentes, mais antigo 0,2 s; 3 s → 50 pendentes, mais antigo 0,2 s; 4 s → 4 pendentes, mais antigo 0,0 s; 5 s → 10 pendentes, mais antigo 0,0 s; 6 s → 32 pendentes, mais antigo 0,1 s; 7 s → 24 pendentes, mais antigo 0,1 s; 8 s → 8 pendentes, mais antigo 0,0 s.
-- Repetição 3 (9 leituras): 0 s → 4 pendentes, mais antigo 0,0 s; 1 s → 96 pendentes, mais antigo 0,4 s; 2 s → 106 pendentes, mais antigo 0,5 s; 3 s → 56 pendentes, mais antigo 0,3 s; 4 s → 18 pendentes, mais antigo 0,1 s; 5 s → 28 pendentes, mais antigo 0,2 s; 6 s → 42 pendentes, mais antigo 0,2 s; 7 s → 52 pendentes, mais antigo 0,2 s; 8 s → 38 pendentes, mais antigo 0,2 s.
+- Repetição 1 (9 leituras): 0 s → 54 pendentes, mais antigo 0,2 s; 1 s → 38 pendentes, mais antigo 0,2 s; 2 s → 16 pendentes, mais antigo 0,1 s; 3 s → 46 pendentes, mais antigo 0,2 s; 4 s → 102 pendentes, mais antigo 0,4 s; 5 s → 84 pendentes, mais antigo 0,4 s; 6 s → 64 pendentes, mais antigo 0,3 s; 7 s → 40 pendentes, mais antigo 0,2 s; 8 s → 20 pendentes, mais antigo 0,1 s.
+- Repetição 2 (9 leituras): 0 s → 64 pendentes, mais antigo 0,3 s; 1 s → 42 pendentes, mais antigo 0,2 s; 2 s → 22 pendentes, mais antigo 0,1 s; 3 s → 4 pendentes, mais antigo 0,0 s; 4 s → 112 pendentes, mais antigo 0,5 s; 5 s → 92 pendentes, mais antigo 0,4 s; 6 s → 70 pendentes, mais antigo 0,3 s; 7 s → 44 pendentes, mais antigo 0,2 s; 8 s → 22 pendentes, mais antigo 0,1 s.
+- Repetição 3 (9 leituras): 0 s → 50 pendentes, mais antigo 0,2 s; 1 s → 30 pendentes, mais antigo 0,1 s; 2 s → 12 pendentes, mais antigo 0,1 s; 3 s → 120 pendentes, mais antigo 0,5 s; 4 s → 102 pendentes, mais antigo 0,4 s; 5 s → 80 pendentes, mais antigo 0,3 s; 6 s → 58 pendentes, mais antigo 0,2 s; 7 s → 38 pendentes, mais antigo 0,2 s; 8 s → 12 pendentes, mais antigo 0,1 s.
 
 ### Bloco 10: carteiras frias ao lado de uma quente (hot-cold), 3 instâncias, 4 clientes
 
@@ -914,131 +912,25 @@ Série dos gauges (uma leitura por segundo de janela):
 
 | Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
 | --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 320           | 12,16    | 15,11    | 17,62    | 27,28       | 2558                           | 2558                 | 4             | 0,00 %       | 4,1                             | 385                       |
-| 2         | 8,0        | 311           | 12,44    | 15,72    | 19,45    | 31,76       | 2486                           | 2486                 | 4             | 0,00 %       | 8,6                             | 360                       |
-| 3         | 8,0        | 314           | 12,31    | 15,42    | 18,98    | 35,89       | 2510                           | 2510                 | 4             | 0,00 %       | 6,7                             | 391                       |
+| 1         | 8,0        | 326           | 11,80    | 14,86    | 20,20    | 31,20       | 2605                           | 2605                 | 4             | 0,00 %       | 5,5                             | 423                       |
+| 2         | 8,0        | 325           | 11,90    | 14,88    | 18,08    | 36,13       | 2598                           | 2598                 | 4             | 0,00 %       | 6,8                             | 393                       |
+| 3         | 8,0        | 326           | 11,88    | 14,76    | 19,07    | 31,75       | 2611                           | 2611                 | 4             | 0,00 %       | 6,0                             | 385                       |
 
 #### Vazão por segundo da janela
 
 Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
 
-- Repetição 1 (8 segundos): primeiro segundo 319, último 316, mínimo 313, máximo 326.
-- Repetição 2 (8 segundos): primeiro segundo 312, último 315, mínimo 272, máximo 325.
-- Repetição 3 (8 segundos): primeiro segundo 311, último 311, mínimo 311, máximo 323.
+- Repetição 1 (8 segundos): primeiro segundo 328, último 308, mínimo 308, máximo 340.
+- Repetição 2 (8 segundos): primeiro segundo 333, último 331, mínimo 289, máximo 337.
+- Repetição 3 (8 segundos): primeiro segundo 331, último 327, mínimo 309, máximo 343.
 
 #### Erros por status e código
 
 | Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
 | --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 2558                                              | nenhum           |
-| 2         | 200 × 2486                                              | nenhum           |
-| 3         | 200 × 2510                                              | nenhum           |
-
-#### CPU durante a medição
-
-Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
-
-| Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
-| --------- | ------------- | --------------- | --------------- | --------------- |
-| 1         | 857,4 / 26,8  | 51,4 / 1,6      | 32,7 / 1,0      | 36,8 / 1,1      |
-| 2         | 1022,0 / 31,9 | 48,6 / 1,5      | 34,0 / 1,1      | 33,2 / 1,0      |
-| 3         | 901,7 / 28,2  | 49,4 / 1,5      | 30,8 / 1,0      | 32,1 / 1,0      |
-
-#### Conflitos de concorrência
-
-Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
-
-| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
-| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
-| 1         | 0                       | nenhuma                                   | 0                           |
-| 2         | 0                       | nenhuma                                   | 0                           |
-| 3         | 0                       | nenhuma                                   | 0                           |
-
-Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
-
-| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2556             | 0,95       | 0,12 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-| 2         | 2483             | 0,97       | 0,12 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-| 3         | 2507             | 0,96       | 0,12 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
-
-#### Outbox
-
-Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
-
-| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
-| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
-| 1         | 5116              | 289,00   | 492,00   | 510,00   | 528,00      | 362               | 12,4                                | inclui o limite do emulador |
-| 2         | 4968              | 279,00   | 496,00   | 515,00   | 531,00      | 369               | 21,8                                | —                           |
-| 3         | 5024              | 279,00   | 491,00   | 512,00   | 526,00      | 260               | 26,3                                | inclui o limite do emulador |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 76 para 302 na repetição 1. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
-
-Gauges lidos a cada 1 s (o máximo é o das leituras):
-
-| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
-| --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 302                                       | 0,5                                                             |
-| 2         | 228                                       | 0,4                                                             |
-| 3         | 270                                       | 0,4                                                             |
-
-Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
-
-| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 5140                  | 5116                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 4972                  | 4968                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 5054                  | 5024                 | não comparável                     | não comparável   | não comparável   |
-
-Série dos gauges (uma leitura por segundo de janela):
-
-- Repetição 1 (9 leituras): 0 s → 76 pendentes, mais antigo 0,1 s; 1 s → 220 pendentes, mais antigo 0,3 s; 2 s → 8 pendentes, mais antigo 0,0 s; 3 s → 204 pendentes, mais antigo 0,3 s; 4 s → 240 pendentes, mais antigo 0,4 s; 5 s → 42 pendentes, mais antigo 0,1 s; 6 s → 172 pendentes, mais antigo 0,3 s; 7 s → 284 pendentes, mais antigo 0,5 s; 8 s → 302 pendentes, mais antigo 0,5 s.
-- Repetição 2 (9 leituras): 0 s → 40 pendentes, mais antigo 0,1 s; 1 s → 228 pendentes, mais antigo 0,4 s; 2 s → 16 pendentes, mais antigo 0,0 s; 3 s → 210 pendentes, mais antigo 0,3 s; 4 s → 178 pendentes, mais antigo 0,3 s; 5 s → 74 pendentes, mais antigo 0,1 s; 6 s → 200 pendentes, mais antigo 0,3 s; 7 s → 162 pendentes, mais antigo 0,3 s; 8 s → 226 pendentes, mais antigo 0,4 s.
-- Repetição 3 (9 leituras): 0 s → 28 pendentes, mais antigo 0,1 s; 1 s → 270 pendentes, mais antigo 0,4 s; 2 s → 60 pendentes, mais antigo 0,1 s; 3 s → 270 pendentes, mais antigo 0,4 s; 4 s → 84 pendentes, mais antigo 0,2 s; 5 s → 110 pendentes, mais antigo 0,2 s; 6 s → 254 pendentes, mais antigo 0,4 s; 7 s → 256 pendentes, mais antigo 0,4 s; 8 s → 232 pendentes, mais antigo 0,4 s.
-
-### Bloco 11: carteiras frias ao lado de uma quente (hot-cold), 3 instâncias, 64 clientes
-
-#### Repetições (clientes das carteiras frias)
-
-| Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 95            | 33,80    | 101,72   | 244,64   | 315,31      | 759                            | 759                  | 4             | 0,00 %       | 5,3                             | 251                       |
-| 2         | 8,0        | 105           | 32,25    | 89,63    | 178,61   | 289,55      | 836                            | 836                  | 4             | 0,00 %       | 5,9                             | 266                       |
-| 3         | 8,0        | 105           | 33,08    | 83,84    | 145,43   | 191,09      | 842                            | 842                  | 4             | 0,00 %       | 4,7                             | 282                       |
-
-#### Vazão por segundo da janela
-
-Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
-
-- Repetição 1 (8 segundos): primeiro segundo 83, último 98, mínimo 83, máximo 104.
-- Repetição 2 (8 segundos): primeiro segundo 103, último 104, mínimo 93, máximo 113.
-- Repetição 3 (8 segundos): primeiro segundo 104, último 104, mínimo 98, máximo 114.
-
-#### Erros por status e código (clientes das carteiras frias)
-
-| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
-| --------- | ------------------------------------------------------- | ---------------- |
-| 1         | 200 × 759                                               | nenhum           |
-| 2         | 200 × 836                                               | nenhum           |
-| 3         | 200 × 842                                               | nenhum           |
-
-#### Carteiras frias com e sem a carteira quente
-
-Mediana das repetições e, entre parênteses, o mínimo e o máximo. A linha de base são os mesmos clientes das frias, nas mesmas instâncias, sem a carteira quente. Num laço fechado a vazão das frias é o número de clientes delas ÷ a latência: ela cai porque cada pedido demora mais.
-
-| Clientes                                     | Bloco | Número de clientes | Vazão (req/s) | p50 (ms)            | p95 (ms)                  | p99 (ms)                  | Taxa de erro (%) | 503 (total) |
-| -------------------------------------------- | ----- | ------------------ | ------------- | ------------------- | ------------------------- | ------------------------- | ---------------- | ----------- |
-| frias, sem a carteira quente (linha de base) | 10    | 4                  | 314 (311–320) | 12,31 (12,16–12,44) | 15,42 (15,11–15,72)       | 18,98 (17,62–19,45)       | 0,00 (0,00–0,00) | 0           |
-| frias, com a carteira quente                 | 11    | 4                  | 105 (95–105)  | 33,08 (32,25–33,80) | 89,63 (83,84–101,72)      | 178,61 (145,43–244,64)    | 0,00 (0,00–0,00) | 0           |
-| carteira quente                              | 11    | 60                 | 115 (109–116) | 57,34 (54,30–61,06) | 1820,38 (1612,43–1884,11) | 1996,69 (1858,18–2091,24) | 0,00 (0,00–0,00) | 0           |
-
-#### Clientes da carteira quente (60)
-
-| Repetição | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | Respostas por status HTTP | Erros por código |
-| --------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------- | ---------------- |
-| 1         | 109           | 57,34    | 1820,38  | 1996,69  | 2223,09     | 868                            | 868                  | 60            | 0,00 %       | 200 × 868                 | nenhum           |
-| 2         | 115           | 54,30    | 1884,11  | 2091,24  | 2321,18     | 920                            | 920                  | 60            | 0,00 %       | 200 × 920                 | nenhum           |
-| 3         | 116           | 61,06    | 1612,43  | 1858,18  | 2384,01     | 928                            | 928                  | 60            | 0,00 %       | 200 × 928                 | nenhum           |
+| 1         | 200 × 2605                                              | nenhum           |
+| 2         | 200 × 2598                                              | nenhum           |
+| 3         | 200 × 2611                                              | nenhum           |
 
 #### CPU durante a medição
 
@@ -1046,9 +938,9 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host         | load-instance-2 | load-instance-3 | load-instance-4 |
 | --------- | ------------ | --------------- | --------------- | --------------- |
-| 1         | 661,3 / 20,7 | 28,9 / 0,9      | 24,5 / 0,8      | 21,7 / 0,7      |
-| 2         | 735,6 / 23,0 | 27,4 / 0,9      | 23,3 / 0,7      | 23,9 / 0,7      |
-| 3         | 653,4 / 20,4 | 28,7 / 0,9      | 24,8 / 0,8      | 22,3 / 0,7      |
+| 1         | 767,3 / 24,0 | 50,0 / 1,6      | 32,9 / 1,0      | 27,8 / 0,9      |
+| 2         | 893,4 / 27,9 | 50,7 / 1,6      | 32,8 / 1,0      | 33,0 / 1,0      |
+| 3         | 791,8 / 24,7 | 47,5 / 1,5      | 32,2 / 1,0      | 28,1 / 0,9      |
 
 #### Conflitos de concorrência
 
@@ -1064,99 +956,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 1687             | 311,17     | 54,77 %       | 25,84 %        | 19,62 %         | 0,00 %           | ≤ 25             | ≤ 2500           | ≤ 2500           |
-| 2         | 1814             | 281,82     | 53,53 %       | 24,26 %        | 18,80 %         | 0,00 %           | ≤ 25             | ≤ 2500           | ≤ 2500           |
-| 3         | 1829             | 282,71     | 53,69 %       | 26,46 %        | 20,89 %         | 0,00 %           | ≤ 25             | ≤ 2500           | ≤ 2500           |
-
-Neste bloco as falhas transitórias por motivo e a espera de trava somam as carteiras frias e a quente: as métricas são por instância, não por carteira. Uma carteira fria nunca tem dois pedidos em voo, então um 503 de uma fria não vem de espera pela trava dela: vem do pool (`POOL_EXHAUSTED`) ou do banco. A espera por uma conexão do pool não aparece em nenhuma métrica: está só na latência do cliente.
-
-#### Outbox
-
-Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
-
-| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
-| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 3252              | 206,00   | 487,00   | 522,00   | 541,00      | 584               | 20,7                                | —          |
-| 2         | 3514              | 174,00   | 416,00   | 485,00   | 505,00      | 719               | 15,9                                | —          |
-| 3         | 3540              | 207,00   | 477,00   | 500,00   | 520,00      | 717               | 22,8                                | —          |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 26 para 160 na repetição 2. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
-
-Gauges lidos a cada 1 s (o máximo é o das leituras):
-
-| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
-| --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 208                                       | 0,5                                                             |
-| 2         | 160                                       | 0,4                                                             |
-| 3         | 228                                       | 0,5                                                             |
-
-Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
-
-| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 3408                  | 3252                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 3654                  | 3514                 | não comparável                     | não comparável   | não comparável   |
-| 3         | 3870                  | 3540                 | não comparável                     | não comparável   | não comparável   |
-
-Série dos gauges (uma leitura por segundo de janela):
-
-- Repetição 1 (9 leituras): 0 s → 30 pendentes, mais antigo 0,1 s; 1 s → 114 pendentes, mais antigo 0,3 s; 2 s → 88 pendentes, mais antigo 0,2 s; 3 s → 120 pendentes, mais antigo 0,3 s; 4 s → 82 pendentes, mais antigo 0,2 s; 5 s → 172 pendentes, mais antigo 0,4 s; 6 s → 208 pendentes, mais antigo 0,5 s; 7 s → 18 pendentes, mais antigo 0,0 s; 8 s → 22 pendentes, mais antigo 0,1 s.
-- Repetição 2 (9 leituras): 0 s → 26 pendentes, mais antigo 0,1 s; 1 s → 36 pendentes, mais antigo 0,1 s; 2 s → 46 pendentes, mais antigo 0,1 s; 3 s → 82 pendentes, mais antigo 0,2 s; 4 s → 30 pendentes, mais antigo 0,1 s; 5 s → 146 pendentes, mais antigo 0,3 s; 6 s → 150 pendentes, mais antigo 0,3 s; 7 s → 142 pendentes, mais antigo 0,3 s; 8 s → 160 pendentes, mais antigo 0,4 s.
-- Repetição 3 (9 leituras): 0 s → 222 pendentes, mais antigo 0,5 s; 1 s → 106 pendentes, mais antigo 0,2 s; 2 s → 228 pendentes, mais antigo 0,5 s; 3 s → 190 pendentes, mais antigo 0,4 s; 4 s → 36 pendentes, mais antigo 0,1 s; 5 s → 78 pendentes, mais antigo 0,2 s; 6 s → 58 pendentes, mais antigo 0,1 s; 7 s → 38 pendentes, mais antigo 0,1 s; 8 s → 128 pendentes, mais antigo 0,3 s.
-
-### Bloco 12: mistura com replays, conflitos e reversão (mixed), 3 instâncias, 64 clientes
-
-#### Repetições
-
-| Repetição | Janela (s) | Vazão (operações/s; um par disputado conta como uma operação) | Pedidos HTTP/s | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ---------- | ------------------------------------------------------------- | -------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
-| 1         | 8,0        | 1305                                                          | 1340           | 35,83    | 141,97   | 260,17   | 537,34      | 10438                          | 10438                | 64            | 0,00 %       | 23,8                            | 1479                      |
-| 2         | 8,0        | 1327                                                          | 1363           | 34,68    | 143,35   | 253,74   | 475,83      | 10617                          | 10617                | 64            | 0,00 %       | 26,4                            | 1516                      |
-| 3         | 8,0        | 1257                                                          | 1290           | 36,02    | 158,37   | 255,11   | 435,54      | 10055                          | 10055                | 64            | 0,00 %       | 26,9                            | 1415                      |
-
-#### Vazão por segundo da janela
-
-Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
-
-- Repetição 1 (8 segundos): primeiro segundo 1306, último 1308, mínimo 1263, máximo 1366.
-- Repetição 2 (8 segundos): primeiro segundo 1381, último 1336, mínimo 1278, máximo 1381.
-- Repetição 3 (8 segundos): primeiro segundo 1236, último 1283, mínimo 1178, máximo 1324.
-
-#### Erros por status e código
-
-| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código                                                                             |
-| --------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| 1         | 200 × 7819; 409 × 1060; 422 × 1559                      | IDEMPOTENCY_KEY_CONFLICT × 1060; INSUFFICIENT_FUNDS × 1209; REFERENCE_ALREADY_REVERSED × 350 |
-| 2         | 200 × 7931; 409 × 1057; 422 × 1629                      | IDEMPOTENCY_KEY_CONFLICT × 1057; INSUFFICIENT_FUNDS × 1259; REFERENCE_ALREADY_REVERSED × 370 |
-| 3         | 200 × 7542; 409 × 1005; 422 × 1508                      | IDEMPOTENCY_KEY_CONFLICT × 1005; INSUFFICIENT_FUNDS × 1172; REFERENCE_ALREADY_REVERSED × 336 |
-
-#### CPU durante a medição
-
-Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
-
-| Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
-| --------- | ------------- | --------------- | --------------- | --------------- |
-| 1         | 1736,6 / 54,3 | 97,2 / 3,0      | 93,3 / 2,9      | 97,8 / 3,1      |
-| 2         | 1656,7 / 51,8 | 97,9 / 3,1      | 95,9 / 3,0      | 94,4 / 2,9      |
-| 3         | 1744,3 / 54,5 | 94,9 / 3,0      | 91,9 / 2,9      | 92,9 / 2,9      |
-
-#### Conflitos de concorrência
-
-Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
-
-| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
-| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
-| 1         | 0                       | nenhuma                                   | 0                           |
-| 2         | 0                       | nenhuma                                   | 0                           |
-| 3         | 0                       | nenhuma                                   | 0                           |
-
-Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
-
-| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
-| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 7592             | 39,94      | 81,03 %       | 24,80 %        | 0,03 %          | 0,00 %           | ≤ 25             | ≤ 250            | ≤ 500            |
-| 2         | 7749             | 39,23      | 80,07 %       | 23,77 %        | 0,00 %          | 0,00 %           | ≤ 25             | ≤ 250            | ≤ 500            |
-| 3         | 7322             | 41,66      | 79,96 %       | 25,73 %        | 0,00 %          | 0,00 %           | ≤ 25             | ≤ 250            | ≤ 250            |
+| 1         | 2604             | 0,91       | 0,08 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
+| 2         | 2596             | 0,91       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
+| 3         | 2609             | 0,91       | 0,00 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 1              | ≤ 2,5            | ≤ 2,5            |
 
 #### Outbox
 
@@ -1164,43 +966,77 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
-| 1         | 13865             | 4643,00  | 10110,00 | 10745,00 | 10883,00    | 11033             | 18,8                                | inclui o limite do emulador |
-| 2         | 14085             | 4851,00  | 9908,00  | 10530,00 | 10690,00    | 10881             | 41,6                                | inclui o limite do emulador |
-| 3         | 13382             | 4608,00  | 9504,00  | 10071,00 | 10250,00    | 10436             | 42,9                                | inclui o limite do emulador |
+| 1         | 5212              | 280,00   | 492,00   | 514,00   | 530,00      | 438               | 12,6                                | inclui o limite do emulador |
+| 2         | 5190              | 288,00   | 493,00   | 513,00   | 526,00      | 309               | 23,0                                | inclui o limite do emulador |
+| 3         | 5222              | 281,00   | 492,00   | 512,00   | 521,00      | 245               | 21,4                                | inclui o limite do emulador |
 
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 538 para 7545 na repetição 1; pendentes de 1043 para 7879 na repetição 2; pendentes de 983 para 7312 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 44 para 344 na repetição 2. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 7545                                      | 4,4                                                             |
-| 2         | 7879                                      | 4,5                                                             |
-| 3         | 7312                                      | 4,3                                                             |
+| 1         | 292                                       | 0,4                                                             |
+| 2         | 344                                       | 0,5                                                             |
+| 3         | 356                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
-| 1         | 14460                 | 13865                | não comparável                     | não comparável   | não comparável   |
-| 2         | 15219                 | 14085                | não comparável                     | não comparável   | não comparável   |
-| 3         | 14451                 | 13382                | não comparável                     | não comparável   | não comparável   |
+| 1         | 5338                  | 5212                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 5246                  | 5190                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 5294                  | 5222                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo de janela):
 
-- Repetição 1 (9 leituras): 0 s → 538 pendentes, mais antigo 0,3 s; 1 s → 1018 pendentes, mais antigo 0,6 s; 2 s → 1711 pendentes, mais antigo 1,0 s; 3 s → 2533 pendentes, mais antigo 1,4 s; 4 s → 3411 pendentes, mais antigo 2,0 s; 5 s → 4362 pendentes, mais antigo 2,5 s; 6 s → 5341 pendentes, mais antigo 3,1 s; 7 s → 6419 pendentes, mais antigo 3,7 s; 8 s → 7545 pendentes, mais antigo 4,4 s.
-- Repetição 2 (9 leituras): 0 s → 1043 pendentes, mais antigo 0,6 s; 1 s → 1545 pendentes, mais antigo 0,9 s; 2 s → 2179 pendentes, mais antigo 1,2 s; 3 s → 2877 pendentes, mais antigo 1,7 s; 4 s → 3706 pendentes, mais antigo 2,1 s; 5 s → 4638 pendentes, mais antigo 2,7 s; 6 s → 5660 pendentes, mais antigo 3,2 s; 7 s → 6728 pendentes, mais antigo 3,9 s; 8 s → 7879 pendentes, mais antigo 4,5 s.
-- Repetição 3 (9 leituras): 0 s → 983 pendentes, mais antigo 0,7 s; 1 s → 1378 pendentes, mais antigo 0,9 s; 2 s → 1887 pendentes, mais antigo 1,2 s; 3 s → 2487 pendentes, mais antigo 1,5 s; 4 s → 3335 pendentes, mais antigo 2,0 s; 5 s → 4181 pendentes, mais antigo 2,5 s; 6 s → 5187 pendentes, mais antigo 3,1 s; 7 s → 6202 pendentes, mais antigo 3,7 s; 8 s → 7312 pendentes, mais antigo 4,3 s.
+- Repetição 1 (9 leituras): 0 s → 180 pendentes, mais antigo 0,3 s; 1 s → 190 pendentes, mais antigo 0,3 s; 2 s → 86 pendentes, mais antigo 0,1 s; 3 s → 166 pendentes, mais antigo 0,3 s; 4 s → 292 pendentes, mais antigo 0,4 s; 5 s → 48 pendentes, mais antigo 0,1 s; 6 s → 142 pendentes, mais antigo 0,2 s; 7 s → 216 pendentes, mais antigo 0,3 s; 8 s → 108 pendentes, mais antigo 0,2 s.
+- Repetição 2 (9 leituras): 0 s → 44 pendentes, mais antigo 0,1 s; 1 s → 296 pendentes, mais antigo 0,4 s; 2 s → 72 pendentes, mais antigo 0,1 s; 3 s → 282 pendentes, mais antigo 0,4 s; 4 s → 156 pendentes, mais antigo 0,2 s; 5 s → 94 pendentes, mais antigo 0,1 s; 6 s → 196 pendentes, mais antigo 0,3 s; 7 s → 264 pendentes, mais antigo 0,4 s; 8 s → 344 pendentes, mais antigo 0,5 s.
+- Repetição 3 (9 leituras): 0 s → 64 pendentes, mais antigo 0,1 s; 1 s → 308 pendentes, mais antigo 0,5 s; 2 s → 90 pendentes, mais antigo 0,1 s; 3 s → 314 pendentes, mais antigo 0,5 s; 4 s → 20 pendentes, mais antigo 0,0 s; 5 s → 176 pendentes, mais antigo 0,3 s; 6 s → 356 pendentes, mais antigo 0,5 s; 7 s → 204 pendentes, mais antigo 0,3 s; 8 s → 170 pendentes, mais antigo 0,3 s.
 
-### Bloco 13: entrada pela fila (queue), 3 instâncias
+### Bloco 11: carteiras frias ao lado de uma quente (hot-cold), 3 instâncias, 64 clientes
 
-#### Repetições
+#### Repetições (clientes das carteiras frias)
 
-| Repetição | Duração (s) | Vazão (msg/s) | Fração não aplicada | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
-| --------- | ----------- | ------------- | ------------------- | ------------------------------- | ------------------------- |
-| 1         | 3,7         | 538           | 0,00 %              | 8,3                             | 556                       |
-| 2         | 4,4         | 451           | 0,00 %              | 4,9                             | 538                       |
-| 3         | 5,1         | 394           | 0,00 %              | 9,4                             | 464                       |
+| Repetição | Janela (s) | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ---------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
+| 1         | 8,0        | 313           | 12,42    | 15,54    | 19,74    | 31,91       | 2503                           | 2503                 | 4             | 0,00 %       | 8,0                             | 624                       |
+| 2         | 8,0        | 304           | 12,74    | 16,16    | 20,20    | 34,20       | 2432                           | 2432                 | 4             | 0,00 %       | 9,0                             | 627                       |
+| 3         | 8,0        | 308           | 12,67    | 15,65    | 18,71    | 31,14       | 2464                           | 2464                 | 4             | 0,00 %       | 8,2                             | 637                       |
+
+#### Vazão por segundo da janela
+
+Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
+
+- Repetição 1 (8 segundos): primeiro segundo 317, último 316, mínimo 306, máximo 319.
+- Repetição 2 (8 segundos): primeiro segundo 311, último 307, mínimo 275, máximo 316.
+- Repetição 3 (8 segundos): primeiro segundo 308, último 303, mínimo 303, máximo 316.
+
+#### Erros por status e código (clientes das carteiras frias)
+
+| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código |
+| --------- | ------------------------------------------------------- | ---------------- |
+| 1         | 200 × 2503                                              | nenhum           |
+| 2         | 200 × 2432                                              | nenhum           |
+| 3         | 200 × 2464                                              | nenhum           |
+
+#### Carteiras frias com e sem a carteira quente
+
+Mediana das repetições e, entre parênteses, o mínimo e o máximo. A linha de base são os mesmos clientes das frias, nas mesmas instâncias, sem a carteira quente. Num laço fechado a vazão das frias é o número de clientes delas ÷ a latência: ela cai porque cada pedido demora mais.
+
+| Clientes                                     | Bloco | Número de clientes | Vazão (req/s) | p50 (ms)               | p95 (ms)               | p99 (ms)               | Taxa de erro (%) | 503 (total) |
+| -------------------------------------------- | ----- | ------------------ | ------------- | ---------------------- | ---------------------- | ---------------------- | ---------------- | ----------- |
+| frias, sem a carteira quente (linha de base) | 10    | 4                  | 326 (325–326) | 11,88 (11,80–11,90)    | 14,86 (14,76–14,88)    | 19,07 (18,08–20,20)    | 0,00 (0,00–0,00) | 0           |
+| frias, com a carteira quente                 | 11    | 4                  | 308 (304–313) | 12,67 (12,42–12,74)    | 15,65 (15,54–16,16)    | 19,74 (18,71–20,20)    | 0,00 (0,00–0,00) | 0           |
+| carteira quente                              | 11    | 60                 | 105 (104–106) | 574,03 (567,90–577,87) | 633,34 (613,36–647,56) | 647,97 (638,44–685,93) | 0,00 (0,00–0,00) | 0           |
+
+#### Clientes da carteira quente (60)
+
+| Repetição | Vazão (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | Respostas por status HTTP | Erros por código |
+| --------- | ------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------- | ---------------- |
+| 1         | 106           | 567,90   | 613,36   | 638,44   | 669,23      | 850                            | 850                  | 60            | 0,00 %       | 200 × 850                 | nenhum           |
+| 2         | 104           | 577,87   | 647,56   | 685,93   | 698,11      | 832                            | 832                  | 60            | 0,00 %       | 200 × 832                 | nenhum           |
+| 3         | 105           | 574,03   | 633,34   | 647,97   | 658,10      | 837                            | 837                  | 60            | 0,00 %       | 200 × 837                 | nenhum           |
 
 #### CPU durante a medição
 
@@ -1208,9 +1044,171 @@ Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do int
 
 | Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
 | --------- | ------------- | --------------- | --------------- | --------------- |
-| 1         | 1291,2 / 40,4 | 69,6 / 2,2      | 65,3 / 2,0      | 69,2 / 2,2      |
-| 2         | 1306,7 / 40,8 | 52,3 / 1,6      | 55,2 / 1,7      | 51,0 / 1,6      |
-| 3         | 1104,6 / 34,5 | 44,1 / 1,4      | 46,1 / 1,4      | 43,8 / 1,4      |
+| 1         | 958,1 / 29,9  | 56,1 / 1,8      | 43,4 / 1,4      | 43,6 / 1,4      |
+| 2         | 1071,0 / 33,5 | 59,2 / 1,8      | 43,9 / 1,4      | 45,9 / 1,4      |
+| 3         | 950,6 / 29,7  | 59,0 / 1,8      | 42,7 / 1,3      | 45,1 / 1,4      |
+
+#### Conflitos de concorrência
+
+Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
+
+| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
+| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
+| 1         | 0                       | nenhuma                                   | 0                           |
+| 2         | 0                       | nenhuma                                   | 0                           |
+| 3         | 0                       | nenhuma                                   | 0                           |
+
+Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
+
+| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| 1         | 4309             | 115,29     | 42,03 %       | 40,75 %        | 0,42 %          | 0,00 %           | ≤ 2,5            | ≤ 500            | ≤ 500            |
+| 2         | 4199             | 118,12     | 42,20 %       | 41,13 %        | 1,91 %          | 0,00 %           | ≤ 2,5            | ≤ 500            | ≤ 1000           |
+| 3         | 4237             | 116,98     | 42,03 %       | 41,02 %        | 1,51 %          | 0,00 %           | ≤ 2,5            | ≤ 500            | ≤ 1000           |
+
+Neste bloco as falhas transitórias por motivo e a espera de trava somam as carteiras frias e a quente: as métricas são por instância, não por carteira. Uma carteira fria nunca tem dois pedidos em voo, então um 503 de uma fria não vem de espera pela trava dela: vem do pool (`POOL_EXHAUSTED`) ou do banco. A espera por uma conexão do pool não aparece em nenhuma métrica: está só na latência do cliente.
+
+#### Outbox
+
+Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
+
+| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
+| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
+| 1         | 6706              | 264,00   | 497,00   | 516,00   | 530,00      | 1018              | 21,5                                | inclui o limite do emulador |
+| 2         | 6528              | 193,00   | 488,00   | 513,00   | 529,00      | 789               | 25,6                                | inclui o limite do emulador |
+| 3         | 6596              | 242,00   | 488,00   | 512,00   | 523,00      | 848               | 24,6                                | inclui o limite do emulador |
+
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 34 para 428 na repetição 1. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+
+Gauges lidos a cada 1 s (o máximo é o das leituras):
+
+| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
+| --------- | ----------------------------------------- | --------------------------------------------------------------- |
+| 1         | 428                                       | 0,5                                                             |
+| 2         | 392                                       | 0,5                                                             |
+| 3         | 378                                       | 0,4                                                             |
+
+Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
+
+| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
+| 1         | 6862                  | 6706                 | não comparável                     | não comparável   | não comparável   |
+| 2         | 6706                  | 6528                 | não comparável                     | não comparável   | não comparável   |
+| 3         | 6836                  | 6596                 | não comparável                     | não comparável   | não comparável   |
+
+Série dos gauges (uma leitura por segundo de janela):
+
+- Repetição 1 (9 leituras): 0 s → 34 pendentes, mais antigo 0,1 s; 1 s → 310 pendentes, mais antigo 0,3 s; 2 s → 378 pendentes, mais antigo 0,4 s; 3 s → 152 pendentes, mais antigo 0,2 s; 4 s → 50 pendentes, mais antigo 0,1 s; 5 s → 80 pendentes, mais antigo 0,1 s; 6 s → 224 pendentes, mais antigo 0,3 s; 7 s → 154 pendentes, mais antigo 0,2 s; 8 s → 428 pendentes, mais antigo 0,5 s.
+- Repetição 2 (9 leituras): 0 s → 90 pendentes, mais antigo 0,1 s; 1 s → 184 pendentes, mais antigo 0,2 s; 2 s → 392 pendentes, mais antigo 0,5 s; 3 s → 358 pendentes, mais antigo 0,5 s; 4 s → 368 pendentes, mais antigo 0,5 s; 5 s → 86 pendentes, mais antigo 0,1 s; 6 s → 68 pendentes, mais antigo 0,1 s; 7 s → 184 pendentes, mais antigo 0,2 s; 8 s → 136 pendentes, mais antigo 0,2 s.
+- Repetição 3 (9 leituras): 0 s → 156 pendentes, mais antigo 0,2 s; 1 s → 180 pendentes, mais antigo 0,2 s; 2 s → 378 pendentes, mais antigo 0,4 s; 3 s → 318 pendentes, mais antigo 0,4 s; 4 s → 180 pendentes, mais antigo 0,2 s; 5 s → 166 pendentes, mais antigo 0,2 s; 6 s → 104 pendentes, mais antigo 0,1 s; 7 s → 316 pendentes, mais antigo 0,4 s; 8 s → 104 pendentes, mais antigo 0,1 s.
+
+### Bloco 12: mistura com replays, conflitos e reversão (mixed), 3 instâncias, 64 clientes
+
+#### Repetições
+
+| Repetição | Janela (s) | Vazão (operações/s; um par disputado conta como uma operação) | Pedidos HTTP/s | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Iniciados na janela (amostras) | Concluídos na janela | Em voo no fim | Taxa de erro | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ---------- | ------------------------------------------------------------- | -------------- | -------- | -------- | -------- | ----------- | ------------------------------ | -------------------- | ------------- | ------------ | ------------------------------- | ------------------------- |
+| 1         | 8,0        | 1142                                                          | 1173           | 37,72    | 188,98   | 313,22   | 508,88      | 9136                           | 9136                 | 64            | 0,00 %       | 21,7                            | 1415                      |
+| 2         | 8,0        | 1322                                                          | 1358           | 33,79    | 150,83   | 241,16   | 384,31      | 10578                          | 10578                | 64            | 0,00 %       | 24,2                            | 1601                      |
+| 3         | 8,0        | 1283                                                          | 1318           | 33,29    | 162,60   | 270,09   | 540,72      | 10262                          | 10262                | 64            | 0,00 %       | 29,5                            | 1544                      |
+
+#### Vazão por segundo da janela
+
+Pedidos (no mixed, operações) concluídos em cada segundo da janela: mostra se o aquecimento bastou e se a vazão derivou ao longo dela. A série inteira está no `report.json`.
+
+- Repetição 1 (8 segundos): primeiro segundo 1238, último 998, mínimo 998, máximo 1238.
+- Repetição 2 (8 segundos): primeiro segundo 1341, último 1294, mínimo 1258, máximo 1382.
+- Repetição 3 (8 segundos): primeiro segundo 1239, último 1324, mínimo 1129, máximo 1373.
+
+#### Erros por status e código
+
+| Repetição | Respostas por status HTTP (pedidos iniciados na janela) | Erros por código                                                                             |
+| --------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 1         | 200 × 6796; 409 × 940; 422 × 1400                       | IDEMPOTENCY_KEY_CONFLICT × 940; INSUFFICIENT_FUNDS × 1088; REFERENCE_ALREADY_REVERSED × 312  |
+| 2         | 200 × 7891; 409 × 1053; 422 × 1634                      | IDEMPOTENCY_KEY_CONFLICT × 1053; INSUFFICIENT_FUNDS × 1257; REFERENCE_ALREADY_REVERSED × 377 |
+| 3         | 200 × 7634; 409 × 1027; 422 × 1601                      | IDEMPOTENCY_KEY_CONFLICT × 1027; INSUFFICIENT_FUNDS × 1247; REFERENCE_ALREADY_REVERSED × 354 |
+
+#### CPU durante a medição
+
+Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
+
+| Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
+| --------- | ------------- | --------------- | --------------- | --------------- |
+| 1         | 1537,2 / 48,0 | 85,6 / 2,7      | 82,4 / 2,6      | 88,7 / 2,8      |
+| 2         | 1697,5 / 53,0 | 100,0 / 3,1     | 94,8 / 3,0      | 98,2 / 3,1      |
+| 3         | 1860,1 / 58,1 | 97,0 / 3,0      | 94,4 / 3,0      | 96,2 / 3,0      |
+
+#### Conflitos de concorrência
+
+Conflito que virou falha (`transient_failures_total`, da abertura da janela até a quietude depois dela):
+
+| Repetição | 503 vistos pelo cliente | Falhas transitórias por motivo (servidor) | Deadlocks no banco (aprox.) |
+| --------- | ----------------------- | ----------------------------------------- | --------------------------- |
+| 1         | 0                       | nenhuma                                   | 0                           |
+| 2         | 0                       | nenhuma                                   | 0                           |
+| 3         | 0                       | nenhuma                                   | 0                           |
+
+Conflito que virou espera: espera por trava medida na instância (inclui fila do laço de eventos) (`wallet_lock_wait_seconds`, da abertura da janela até a quietude depois dela; quantis pelas faixas do histograma, limites superiores):
+
+| Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| 1         | 7044             | 46,66      | 82,65 %       | 29,39 %        | 0,00 %          | 0,00 %           | ≤ 50             | ≤ 250            | ≤ 500            |
+| 2         | 8145             | 38,52      | 80,22 %       | 25,61 %        | 0,00 %          | 0,00 %           | ≤ 25             | ≤ 250            | ≤ 250            |
+| 3         | 7892             | 40,25      | 79,23 %       | 25,89 %        | 0,00 %          | 0,00 %           | ≤ 25             | ≤ 250            | ≤ 250            |
+
+#### Outbox
+
+Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido depois de o sistema ficar quieto). O esvaziamento vai do fim da janela (passando pelo último pedido em voo, que termina depois dela) até não restar evento sem publicar:
+
+| Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação                  |
+| --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | --------------------------- |
+| 1         | 12109             | 3411,00  | 7136,00  | 7525,00  | 7629,00     | 7692              | 23,5                                | inclui o limite do emulador |
+| 2         | 14076             | 4597,00  | 9691,00  | 10332,00 | 10489,00    | 10637             | 40,8                                | inclui o limite do emulador |
+| 3         | 13600             | 4257,00  | 9007,00  | 9603,00  | 9760,00     | 9900              | 41,5                                | inclui o limite do emulador |
+
+**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 1056 para 5632 na repetição 1; pendentes de 763 para 7644 na repetição 2; pendentes de 652 para 7187 na repetição 3. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+
+Gauges lidos a cada 1 s (o máximo é o das leituras):
+
+| Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
+| --------- | ----------------------------------------- | --------------------------------------------------------------- |
+| 1         | 5632                                      | 3,9                                                             |
+| 2         | 7644                                      | 4,4                                                             |
+| 3         | 7187                                      | 4,1                                                             |
+
+Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
+
+| Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
+| --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
+| 1         | 13237                 | 12109                | não comparável                     | não comparável   | não comparável   |
+| 2         | 14921                 | 14076                | não comparável                     | não comparável   | não comparável   |
+| 3         | 14332                 | 13600                | não comparável                     | não comparável   | não comparável   |
+
+Série dos gauges (uma leitura por segundo de janela):
+
+- Repetição 1 (9 leituras): 0 s → 1056 pendentes, mais antigo 0,7 s; 1 s → 1358 pendentes, mais antigo 0,9 s; 2 s → 1689 pendentes, mais antigo 1,1 s; 3 s → 2259 pendentes, mais antigo 1,4 s; 4 s → 2890 pendentes, mais antigo 1,9 s; 5 s → 3530 pendentes, mais antigo 2,3 s; 6 s → 4267 pendentes, mais antigo 2,7 s; 7 s → 4954 pendentes, mais antigo 3,3 s; 8 s → 5632 pendentes, mais antigo 3,9 s.
+- Repetição 2 (9 leituras): 0 s → 763 pendentes, mais antigo 0,5 s; 1 s → 1301 pendentes, mais antigo 0,8 s; 2 s → 1913 pendentes, mais antigo 1,1 s; 3 s → 2708 pendentes, mais antigo 1,6 s; 4 s → 3571 pendentes, mais antigo 2,1 s; 5 s → 4419 pendentes, mais antigo 2,6 s; 6 s → 5435 pendentes, mais antigo 3,2 s; 7 s → 6525 pendentes, mais antigo 3,7 s; 8 s → 7644 pendentes, mais antigo 4,4 s.
+- Repetição 3 (9 leituras): 0 s → 652 pendentes, mais antigo 0,4 s; 1 s → 1159 pendentes, mais antigo 0,7 s; 2 s → 1770 pendentes, mais antigo 1,2 s; 3 s → 2452 pendentes, mais antigo 1,5 s; 4 s → 3200 pendentes, mais antigo 1,9 s; 5 s → 4104 pendentes, mais antigo 2,4 s; 6 s → 5048 pendentes, mais antigo 2,9 s; 7 s → 6071 pendentes, mais antigo 3,5 s; 8 s → 7187 pendentes, mais antigo 4,1 s.
+
+### Bloco 13: entrada pela fila (queue), 3 instâncias
+
+#### Repetições
+
+| Repetição | Duração (s) | Vazão (msg/s) | Fração não aplicada | CPU do gerador (% de um núcleo) | Transações SQL/s (aprox.) |
+| --------- | ----------- | ------------- | ------------------- | ------------------------------- | ------------------------- |
+| 1         | 3,7         | 545           | 0,00 %              | 7,1                             | 565                       |
+| 2         | 4,1         | 486           | 0,00 %              | 5,2                             | 562                       |
+| 3         | 5,1         | 395           | 0,00 %              | 6,1                             | 481                       |
+
+#### CPU durante a medição
+
+Em % de um núcleo / % da máquina, entre a leitura do início e a do fim do intervalo medido.
+
+| Repetição | Host          | load-instance-2 | load-instance-3 | load-instance-4 |
+| --------- | ------------- | --------------- | --------------- | --------------- |
+| 1         | 1212,3 / 37,9 | 59,7 / 1,9      | 70,7 / 2,2      | 64,8 / 2,0      |
+| 2         | 1065,4 / 33,3 | 59,5 / 1,9      | 54,6 / 1,7      | 59,9 / 1,9      |
+| 3         | 1236,9 / 38,7 | 49,6 / 1,6      | 46,7 / 1,5      | 47,3 / 1,5      |
 
 #### Conflitos de concorrência
 
@@ -1226,9 +1224,9 @@ Conflito que virou espera: espera por trava medida na instância (inclui fila do
 
 | Repetição | Esperas de trava | Média (ms) | Acima de 5 ms | Acima de 50 ms | Acima de 500 ms | Acima de 2500 ms | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ---------------- | ---------- | ------------- | -------------- | --------------- | ---------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2000             | 1,87       | 1,65 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
-| 2         | 2000             | 1,96       | 2,70 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
-| 3         | 2000             | 1,86       | 1,40 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
+| 1         | 2000             | 1,81       | 1,70 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
+| 2         | 2000             | 1,75       | 1,95 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 10             |
+| 3         | 2000             | 1,82       | 0,65 %        | 0,00 %         | 0,00 %          | 0,00 %           | ≤ 2,5            | ≤ 5              | ≤ 5              |
 
 #### Outbox
 
@@ -1236,49 +1234,47 @@ Lag exato pelo banco (`published_at − occurred_at` dos eventos da janela, lido
 
 | Repetição | Eventos na janela | p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Esvaziamento (ms) | Fila de eventos recriada antes (ms) | Observação |
 | --------- | ----------------- | -------- | -------- | -------- | ----------- | ----------------- | ----------------------------------- | ---------- |
-| 1         | 4000              | 263,00   | 524,00   | 536,00   | 549,00      | 428               | 41,3                                | —          |
-| 2         | 4000              | 204,00   | 507,00   | 530,00   | 541,00      | 537               | 15,5                                | —          |
-| 3         | 4000              | 286,00   | 515,00   | 535,00   | 617,00      | 409               | 16,2                                | —          |
-
-**Atenção:** o publisher não acompanhou a vazão de escrita neste bloco: pendentes de 100 para 712 na repetição 1. Nesse regime o lag da outbox depende da duração da janela, não só do sistema: uma janela mais longa dá um lag maior.
+| 1         | 4000              | 177,00   | 296,00   | 463,00   | 504,00      | 334               | 45,9                                | —          |
+| 2         | 4000              | 388,00   | 516,00   | 522,00   | 534,00      | 345               | 15,7                                | —          |
+| 3         | 4000              | 336,00   | 518,00   | 529,00   | 537,00      | 341               | 16,0                                | —          |
 
 Gauges lidos a cada 1 s (o máximo é o das leituras):
 
 | Repetição | Pendentes, máximo das leituras a cada 1 s | Evento pendente mais antigo, máximo das leituras a cada 1 s (s) |
 | --------- | ----------------------------------------- | --------------------------------------------------------------- |
-| 1         | 712                                       | 0,5                                                             |
-| 2         | 530                                       | 0,5                                                             |
-| 3         | 420                                       | 0,4                                                             |
+| 1         | 278                                       | 0,2                                                             |
+| 2         | 638                                       | 0,5                                                             |
+| 3         | 694                                       | 0,5                                                             |
 
 Histograma `outbox_publish_lag_seconds`, da abertura da janela até a quietude depois dela (aproximado, pelas faixas). Ele conta outros eventos além dos do lag exato (os do aquecimento publicados depois da abertura e os dos pedidos que terminaram depois da janela); quando as contagens diferem, os quantis dele não limitam o lag exato e não são mostrados:
 
 | Repetição | Eventos no histograma | Eventos do lag exato | Lag de publicação p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | --------------------- | -------------------- | ---------------------------------- | ---------------- | ---------------- |
 | 1         | 4100                  | 4000                 | não comparável                     | não comparável   | não comparável   |
-| 2         | 4000                  | 4000                 | ≤ 250                              | ≤ 1000           | ≤ 1000           |
+| 2         | 4100                  | 4000                 | não comparável                     | não comparável   | não comparável   |
 | 3         | 4100                  | 4000                 | não comparável                     | não comparável   | não comparável   |
 
 Série dos gauges (uma leitura por segundo, do primeiro envio até a quietude):
 
-- Repetição 1 (5 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 290 pendentes, mais antigo 0,2 s; 2 s → 142 pendentes, mais antigo 0,1 s; 3 s → 166 pendentes, mais antigo 0,2 s; 4 s → 712 pendentes, mais antigo 0,5 s.
-- Repetição 2 (6 leituras): 0 s → 0 pendentes, mais antigo 0,0 s; 1 s → 50 pendentes, mais antigo 0,1 s; 2 s → 530 pendentes, mais antigo 0,4 s; 3 s → 124 pendentes, mais antigo 0,1 s; 4 s → 50 pendentes, mais antigo 0,1 s; 5 s → 254 pendentes, mais antigo 0,5 s.
-- Repetição 3 (6 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 50 pendentes, mais antigo 0,2 s; 2 s → 100 pendentes, mais antigo 0,4 s; 3 s → 420 pendentes, mais antigo 0,4 s; 4 s → 248 pendentes, mais antigo 0,2 s; 5 s → 164 pendentes, mais antigo 0,1 s.
+- Repetição 1 (5 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 272 pendentes, mais antigo 0,2 s; 2 s → 238 pendentes, mais antigo 0,2 s; 3 s → 278 pendentes, mais antigo 0,2 s; 4 s → 196 pendentes, mais antigo 0,2 s.
+- Repetição 2 (5 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 120 pendentes, mais antigo 0,3 s; 2 s → 638 pendentes, mais antigo 0,5 s; 3 s → 44 pendentes, mais antigo 0,0 s; 4 s → 476 pendentes, mais antigo 0,5 s.
+- Repetição 3 (6 leituras): 0 s → 100 pendentes, mais antigo 0,1 s; 1 s → 70 pendentes, mais antigo 0,2 s; 2 s → 166 pendentes, mais antigo 0,1 s; 3 s → 212 pendentes, mais antigo 0,3 s; 4 s → 694 pendentes, mais antigo 0,5 s; 5 s → 204 pendentes, mais antigo 0,2 s.
 
 #### Fila
 
 | Repetição | Mensagens enviadas | Duplicatas enviadas | Entregas duplicadas vistas (`duplicate_deliveries_total`) | Mensagens na DLQ | Retentativas (informativo) | Envio (ms) | Do último envio à última aplicada (ms) |
 | --------- | ------------------ | ------------------- | --------------------------------------------------------- | ---------------- | -------------------------- | ---------- | -------------------------------------- |
-| 1         | 2000               | 200                 | 200                                                       | 0                | 0                          | 505        | 3210                                   |
-| 2         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1135       | 3302                                   |
-| 3         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1719       | 3359                                   |
+| 1         | 2000               | 200                 | 200                                                       | 0                | 0                          | 496        | 3177                                   |
+| 2         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1053       | 3063                                   |
+| 3         | 2000               | 200                 | 200                                                       | 0                | 0                          | 1616       | 3449                                   |
 
 As retentativas de entrega são informativas: registradas, não conferidas. O tempo até aplicar (relógio do host: instante de `processed_at` da inbox menos o envio do lote) é sobretudo tempo em fila, porque a fila é despejada de uma vez. O tratamento por mensagem vem do histograma `queue_message_handling_seconds` e é aproximado pelas faixas.
 
 | Repetição | Mensagens com tempo | Tempo até aplicar p50 (ms) | p95 (ms) | p99 (ms) | Máximo (ms) | Tratamento por mensagem, média (ms) | p50 (ms, aprox.) | p95 (ms, aprox.) | p99 (ms, aprox.) |
 | --------- | ------------------- | -------------------------- | -------- | -------- | ----------- | ----------------------------------- | ---------------- | ---------------- | ---------------- |
-| 1         | 2000                | 1920,00                    | 3122,00  | 3230,00  | 3236,00     | 31,57                               | ≤ 50             | ≤ 50             | ≤ 100            |
-| 2         | 2000                | 2024,00                    | 3270,00  | 3344,00  | 3360,00     | 34,89                               | ≤ 50             | ≤ 100            | ≤ 100            |
-| 3         | 2000                | 2466,00                    | 3381,00  | 3422,00  | 3442,00     | 37,81                               | ≤ 50             | ≤ 100            | ≤ 100            |
+| 1         | 2000                | 1697,00                    | 3097,00  | 3202,00  | 3205,00     | 30,71                               | ≤ 50             | ≤ 50             | ≤ 100            |
+| 2         | 2000                | 1958,00                    | 2970,00  | 3080,00  | 3111,00     | 32,24                               | ≤ 50             | ≤ 100            | ≤ 100            |
+| 3         | 2000                | 2595,00                    | 3404,00  | 3515,00  | 3540,00     | 37,97                               | ≤ 50             | ≤ 100            | ≤ 100            |
 
 ## 6. Corretude
 
@@ -1290,25 +1286,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                    |
 | ---------------------------------------- | ------ | ------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| requests in the window                   | ✓      | ✓      | ✓      | 617 started in the window (latency and outcomes), 617 finished in it (throughput), 1 in flight at its end, 763 sent                                               |
-| requests answered as expected            | ✓      | ✓      | ✓      | 617 of 617 requests started in the window had the success their operation expects; at least 50% required                                                          |
+| requests in the window                   | ✓      | ✓      | ✓      | 655 started in the window (latency and outcomes), 655 finished in it (throughput), 1 in flight at its end, 799 sent                                               |
+| requests answered as expected            | ✓      | ✓      | ✓      | 655 of 655 requests started in the window had the success their operation expects; at least 50% required                                                          |
 | instances running                        | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                             |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                   |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 4 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 4 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 4 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 767 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 803 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                         |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                        |
-| outbox published                         | ✓      | ✓      | ✓      | 1534 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 1534 events for 767 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 1606 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 1606 events for 803 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                       |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 763 transactions PROCESSED on 4 wallets                                                                                                                           |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 799 transactions PROCESSED on 4 wallets                                                                                                                           |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                         |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 763 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database               | ✓      | ✓      | ✓      | 763 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 763 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 799 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database               | ✓      | ✓      | ✓      | 799 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 799 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 4 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                    | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                 |
 
@@ -1316,25 +1312,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                      |
 | ---------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| requests in the window                   | ✓      | ✓      | ✓      | 4149 started in the window (latency and outcomes), 4149 finished in it (throughput), 32 in flight at its end, 5204 sent                                             |
-| requests answered as expected            | ✓      | ✓      | ✓      | 4149 of 4149 requests started in the window had the success their operation expects; at least 50% required                                                          |
+| requests in the window                   | ✓      | ✓      | ✓      | 5204 started in the window (latency and outcomes), 5204 finished in it (throughput), 32 in flight at its end, 6444 sent                                             |
+| requests answered as expected            | ✓      | ✓      | ✓      | 5204 of 5204 requests started in the window had the success their operation expects; at least 50% required                                                          |
 | instances running                        | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                               |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                     |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 128 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 128 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 128 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 5332 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 6572 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                  |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                           |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                          |
-| outbox published                         | ✓      | ✓      | ✓      | 15632 outbox rows, 0 unpublished                                                                                                                                    |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 10664 events for 5332 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 18190 outbox rows, 0 unpublished                                                                                                                                    |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 13144 events for 6572 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                         |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 5204 transactions PROCESSED on 128 wallets                                                                                                                          |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 6444 transactions PROCESSED on 128 wallets                                                                                                                          |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                           |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 5204 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                   |
-| answers match the database               | ✓      | ✓      | ✓      | 5204 answers compared, 0 differ                                                                                                                                     |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 5204 stored, 0 not sent                                                                                                                                             |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 6444 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                   |
+| answers match the database               | ✓      | ✓      | ✓      | 6444 answers compared, 0 differ                                                                                                                                     |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 6444 stored, 0 not sent                                                                                                                                             |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 128 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                    | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                   |
 
@@ -1342,25 +1338,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ---------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                   | ✓      | ✓      | ✓      | 928 started in the window (latency and outcomes), 928 finished in it (throughput), 32 in flight at its end, 1174 sent                                              |
-| requests answered as expected            | ✓      | ✓      | ✓      | 928 of 928 requests started in the window had the success their operation expects; at least 50% required                                                           |
+| requests in the window                   | ✓      | ✓      | ✓      | 930 started in the window (latency and outcomes), 930 finished in it (throughput), 32 in flight at its end, 1177 sent                                              |
+| requests answered as expected            | ✓      | ✓      | ✓      | 930 of 930 requests started in the window had the success their operation expects; at least 50% required                                                           |
 | instances running                        | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                              |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 1 wallets, 0 differ                                                                                                                                                |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 1 wallets, 0 broken                                                                                                                                                |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 1 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                        |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 1175 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 1178 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 38982 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 2350 events for 1175 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 47292 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 2356 events for 1178 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 1174 transactions PROCESSED on 1 wallets                                                                                                                           |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 1177 transactions PROCESSED on 1 wallets                                                                                                                           |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 1174 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database               | ✓      | ✓      | ✓      | 1174 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 1174 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 1177 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database               | ✓      | ✓      | ✓      | 1177 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 1177 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 1 wallets, 0 differ                                                                                                                                                |
 | instance metrics read                    | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
@@ -1368,25 +1364,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ---------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                   | ✓      | ✓      | ✓      | 2382 started in the window (latency and outcomes), 2382 finished in it (throughput), 4 in flight at its end, 2980 sent                                             |
-| requests answered as expected            | ✓      | ✓      | ✓      | 2382 of 2382 requests started in the window had the success their operation expects; at least 50% required                                                         |
+| requests in the window                   | ✓      | ✓      | ✓      | 2384 started in the window (latency and outcomes), 2384 finished in it (throughput), 4 in flight at its end, 2979 sent                                             |
+| requests answered as expected            | ✓      | ✓      | ✓      | 2384 of 2384 requests started in the window had the success their operation expects; at least 50% required                                                         |
 | instances running                        | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                              |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 16 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 16 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 2996 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 2995 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 49676 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 5992 events for 2996 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 57970 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 5990 events for 2995 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 2980 transactions PROCESSED on 16 wallets                                                                                                                          |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 2979 transactions PROCESSED on 16 wallets                                                                                                                          |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 2980 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database               | ✓      | ✓      | ✓      | 2980 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 2980 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 2979 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database               | ✓      | ✓      | ✓      | 2979 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 2979 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                    | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
@@ -1394,59 +1390,59 @@ Nenhuma falha.
 
 | Conferência                                | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ------------------------------------------ | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                     | ✓      | ✓      | ✓      | 88 started in the window (latency and outcomes), 88 finished in it (throughput), 4 in flight at its end, 112 sent                                                  |
-| requests answered as expected              | ✓      | ✓      | ✓      | 88 of 88 requests started in the window had the success their operation expects; at least 50% required                                                             |
-| requests in the window (hot wallet)        | ✓      | ✓      | ✓      | 914 started in the window (latency and outcomes), 914 finished in it (throughput), 60 in flight at its end, 1162 sent                                              |
-| requests answered as expected (hot wallet) | ✓      | ✓      | ✓      | 914 of 914 requests started in the window had the success their operation expects; at least 50% required                                                           |
+| requests in the window                     | ✓      | ✓      | ✓      | 1926 started in the window (latency and outcomes), 1926 finished in it (throughput), 4 in flight at its end, 2446 sent                                             |
+| requests answered as expected              | ✓      | ✓      | ✓      | 1926 of 1926 requests started in the window had the success their operation expects; at least 50% required                                                         |
+| requests in the window (hot wallet)        | ✓      | ✓      | ✓      | 632 started in the window (latency and outcomes), 632 finished in it (throughput), 60 in flight at its end, 872 sent                                               |
+| requests answered as expected (hot wallet) | ✓      | ✓      | ✓      | 632 of 632 requests started in the window had the success their operation expects; at least 50% required                                                           |
 | instances running                          | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                              |
 | quiet after the load                       | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                      | ✓      | ✓      | ✓      | 17 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                      | ✓      | ✓      | ✓      | 17 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                  | ✓      | ✓      | ✓      | 17 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction   | ✓      | ✓      | ✓      | 1291 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction   | ✓      | ✓      | ✓      | 3335 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                        | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                        | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced                | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                           | ✓      | ✓      | ✓      | 64284 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once              | ✓      | ✓      | ✓      | 2582 events for 1291 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                           | ✓      | ✓      | ✓      | 76240 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once              | ✓      | ✓      | ✓      | 6670 events for 3335 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                                | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied           | ✓      | ✓      | ✓      | 1274 transactions PROCESSED on 17 wallets                                                                                                                          |
+| at least one transaction applied           | ✓      | ✓      | ✓      | 3318 transactions PROCESSED on 17 wallets                                                                                                                          |
 | unknown outcomes resolved                  | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects         | ✓      | ✓      | ✓      | 1274 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database                 | ✓      | ✓      | ✓      | 1274 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send     | ✓      | ✓      | ✓      | 1274 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects         | ✓      | ✓      | ✓      | 3318 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database                 | ✓      | ✓      | ✓      | 3318 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send     | ✓      | ✓      | ✓      | 3318 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums           | ✓      | ✓      | ✓      | 17 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                      | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
 ### Bloco 6: mistura com replays, conflitos e reversão (mixed), 1 instância, 32 clientes
 
-| Conferência                                          | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
-| ---------------------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                               | ✓      | ✓      | ✓      | 4526 started in the window (latency and outcomes), 4526 finished in it (throughput), 32 in flight at its end, 5762 sent                                            |
-| requests answered as expected                        | ✓      | ✓      | ✓      | 4526 of 4526 requests started in the window had the success their operation expects; at least 50% required                                                         |
-| instances running                                    | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                              |
-| quiet after the load                                 | ✓      | ✓      | ✓      |                                                                                                                                                                    |
-| balance equals ledger                                | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
-| ledger chain unbroken                                | ✓      | ✓      | ✓      | 16 wallets, 0 broken                                                                                                                                               |
-| reconciliation consistent                            | ✓      | ✓      | ✓      | 16 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction             | ✓      | ✓      | ✓      | 4212 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
-| no duplicated debit                                  | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
-| no negative balance                                  | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
-| double-entry books balanced                          | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                                     | ✓      | ✓      | ✓      | 77696 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once                        | ✓      | ✓      | ✓      | 7912 events for 4212 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
-| no deadlock                                          | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied                     | ✓      | ✓      | ✓      | 3684 transactions PROCESSED on 16 wallets                                                                                                                          |
-| unknown outcomes resolved                            | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers match the database                           | ✓      | ✓      | ✓      | 4196 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send               | ✓      | ✓      | ✓      | 4196 stored, 0 not sent                                                                                                                                            |
-| balances equal the client's sums                     | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
-| answers as their operation expects                   | ✓      | ✓      | ✓      | 3886 new transactions settled, 0 unlike their kind expects; 0 first answers marked as replays                                                                      |
-| replays return the original                          | ✓      | ✓      | ✓      | 1155 replays compared, 0 differ, 0 without an answer                                                                                                               |
-| key conflicts applied nothing                        | ✓      | ✓      | ✓      | 566 conflicts, 0 not answered 409 IDEMPOTENCY_KEY_CONFLICT, 0 without an answer; 0 keys no longer holding the original transaction                                 |
-| contested refunds: one applied, one already reversed | ✓      | ✓      | ✓      | 155 refunds sent twice at once: 155 with one applied and one rejected as already reversed, 0 otherwise, 0 with a request never stored, 0 unresolved                |
-| no reference reversed twice                          | ✓      | ✓      | ✓      | 558 processed reversals, 0 references reversed more than once                                                                                                      |
-| instance metrics read                                | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
+| Conferência                                          | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                      |
+| ---------------------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| requests in the window                               | ✓      | ✓      | ✓      | 5914 started in the window (latency and outcomes), 5914 finished in it (throughput), 32 in flight at its end, 7368 sent                                             |
+| requests answered as expected                        | ✓      | ✓      | ✓      | 5914 of 5914 requests started in the window had the success their operation expects; at least 50% required                                                          |
+| instances running                                    | ✓      | ✓      | ✓      | 1 instances, 0 exited                                                                                                                                               |
+| quiet after the load                                 | ✓      | ✓      | ✓      |                                                                                                                                                                     |
+| balance equals ledger                                | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                                |
+| ledger chain unbroken                                | ✓      | ✓      | ✓      | 16 wallets, 0 broken                                                                                                                                                |
+| reconciliation consistent                            | ✓      | ✓      | ✓      | 16 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                        |
+| one ledger entry per applied transaction             | ✓      | ✓      | ✓      | 5394 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
+| no duplicated debit                                  | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                  |
+| no negative balance                                  | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                           |
+| double-entry books balanced                          | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                          |
+| outbox published                                     | ✓      | ✓      | ✓      | 100664 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once                        | ✓      | ✓      | ✓      | 10084 events for 5394 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| no deadlock                                          | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                         |
+| at least one transaction applied                     | ✓      | ✓      | ✓      | 4674 transactions PROCESSED on 16 wallets                                                                                                                           |
+| unknown outcomes resolved                            | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                           |
+| answers match the database                           | ✓      | ✓      | ✓      | 5378 answers compared, 0 differ                                                                                                                                     |
+| no transaction the client did not send               | ✓      | ✓      | ✓      | 5378 stored, 0 not sent                                                                                                                                             |
+| balances equal the client's sums                     | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                                |
+| answers as their operation expects                   | ✓      | ✓      | ✓      | 4996 new transactions settled, 0 unlike their kind expects; 0 first answers marked as replays                                                                       |
+| replays return the original                          | ✓      | ✓      | ✓      | 1453 replays compared, 0 differ, 0 without an answer                                                                                                                |
+| key conflicts applied nothing                        | ✓      | ✓      | ✓      | 728 conflicts, 0 not answered 409 IDEMPOTENCY_KEY_CONFLICT, 0 without an answer; 0 keys no longer holding the original transaction                                  |
+| contested refunds: one applied, one already reversed | ✓      | ✓      | ✓      | 191 refunds sent twice at once: 191 with one applied and one rejected as already reversed, 0 otherwise, 0 with a request never stored, 0 unresolved                 |
+| no reference reversed twice                          | ✓      | ✓      | ✓      | 712 processed reversals, 0 references reversed more than once                                                                                                       |
+| instance metrics read                                | ✓      | ✓      | ✓      | 1 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                   |
 
 ### Bloco 7: entrada pela fila (queue), 1 instância
 
@@ -1462,7 +1458,7 @@ Nenhuma falha.
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 98060 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox published                         | ✓      | ✓      | ✓      | 124494 outbox rows, 0 unpublished                                                                                                                                  |
 | outbox holds every event once            | ✓      | ✓      | ✓      | 4100 events for 2050 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
 | at least one transaction applied         | ✓      | ✓      | ✓      | 2000 transactions PROCESSED on 50 wallets                                                                                                                          |
@@ -1477,25 +1473,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                       |
 | ---------------------------------------- | ------ | ------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| requests in the window                   | ✓      | ✓      | ✓      | 9631 started in the window (latency and outcomes), 9631 finished in it (throughput), 64 in flight at its end, 11801 sent                                             |
-| requests answered as expected            | ✓      | ✓      | ✓      | 9631 of 9631 requests started in the window had the success their operation expects; at least 50% required                                                           |
+| requests in the window                   | ✓      | ✓      | ✓      | 11430 started in the window (latency and outcomes), 11430 finished in it (throughput), 64 in flight at its end, 13804 sent                                           |
+| requests answered as expected            | ✓      | ✓      | ✓      | 11430 of 11430 requests started in the window had the success their operation expects; at least 50% required                                                         |
 | instances running                        | ✓      | ✓      | ✓      | 3 instances, 0 exited                                                                                                                                                |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                      |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 256 wallets, 0 differ                                                                                                                                                |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 256 wallets, 0 broken                                                                                                                                                |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 256 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                        |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 12057 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 14060 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                   |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                            |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                           |
-| outbox published                         | ✓      | ✓      | ✓      | 130374 outbox rows, 0 unpublished                                                                                                                                    |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 24114 events for 12057 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 160814 outbox rows, 0 unpublished                                                                                                                                    |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 28120 events for 14060 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                          |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 11801 transactions PROCESSED on 256 wallets                                                                                                                          |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 13804 transactions PROCESSED on 256 wallets                                                                                                                          |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                            |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 11801 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                   |
-| answers match the database               | ✓      | ✓      | ✓      | 11801 answers compared, 0 differ                                                                                                                                     |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 11801 stored, 0 not sent                                                                                                                                             |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 13804 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                   |
+| answers match the database               | ✓      | ✓      | ✓      | 13804 answers compared, 0 differ                                                                                                                                     |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 13804 stored, 0 not sent                                                                                                                                             |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 256 wallets, 0 differ                                                                                                                                                |
 | instance metrics read                    | ✓      | ✓      | ✓      | 3 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                    |
 
@@ -1503,25 +1499,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ---------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                   | ✓      | ✓      | ✓      | 883 started in the window (latency and outcomes), 883 finished in it (throughput), 64 in flight at its end, 1124 sent                                              |
-| requests answered as expected            | ✓      | ✓      | ✓      | 883 of 883 requests started in the window had the success their operation expects; at least 50% required                                                           |
+| requests in the window                   | ✓      | ✓      | ✓      | 926 started in the window (latency and outcomes), 926 finished in it (throughput), 64 in flight at its end, 1206 sent                                              |
+| requests answered as expected            | ✓      | ✓      | ✓      | 926 of 926 requests started in the window had the success their operation expects; at least 50% required                                                           |
 | instances running                        | ✓      | ✓      | ✓      | 3 instances, 0 exited                                                                                                                                              |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 1 wallets, 0 differ                                                                                                                                                |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 1 wallets, 0 broken                                                                                                                                                |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 1 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                        |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 1125 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 1207 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 184404 outbox rows, 0 unpublished                                                                                                                                  |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 2250 events for 1125 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 223326 outbox rows, 0 unpublished                                                                                                                                  |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 2414 events for 1207 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 1124 transactions PROCESSED on 1 wallets                                                                                                                           |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 1206 transactions PROCESSED on 1 wallets                                                                                                                           |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 1124 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database               | ✓      | ✓      | ✓      | 1124 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 1124 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 1206 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database               | ✓      | ✓      | ✓      | 1206 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 1206 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 1 wallets, 0 differ                                                                                                                                                |
 | instance metrics read                    | ✓      | ✓      | ✓      | 3 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
@@ -1529,25 +1525,25 @@ Nenhuma falha.
 
 | Conferência                              | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ---------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                   | ✓      | ✓      | ✓      | 2558 started in the window (latency and outcomes), 2558 finished in it (throughput), 4 in flight at its end, 3197 sent                                             |
-| requests answered as expected            | ✓      | ✓      | ✓      | 2558 of 2558 requests started in the window had the success their operation expects; at least 50% required                                                         |
+| requests in the window                   | ✓      | ✓      | ✓      | 2605 started in the window (latency and outcomes), 2605 finished in it (throughput), 4 in flight at its end, 3268 sent                                             |
+| requests answered as expected            | ✓      | ✓      | ✓      | 2605 of 2605 requests started in the window had the success their operation expects; at least 50% required                                                         |
 | instances running                        | ✓      | ✓      | ✓      | 3 instances, 0 exited                                                                                                                                              |
 | quiet after the load                     | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                    | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                    | ✓      | ✓      | ✓      | 16 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                | ✓      | ✓      | ✓      | 16 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 3213 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction | ✓      | ✓      | ✓      | 3284 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 195538 outbox rows, 0 unpublished                                                                                                                                  |
-| outbox holds every event once            | ✓      | ✓      | ✓      | 6426 events for 3213 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓      | ✓      | ✓      | 234740 outbox rows, 0 unpublished                                                                                                                                  |
+| outbox holds every event once            | ✓      | ✓      | ✓      | 6568 events for 3284 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied         | ✓      | ✓      | ✓      | 3197 transactions PROCESSED on 16 wallets                                                                                                                          |
+| at least one transaction applied         | ✓      | ✓      | ✓      | 3268 transactions PROCESSED on 16 wallets                                                                                                                          |
 | unknown outcomes resolved                | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects       | ✓      | ✓      | ✓      | 3197 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database               | ✓      | ✓      | ✓      | 3197 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send   | ✓      | ✓      | ✓      | 3197 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects       | ✓      | ✓      | ✓      | 3268 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database               | ✓      | ✓      | ✓      | 3268 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send   | ✓      | ✓      | ✓      | 3268 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums         | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                    | ✓      | ✓      | ✓      | 3 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
@@ -1555,27 +1551,27 @@ Nenhuma falha.
 
 | Conferência                                | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                     |
 | ------------------------------------------ | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| requests in the window                     | ✓      | ✓      | ✓      | 759 started in the window (latency and outcomes), 759 finished in it (throughput), 4 in flight at its end, 919 sent                                                |
-| requests answered as expected              | ✓      | ✓      | ✓      | 759 of 759 requests started in the window had the success their operation expects; at least 50% required                                                           |
-| requests in the window (hot wallet)        | ✓      | ✓      | ✓      | 868 started in the window (latency and outcomes), 868 finished in it (throughput), 60 in flight at its end, 1095 sent                                              |
-| requests answered as expected (hot wallet) | ✓      | ✓      | ✓      | 868 of 868 requests started in the window had the success their operation expects; at least 50% required                                                           |
+| requests in the window                     | ✓      | ✓      | ✓      | 2503 started in the window (latency and outcomes), 2503 finished in it (throughput), 4 in flight at its end, 3128 sent                                             |
+| requests answered as expected              | ✓      | ✓      | ✓      | 2503 of 2503 requests started in the window had the success their operation expects; at least 50% required                                                         |
+| requests in the window (hot wallet)        | ✓      | ✓      | ✓      | 850 started in the window (latency and outcomes), 850 finished in it (throughput), 60 in flight at its end, 1121 sent                                              |
+| requests answered as expected (hot wallet) | ✓      | ✓      | ✓      | 850 of 850 requests started in the window had the success their operation expects; at least 50% required                                                           |
 | instances running                          | ✓      | ✓      | ✓      | 3 instances, 0 exited                                                                                                                                              |
 | quiet after the load                       | ✓      | ✓      | ✓      |                                                                                                                                                                    |
 | balance equals ledger                      | ✓      | ✓      | ✓      | 17 wallets, 0 differ                                                                                                                                               |
 | ledger chain unbroken                      | ✓      | ✓      | ✓      | 17 wallets, 0 broken                                                                                                                                               |
 | reconciliation consistent                  | ✓      | ✓      | ✓      | 17 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                       |
-| one ledger entry per applied transaction   | ✓      | ✓      | ✓      | 2031 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
+| one ledger entry per applied transaction   | ✓      | ✓      | ✓      | 4266 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                 |
 | no duplicated debit                        | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                        | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced                | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                           | ✓      | ✓      | ✓      | 212210 outbox rows, 0 unpublished                                                                                                                                  |
-| outbox holds every event once              | ✓      | ✓      | ✓      | 4062 events for 2031 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                           | ✓      | ✓      | ✓      | 256454 outbox rows, 0 unpublished                                                                                                                                  |
+| outbox holds every event once              | ✓      | ✓      | ✓      | 8532 events for 4266 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                                | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
-| at least one transaction applied           | ✓      | ✓      | ✓      | 2014 transactions PROCESSED on 17 wallets                                                                                                                          |
+| at least one transaction applied           | ✓      | ✓      | ✓      | 4249 transactions PROCESSED on 17 wallets                                                                                                                          |
 | unknown outcomes resolved                  | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                          |
-| answers as their operation expects         | ✓      | ✓      | ✓      | 2014 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
-| answers match the database                 | ✓      | ✓      | ✓      | 2014 answers compared, 0 differ                                                                                                                                    |
-| no transaction the client did not send     | ✓      | ✓      | ✓      | 2014 stored, 0 not sent                                                                                                                                            |
+| answers as their operation expects         | ✓      | ✓      | ✓      | 4249 BETs settled, 0 not PROCESSED (or looked up as never stored)                                                                                                  |
+| answers match the database                 | ✓      | ✓      | ✓      | 4249 answers compared, 0 differ                                                                                                                                    |
+| no transaction the client did not send     | ✓      | ✓      | ✓      | 4249 stored, 0 not sent                                                                                                                                            |
 | balances equal the client's sums           | ✓      | ✓      | ✓      | 17 wallets, 0 differ                                                                                                                                               |
 | instance metrics read                      | ✓      | ✓      | ✓      | 3 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                  |
 
@@ -1583,30 +1579,30 @@ Nenhuma falha.
 
 | Conferência                                          | Rep. 1 | Rep. 2 | Rep. 3 | Detalhe (da primeira repetição que falhou; sem falha, da primeira com detalhe)                                                                                      |
 | ---------------------------------------------------- | ------ | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| requests in the window                               | ✓      | ✓      | ✓      | 10438 started in the window (latency and outcomes), 10438 finished in it (throughput), 64 in flight at its end, 12938 sent                                          |
-| requests answered as expected                        | ✓      | ✓      | ✓      | 10438 of 10438 requests started in the window had the success their operation expects; at least 50% required                                                        |
+| requests in the window                               | ✓      | ✓      | ✓      | 9136 started in the window (latency and outcomes), 9136 finished in it (throughput), 64 in flight at its end, 11465 sent                                            |
+| requests answered as expected                        | ✓      | ✓      | ✓      | 9136 of 9136 requests started in the window had the success their operation expects; at least 50% required                                                          |
 | instances running                                    | ✓      | ✓      | ✓      | 3 instances, 0 exited                                                                                                                                               |
 | quiet after the load                                 | ✓      | ✓      | ✓      |                                                                                                                                                                     |
 | balance equals ledger                                | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                                |
 | ledger chain unbroken                                | ✓      | ✓      | ✓      | 16 wallets, 0 broken                                                                                                                                                |
 | reconciliation consistent                            | ✓      | ✓      | ✓      | 16 wallets, 0 not consistent, 0 with another stored balance or entry count than the database                                                                        |
-| one ledger entry per applied transaction             | ✓      | ✓      | ✓      | 9429 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
+| one ledger entry per applied transaction             | ✓      | ✓      | ✓      | 8362 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                  |
 | no duplicated debit                                  | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                  |
 | no negative balance                                  | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                           |
 | double-entry books balanced                          | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                          |
-| outbox published                                     | ✓      | ✓      | ✓      | 238746 outbox rows, 0 unpublished                                                                                                                                   |
-| outbox holds every event once                        | ✓      | ✓      | ✓      | 17420 events for 9429 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                                     | ✓      | ✓      | ✓      | 288663 outbox rows, 0 unpublished                                                                                                                                   |
+| outbox holds every event once                        | ✓      | ✓      | ✓      | 15447 events for 8362 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                                          | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                         |
-| at least one transaction applied                     | ✓      | ✓      | ✓      | 7975 transactions PROCESSED on 16 wallets                                                                                                                           |
+| at least one transaction applied                     | ✓      | ✓      | ✓      | 7069 transactions PROCESSED on 16 wallets                                                                                                                           |
 | unknown outcomes resolved                            | ✓      | ✓      | ✓      | 0 answers without a known outcome: 0 stored, 0 never stored, 0 unresolved                                                                                           |
-| answers match the database                           | ✓      | ✓      | ✓      | 9413 answers compared, 0 differ                                                                                                                                     |
-| no transaction the client did not send               | ✓      | ✓      | ✓      | 9413 stored, 0 not sent                                                                                                                                             |
+| answers match the database                           | ✓      | ✓      | ✓      | 8346 answers compared, 0 differ                                                                                                                                     |
+| no transaction the client did not send               | ✓      | ✓      | ✓      | 8346 stored, 0 not sent                                                                                                                                             |
 | balances equal the client's sums                     | ✓      | ✓      | ✓      | 16 wallets, 0 differ                                                                                                                                                |
-| answers as their operation expects                   | ✓      | ✓      | ✓      | 8727 new transactions settled, 0 unlike their kind expects; 0 first answers marked as replays                                                                       |
-| replays return the original                          | ✓      | ✓      | ✓      | 2577 replays compared, 0 differ, 0 without an answer                                                                                                                |
-| key conflicts applied nothing                        | ✓      | ✓      | ✓      | 1291 conflicts, 0 not answered 409 IDEMPOTENCY_KEY_CONFLICT, 0 without an answer; 0 keys no longer holding the original transaction                                 |
-| contested refunds: one applied, one already reversed | ✓      | ✓      | ✓      | 343 refunds sent twice at once: 343 with one applied and one rejected as already reversed, 0 otherwise, 0 with a request never stored, 0 unresolved                 |
-| no reference reversed twice                          | ✓      | ✓      | ✓      | 1281 processed reversals, 0 references reversed more than once                                                                                                      |
+| answers as their operation expects                   | ✓      | ✓      | ✓      | 7732 new transactions settled, 0 unlike their kind expects; 0 first answers marked as replays                                                                       |
+| replays return the original                          | ✓      | ✓      | ✓      | 2271 replays compared, 0 differ, 0 without an answer                                                                                                                |
+| key conflicts applied nothing                        | ✓      | ✓      | ✓      | 1155 conflicts, 0 not answered 409 IDEMPOTENCY_KEY_CONFLICT, 0 without an answer; 0 keys no longer holding the original transaction                                 |
+| contested refunds: one applied, one already reversed | ✓      | ✓      | ✓      | 307 refunds sent twice at once: 307 with one applied and one rejected as already reversed, 0 otherwise, 0 with a request never stored, 0 unresolved                 |
+| no reference reversed twice                          | ✓      | ✓      | ✓      | 1134 processed reversals, 0 references reversed more than once                                                                                                      |
 | instance metrics read                                | ✓      | ✓      | ✓      | 3 instances scraped when the interval opened and once quiet after it; 9 gauge readings, 0 missing                                                                   |
 
 ### Bloco 13: entrada pela fila (queue), 3 instâncias
@@ -1623,7 +1619,7 @@ Nenhuma falha.
 | no duplicated debit                      | ✓      | ✓      | ✓      | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                 |
 | no negative balance                      | ✓      | ✓      | ✓      | 0 wallets went below zero                                                                                                                                          |
 | double-entry books balanced              | ✓      | ✓      | ✓      | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                         |
-| outbox published                         | ✓      | ✓      | ✓      | 276876 outbox rows, 0 unpublished                                                                                                                                  |
+| outbox published                         | ✓      | ✓      | ✓      | 327696 outbox rows, 0 unpublished                                                                                                                                  |
 | outbox holds every event once            | ✓      | ✓      | ✓      | 4100 events for 2050 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓      | ✓      | ✓      | 0 deadlocks                                                                                                                                                        |
 | at least one transaction applied         | ✓      | ✓      | ✓      | 2000 transactions PROCESSED on 50 wallets                                                                                                                          |
@@ -1642,13 +1638,13 @@ Nenhuma falha.
 | quiet after the group of 3 instances     | ✓         |                                                                                                                                                                        |
 | balance equals ledger                    | ✓         | 1764 wallets, 0 differ                                                                                                                                                 |
 | ledger chain unbroken                    | ✓         | 1764 wallets, 0 broken                                                                                                                                                 |
-| one ledger entry per applied transaction | ✓         | 145465 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                   |
+| one ledger entry per applied transaction | ✓         | 171131 transactions, 0 applied without exactly one entry, 0 not applied with entries                                                                                   |
 | no duplicated debit                      | ✓         | 0 wallets with debits unlike their debiting transactions; 0 provider transactions and 0 keys stored more than once                                                     |
 | no negative balance                      | ✓         | 0 wallets went below zero                                                                                                                                              |
 | double-entry books balanced              | ✓         | 1 currencies, 0 entries without counterpart, 0 not closing                                                                                                             |
-| outbox published                         | ✓         | 285076 outbox rows, 0 unpublished                                                                                                                                      |
-| outbox holds every event once            | ✓         | 285076 events for 145465 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
+| outbox published                         | ✓         | 335896 outbox rows, 0 unpublished                                                                                                                                      |
+| outbox holds every event once            | ✓         | 335896 events for 171131 settled transactions: 0 transactions without exactly their events, 0 with an event repeated, 0 events of no transaction, 0 of an unknown type |
 | no deadlock                              | ✓         | 0 deadlocks                                                                                                                                                            |
-| no reference reversed twice              | ✓         | 5496 processed reversals, 0 references reversed more than once                                                                                                         |
+| no reference reversed twice              | ✓         | 5831 processed reversals, 0 references reversed more than once                                                                                                         |
 | nothing left pending                     | ✓         | 0 transactions PENDING or PENDING_REFERENCE                                                                                                                            |
 | inbox processed                          | ✓         | 12000 inbox messages, 0 not processed                                                                                                                                  |
