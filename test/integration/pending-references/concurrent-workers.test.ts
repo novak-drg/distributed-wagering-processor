@@ -34,6 +34,7 @@ import {
   runnerOver,
   signal,
   type Worker,
+  waitingChain,
   waitingCount,
 } from './support.ts';
 
@@ -278,6 +279,82 @@ describe('two instances over a backlog of several wallets', () => {
   );
 });
 
+describe('two instances over a chain within one wallet', () => {
+  it(
+    'a later transaction of the wallet waits while the other instance holds an earlier one, so the chain resolves in order',
+    async () => {
+      const { wallet, win, rollback, other, otherWallet } = await waitingChain(db, T0);
+      const now = at(T0, 3_010);
+
+      // The first instance stops between its claim of the WIN and its wallet lock.
+      const paused = signal();
+      const release = signal();
+      let pausedOnce = false;
+      const first = createWorker(db, {
+        clock: new FixedClock(now),
+        maxAttempts: 1,
+        wallets: (real): WalletRepository => ({
+          ...bound(real),
+          lockById: async (id) => {
+            if (!pausedOnce) {
+              pausedOnce = true;
+              paused.resolve();
+              await release.promise;
+            }
+            return real.lockById(id);
+          },
+        }),
+      });
+      const firstPass = first.worker.runOnce();
+      await Promise.race([
+        paused.promise,
+        firstPass.then(() => {
+          throw new Error('the first instance ended its pass before its wallet lock');
+        }),
+      ]);
+      let secondReport: RetryPendingReferencesReport;
+      let second: Worker;
+      try {
+        second = createWorker(db, {
+          clock: new FixedClock(now),
+          runner: runnerOver(secondOrm),
+          maxAttempts: 1,
+        });
+        secondReport = await second.worker.runOnce();
+      } finally {
+        release.resolve();
+      }
+      const firstReport = await firstPass;
+
+      // The second one skips the WIN, leaves the ROLLBACK of the same wallet alone and settles
+      // the other wallet; the first one then settles the WIN and the ROLLBACK, in that order.
+      expect(secondReport).toEqual(report({ examined: 2, processed: 1, skipped: 1 }));
+      expect(outcomesOf(second)).toEqual([
+        ['debug', win.id, 'SKIPPED', 'PENDING_REFERENCE'],
+        ['info', other.id, 'PROCESSED', 'PROCESSED'],
+      ]);
+      expect(firstReport).toEqual(report({ examined: 3, processed: 2, skipped: 1 }));
+      expect(await storedTransaction(db, win.id)).toMatchObject({ status: 'PROCESSED' });
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PROCESSED',
+        failureCode: null,
+        referenceTransactionId: win.id,
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [expect.any(String), 'DEBIT'],
+        [win.id, 'CREDIT'],
+        [rollback.id, 'DEBIT'],
+      ]);
+      await expectReconciled(db, wallet.id);
+      await expectReconciled(db, otherWallet.id);
+    },
+    TIMEOUT_MS,
+  );
+});
+
 describe('three instances over the same backlog', () => {
   it(
     'settle each transaction exactly once between them, and PostgreSQL counts no deadlock',
@@ -342,10 +419,12 @@ describe('three instances over the same backlog', () => {
 
         const reports = await Promise.all(racers.map((racer) => racer.worker.runOnce()));
 
+        // Once an instance meets a candidate another one holds, it leaves the rest of that wallet
+        // alone, so it evaluates at most the whole backlog.
         for (const pass of reports) {
-          expect(pass).toMatchObject({ examined: refunds.length, rejected: 0, rescheduled: 0 });
-          expect(pass.failed).toBe(0);
-          expect(pass.processed + pass.skipped).toBe(refunds.length);
+          expect(pass).toMatchObject({ rejected: 0, rescheduled: 0, failed: 0 });
+          expect(pass.examined).toBeLessThanOrEqual(refunds.length);
+          expect(pass.processed + pass.skipped).toBe(pass.examined);
         }
         expect(reports.reduce((sum, pass) => sum + pass.processed, 0)).toBe(refunds.length);
       } finally {
@@ -372,6 +451,11 @@ describe('three instances over the same backlog', () => {
         const entries = await ledgerOf(db, wallet.id);
         // The opening, then a BET and its REFUND for each of the wallet's candidates.
         expect(entries).toHaveLength(1 + 2 * PER_WALLET);
+        // Within a wallet, in the order they were due.
+        const due = refunds.filter((refund) => refund.walletId === wallet.id).map(({ id }) => id);
+        expect(
+          entries.map((entry) => entry.transactionId).filter((id) => due.includes(id)),
+        ).toEqual(due);
         await expectReconciled(db, wallet.id);
       }
 

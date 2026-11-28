@@ -53,8 +53,34 @@ const CANDIDATE_FAILURES: ReadonlySet<TransientFailureReason> = new Set([
 
 interface Resolution {
   readonly outcome: Outcome;
-  /** The transaction as re-read under the wallet lock, with what this run changed. */
+  /**
+   * The transaction as re-read under the wallet lock, with what this run changed; as the pass read
+   * it when another transaction holds it.
+   */
   readonly transaction: WagerTransaction;
+  /**
+   * SKIPPED on the claim: another transaction holds the row, so it may still be unresolved, or the
+   * row no longer waits. The claim cannot tell the two apart.
+   */
+  readonly heldElsewhere?: true;
+}
+
+/** What one candidate left: the outcome to count, if any, and whether its wallet must wait. */
+interface Handled {
+  readonly outcome: Outcome | undefined;
+  /**
+   * The candidate may still be unresolved and a later one of its wallet may reference it, so the
+   * pass evaluates no other candidate of that wallet.
+   */
+  readonly holdsWallet: boolean;
+}
+
+const DEFERRED: Handled = { outcome: undefined, holdsWallet: true };
+const NOT_RECORDED: Handled = { outcome: undefined, holdsWallet: false };
+
+/** A candidate whose claim brought no row back; its wallet is left alone. */
+function skippedOnClaim(candidate: WagerTransaction): Resolution {
+  return { outcome: 'SKIPPED', transaction: candidate, heldElsewhere: true };
 }
 
 function assertPositiveInteger(value: number, name: string): void {
@@ -74,7 +100,8 @@ function assertPositiveInteger(value: number, name: string): void {
  *
  * A transient failure writes nothing and counts no attempt: the transaction is still due on the
  * next pass. One tied to the candidate (a lock wait past lock_timeout, a deadlock, a serialization
- * failure) leaves it for the next pass and the pass goes on; any other stops the pass. Any other
+ * failure) leaves it, and the later candidates of its wallet, for the next pass, and the pass goes
+ * on with the other wallets; any other stops the pass. Any other
  * failure is recovered in a new run under the same lock: the transaction waits one more backoff
  * step, or at the retry limit becomes FAILED. A pass in which neither could record any of its due
  * transactions throws PendingReferencesStalledError, so the loop backs off instead of reading the
@@ -118,25 +145,37 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       skipped: 0,
     };
     // In sequence, oldest first: a transaction resolved here is committed before the next one,
-    // which may reference it, is read.
+    // which may reference it, is read. A reference is always of the same wallet, so once one
+    // candidate of a wallet is left unresolved (held by another instance, or put off by a transient
+    // failure), the later ones of that wallet wait for the next pass instead of being decided
+    // against it.
+    const heldWallets = new Set<string>();
+    let examined = 0;
     let recorded = 0;
     for (const candidate of due) {
-      const outcome = await this.resolve(candidate);
+      if (heldWallets.has(candidate.walletId)) {
+        continue;
+      }
+      examined += 1;
+      const { outcome, holdsWallet } = await this.resolve(candidate);
+      if (holdsWallet) {
+        heldWallets.add(candidate.walletId);
+      }
       if (outcome !== undefined) {
         counts[COUNTED_AS[outcome]] += 1;
         recorded += 1;
       }
     }
-    if (due.length > 0 && recorded === 0) {
+    if (examined > 0 && recorded === 0) {
       // Every candidate is still due and would be read again at once: the loop backs off instead.
       throw new PendingReferencesStalledError();
     }
     // A candidate whose settlement and recovery both failed is examined but counted nowhere else.
-    return { examined: due.length, ...counts };
+    return { examined, ...counts };
   }
 
-  /** One candidate, from settlement to log line. Undefined when nothing could be recorded. */
-  private async resolve(candidate: WagerTransaction): Promise<Outcome | undefined> {
+  /** One candidate, from settlement to log line. */
+  private async resolve(candidate: WagerTransaction): Promise<Handled> {
     const startedAt = performance.now();
     // The one of the request that stored it, shared by the events and log lines of the resolution;
     // a new one for a row stored before it was kept.
@@ -146,29 +185,29 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       resolution = await this.runner.run(() => this.settle(candidate, correlationId));
     } catch (error) {
       if (this.isTransient(candidate, correlationId, 'SETTLE', error)) {
-        return undefined;
+        return DEFERRED;
       }
       this.logFailure(candidate, correlationId, 'SETTLE', error);
       try {
         resolution = await this.runner.run(() => this.recover(candidate));
       } catch (recoveryError) {
         if (this.isTransient(candidate, correlationId, 'RECOVER', recoveryError)) {
-          return undefined;
+          return DEFERRED;
         }
         // The transaction is unchanged and still due: the next pass evaluates it again.
         this.logFailure(candidate, correlationId, 'RECOVER', recoveryError);
-        return undefined;
+        return NOT_RECORDED;
       }
     }
     this.record(resolution, correlationId, performance.now() - startedAt);
-    return resolution.outcome;
+    return { outcome: resolution.outcome, holdsWallet: resolution.heldElsewhere === true };
   }
 
   /** The body of a settlement run, in the statement order the schema demands. */
   private async settle(candidate: WagerTransaction, correlationId: string): Promise<Resolution> {
     const wallet = await this.claimAndLock(candidate);
     if (wallet === undefined) {
-      return { outcome: 'SKIPPED', transaction: candidate };
+      return skippedOnClaim(candidate);
     }
     // Read right after the lock and shared by the transaction, the ledger entry and the events.
     const now = this.clock.now();
@@ -210,7 +249,7 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
    */
   private async recover(candidate: WagerTransaction): Promise<Resolution> {
     if ((await this.claimAndLock(candidate)) === undefined) {
-      return { outcome: 'SKIPPED', transaction: candidate };
+      return skippedOnClaim(candidate);
     }
     const now = this.clock.now();
     const tx = await this.reread(candidate.id);

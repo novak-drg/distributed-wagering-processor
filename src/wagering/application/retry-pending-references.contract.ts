@@ -1,4 +1,8 @@
 export interface RetryPendingReferencesReport {
+  /**
+   * Due transactions the pass evaluated. The later ones of a wallet whose earlier candidate was
+   * left unresolved wait for the next pass and are not counted.
+   */
   readonly examined: number;
   readonly processed: number;
   readonly rejected: number;

@@ -5,9 +5,11 @@ import { FailureCode } from '../../../src/wagering/domain/failure-code.ts';
 import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { WagerTransactionStatus } from '../../../src/wagering/domain/wager-transaction-status.ts';
+import type { WalletRepository } from '../../../src/wallet/domain/wallet-repository.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import {
+  bound,
   brl,
   command,
   createHarness,
@@ -33,6 +35,7 @@ import {
   linesOf,
   report,
   runnerOver,
+  waitingChain,
   waitingCount,
 } from './support.ts';
 
@@ -554,6 +557,78 @@ describe('one pass', () => {
       for (const wallet of [locked, ...free]) {
         await expectReconciled(db, wallet.id);
       }
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'after a lock timeout leaves the rest of that wallet to the next pass, so a chain of the wallet resolves in order',
+    async () => {
+      const { wallet, win, rollback, other, otherWallet } = await waitingChain(db, T0);
+      // Another session holds the wallet just past the lock wait of the WIN's run, then lets go:
+      // by the time the pass reaches the ROLLBACK the wallet is free.
+      const holder = await holdWalletLock(observer, wallet.id);
+      let released = false;
+      const letGo = async (): Promise<void> => {
+        if (!released) {
+          released = true;
+          await holder.release();
+        }
+      };
+      const { worker, logger } = createWorker(db, {
+        clock: new FixedClock(at(T0, 3_010)),
+        runner: runnerOver(db.orm, 200),
+        maxAttempts: 1,
+        wallets: (real): WalletRepository => ({
+          ...bound(real),
+          lockById: async (id) => {
+            try {
+              return await real.lockById(id);
+            } catch (error) {
+              await letGo();
+              throw error;
+            }
+          },
+        }),
+      });
+      let pass: RetryPendingReferencesReport;
+      try {
+        pass = await worker.runOnce();
+      } finally {
+        await letGo();
+      }
+
+      // The WIN was put off, the ROLLBACK of the same wallet not evaluated, the other wallet settled.
+      expect(pass).toEqual(report({ examined: 2, processed: 1 }));
+      expect(
+        linesOf(logger, 'pending reference resolution deferred').map((l) => l.fields.transactionId),
+      ).toEqual([win.id]);
+      expect(
+        linesOf(logger, 'pending reference handled').map((l) => l.fields.transactionId),
+      ).toEqual([other.id]);
+      for (const waiting of [win, rollback]) {
+        expect(await storedTransaction(db, waiting.id)).toMatchObject({
+          status: 'PENDING_REFERENCE',
+          attempts: 1,
+        });
+      }
+
+      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 2 }));
+      expect(await storedTransaction(db, rollback.id)).toMatchObject({
+        status: 'PROCESSED',
+        failureCode: null,
+        referenceTransactionId: win.id,
+      });
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [expect.any(String), 'DEBIT'],
+        [win.id, 'CREDIT'],
+        [rollback.id, 'DEBIT'],
+      ]);
+      await expectReconciled(db, wallet.id);
+      await expectReconciled(db, otherWallet.id);
     },
     TIMEOUT_MS,
   );
