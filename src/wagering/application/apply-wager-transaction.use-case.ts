@@ -68,9 +68,10 @@ function assertText(value: unknown, field: string, maxLength: number): void {
 }
 
 /**
- * The fields the payload hash needs, checked first. The queue builds commands too, so this does
- * not rely on the HTTP schema: blank, unstorable or overlong text, or an unknown kind, never
- * reaches the hash or the database.
+ * The fields the payload hash needs, checked first and without trusting the caller's parsing:
+ * blank, unstorable or overlong text, or an unknown kind, never reaches the hash or the database.
+ * Which characters an idempotency key may hold is not checked here: the API and the queue parse the
+ * key with the same schema (idempotencyKeySchema) before they build a command.
  */
 function assertCommandFields(command: SubmitWagerTransactionCommand): void {
   assertText(command.idempotencyKey, 'idempotencyKey', IDEMPOTENCY_KEY_MAX_LENGTH);

@@ -87,7 +87,9 @@ import { WageringPersistenceModule } from './infrastructure/persistence/wagering
         }),
     },
     {
-      // A fifth of the pool per wallet, waiting in line as long as a run may wait for the row lock.
+      // A fifth of the pool per wallet, waiting in line as long as the transaction runner's default
+      // lock timeout (5 s): the default, not the TRANSACTION_RUNNER_OPTIONS the runner receives, so
+      // overriding those leaves this deadline unchanged.
       provide: WALLET_ADMISSION_OPTIONS,
       inject: [APP_CONFIG],
       useFactory: (config: AppConfig): WalletAdmissionOptions => ({
