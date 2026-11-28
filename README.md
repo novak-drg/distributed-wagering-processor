@@ -388,7 +388,7 @@ O enunciado conta o teste de carga como diferencial (seção 14) e pede ambiente
 ```bash
 bun run infra:up
 bun run test:load -- --quick   # plano rápido: uma repetição de 4 s por bloco, cerca de 2 minutos
-bun run test:load              # plano completo: três repetições de 8 s por bloco, cerca de 10 minutos
+bun run test:load              # plano completo: três repetições de 8 s por bloco, cerca de 11 minutos
 ```
 
 O comando sobe as próprias instâncias da aplicação (uma e depois três, como processos no host) sobre um banco e filas criados só para a execução, e apaga tudo no fim; o banco `wagering` e as filas do projeto não recebem nenhuma linha. Para cada grupo de instâncias, roda cinco cenários em laço fechado: carteiras distintas, uma carteira quente, a quente ao lado de carteiras frias, uma mistura com replays, conflitos e reversões, e a entrada pela fila. No fim de cada repetição confere, no banco da execução, saldo igual ao ledger, nenhum débito duplicado, nenhum saldo negativo, outbox publicada e livros fechados. Sai com `0` se tudo passou, `1` se uma conferência falhou ou um bloco não rodou, `2` para argumento inválido e `130` se interrompido; nunca falha por ser lento. Grava `load-results/<data>-<id>/` (ignorada pelo git) com `report.md` e `report.json`. Não rode junto com as suítes de integração ou de processos.
