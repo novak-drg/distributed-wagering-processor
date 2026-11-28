@@ -40,6 +40,11 @@ export interface CreateTestDatabaseOptions {
 // CREATE DATABASE needs a connection to some other database; MikroORM uses this one by default.
 const MANAGEMENT_DATABASE = 'postgres';
 
+/** The name and the message of a failure, for a message that joins several. */
+function summaryOf(failure: unknown): string {
+  return failure instanceof Error ? `${failure.name}: ${failure.message}` : String(failure);
+}
+
 /**
  * CREATE DATABASE with a unique name, then every migration up. Ledger, transactions and wallets
  * refuse DELETE and TRUNCATE, so each test file gets its own database instead of cleaning one.
@@ -100,9 +105,13 @@ export async function createTestDatabase(
       } catch (error) {
         failures.push(error);
       }
-      // A failed drop does not hide what the check found, nor the other way round.
+      // A failed drop does not hide what the check found, nor the other way round: the message
+      // itself carries both, since a runner may print only the message of an AggregateError.
       if (failures.length > 1) {
-        throw new AggregateError(failures, 'the ledger check and the drop of the database failed');
+        throw new AggregateError(
+          failures,
+          `the ledger check and the drop of the database failed: ${failures.map(summaryOf).join(' | ')}`,
+        );
       }
       if (failures.length === 1) {
         throw failures[0];
