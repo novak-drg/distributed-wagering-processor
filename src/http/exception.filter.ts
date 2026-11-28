@@ -173,6 +173,21 @@ interface HttpRequestLike {
   readonly originalUrl?: string;
 }
 
+/** Path only: the query string may carry sensitive values. */
+function pathOf(request: HttpRequestLike): string {
+  return (request.originalUrl ?? request.url ?? '').split('?')[0] ?? '';
+}
+
+/** The `code` of a 4xx error body, which names the refusal; undefined for any other answer. */
+function refusalCode(result: HttpResult): string | undefined {
+  if (result.status < 400 || result.status >= 500) {
+    return undefined;
+  }
+  const { body } = result;
+  const code = typeof body === 'object' && body !== null ? Reflect.get(body, 'code') : undefined;
+  return typeof code === 'string' ? code : undefined;
+}
+
 /**
  * Global filter: every error of an HTTP request leaves through here with the single error body.
  * Use-case outcomes (results, conflicts, not found) are values mapped by the presenters, not here.
@@ -191,20 +206,20 @@ export class ApiExceptionFilter implements ExceptionFilter {
     }
     const http = host.switchToHttp();
     const response: unknown = http.getResponse();
+    const request = http.getRequest<HttpRequestLike>();
     if (getCorrelationId() !== undefined) {
-      this.respond(exception, response);
+      this.respond(exception, request, response);
       return;
     }
     // Errors raised before the logging middleware ran (the body parser, a malformed path) have no
     // correlation id yet, and the middleware never writes their "request completed" line.
-    const request = http.getRequest<HttpRequestLike>();
     const correlationId = resolveCorrelationId(request.headers[CORRELATION_ID_HEADER]);
     runWithCorrelationId(correlationId, () => {
       const adapter = this.adapterHost.httpAdapter;
       if (!adapter.isHeadersSent(response)) {
         adapter.setHeader(response, CORRELATION_ID_HEADER, correlationId);
       }
-      const statusCode = this.respond(exception, response);
+      const statusCode = this.respond(exception, request, response);
       if (statusCode !== undefined) {
         this.logCompletion(request, statusCode);
       }
@@ -213,16 +228,33 @@ export class ApiExceptionFilter implements ExceptionFilter {
 
   /** The line of the logging middleware, without the duration: the start time is unknown here. */
   private logCompletion(request: HttpRequestLike, statusCode: number): void {
-    // Path only: the query string may carry sensitive values.
-    const path = (request.originalUrl ?? request.url ?? '').split('?')[0] ?? '';
+    const path = pathOf(request);
     this.logger[requestLogLevel(path)](
       { method: request.method, path, statusCode },
       'request completed',
     );
   }
 
+  /**
+   * One line per client error, at the level of the request's completion line: the status and the
+   * code of the error body. Never its message or details, which may name fields of the request.
+   */
+  private logRefusal(request: HttpRequestLike, result: HttpResult): void {
+    const code = refusalCode(result);
+    if (code !== undefined) {
+      this.logger[requestLogLevel(pathOf(request))](
+        { statusCode: result.status, code },
+        'request refused',
+      );
+    }
+  }
+
   /** Sends the error response; returns its status, or undefined when headers were already sent. */
-  private respond(exception: unknown, response: unknown): number | undefined {
+  private respond(
+    exception: unknown,
+    request: HttpRequestLike,
+    response: unknown,
+  ): number | undefined {
     const { result, log, transientReason } = toErrorResponse(exception);
     if (transientReason !== undefined) {
       this.metrics.increment('transient_failures_total', { reason: transientReason });
@@ -239,6 +271,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
       adapter.setHeader(response, name, value);
     }
     adapter.reply(response, result.body, result.status);
+    this.logRefusal(request, result);
     return result.status;
   }
 }
