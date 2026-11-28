@@ -48,6 +48,8 @@ export class PostgresChecker implements DependencyChecker, OnApplicationShutdown
     this.pool.on('error', () => {});
   }
 
+  // Takes no signal: the pool's own timeouts already bound the connection, the statement and the
+  // answer, and the connection of a check that fails is closed.
   async check(): Promise<void> {
     const client = await this.pool.connect();
     try {
@@ -65,16 +67,22 @@ export class PostgresChecker implements DependencyChecker, OnApplicationShutdown
   }
 }
 
-/** SQS is reachable and every queue the service uses exists: one GetQueueUrl each, in parallel. */
+/**
+ * SQS is reachable and every queue the service uses exists: one GetQueueUrl each, in parallel. The
+ * calls carry the check's signal, so a check that ran out of time does not leave them waiting for
+ * the client's own timeout, probe after probe.
+ */
 export class SqsChecker implements DependencyChecker {
   constructor(
     private readonly client: SQSClient,
     private readonly queueNames: readonly string[],
   ) {}
 
-  async check(): Promise<void> {
+  async check(signal: AbortSignal): Promise<void> {
     await Promise.all(
-      this.queueNames.map((name) => this.client.send(new GetQueueUrlCommand({ QueueName: name }))),
+      this.queueNames.map((name) =>
+        this.client.send(new GetQueueUrlCommand({ QueueName: name }), { abortSignal: signal }),
+      ),
     );
   }
 }
