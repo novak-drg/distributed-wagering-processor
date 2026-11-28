@@ -17,5 +17,5 @@
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "test", "migrations"]
+  "include": ["src", "tools", "test", "migrations"]
 }

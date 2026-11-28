@@ -1,7 +1,7 @@
 import type { SQSClient } from '@aws-sdk/client-sqs';
-import { loadConfig } from '../config/env.schema.ts';
-import { QueueUrls } from '../messaging/sqs/queue-urls.ts';
-import { createSqsClient } from '../messaging/sqs/sqs.client.ts';
+import { loadConfig } from '../src/config/env.schema.ts';
+import { QueueUrls } from '../src/messaging/sqs/queue-urls.ts';
+import { createSqsClient } from '../src/messaging/sqs/sqs.client.ts';
 import { failureOf, parseLimit, type RedriveSummary, redrive } from './dead-letter-redrive.ts';
 
 // bun run dlq:redrive -- [--limit <n>]: moves dead letters back to the wager queue (see

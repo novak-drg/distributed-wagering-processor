@@ -10,10 +10,10 @@ import {
   type SendMessageCommandInput,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
-import { ConfigError } from '../config/env.schema.ts';
-import { SQS_CALL_TIMEOUT_MS } from '../messaging/sqs/sqs.client.ts';
-import { TRACE_CONTEXT_ATTRIBUTE_NAMES } from '../messaging/sqs/sqs-tracing.ts';
-import { safeErrorFields } from '../shared/error-fields.ts';
+import { ConfigError } from '../src/config/env.schema.ts';
+import { SQS_CALL_TIMEOUT_MS } from '../src/messaging/sqs/sqs.client.ts';
+import { TRACE_CONTEXT_ATTRIBUTE_NAMES } from '../src/messaging/sqs/sqs-tracing.ts';
+import { safeErrorFields } from '../src/shared/error-fields.ts';
 
 // Moves dead letters back to the wager queue in the order the DLQ hands them out, whatever their
 // reason. Each copy keeps the body, the group and the trace attributes under a new deduplication

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { MikroORM } from '@mikro-orm/postgresql';
-import { ledgerCheckOrmOptions } from '../../../src/tools/check-ledger.ts';
 import type { WalletRow } from '../../../src/wallet/infrastructure/persistence/wallet.record.ts';
+import { ledgerCheckOrmOptions } from '../../../tools/check-ledger.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import {
   insertProcessedTransaction,

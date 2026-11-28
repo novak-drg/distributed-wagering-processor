@@ -258,11 +258,11 @@ export async function checkedBooksOf(db: TestDatabase): Promise<CheckedBooks> {
 // The repository root, where `bun run` finds the command.
 const ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 
-/** `bun run src/tools/check-ledger.ts` against the test database: exit code and both outputs. */
+/** `bun run tools/check-ledger.ts` against the test database: exit code and both outputs. */
 export async function runLedgerCheck(
   db: TestDatabase,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn([process.execPath, 'run', 'src/tools/check-ledger.ts'], {
+  const child = Bun.spawn([process.execPath, 'run', 'tools/check-ledger.ts'], {
     cwd: ROOT,
     env: { ...process.env, ...integrationEnv({ DATABASE_NAME: db.name }) },
     stdout: 'pipe',

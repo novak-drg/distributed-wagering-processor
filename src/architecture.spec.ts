@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const SRC = import.meta.dir;
+/** The command-line tools, beside `src`: they are not part of the application that runs. */
+const TOOLS = join(SRC, '..', 'tools');
 
 interface Layer {
   name: string;
@@ -386,10 +388,10 @@ const LAYERS: Layer[] = [
   },
   {
     name: 'tools',
-    dir: join(SRC, 'tools'),
+    dir: TOOLS,
     // Command-line tools: the configuration, the SQS client, tracing and the common helpers.
     allowedDirs: [
-      join(SRC, 'tools'),
+      TOOLS,
       join(SRC, 'shared'),
       join(SRC, 'config'),
       join(SRC, 'messaging', 'sqs'),
@@ -411,7 +413,7 @@ const LAYERS: Layer[] = [
       join(SRC, 'wagering', 'messaging', 'wager-transaction-message.schema.ts'),
     ],
     allowedPackages: ['@aws-sdk/client-sqs', '@mikro-orm/', 'node:', 'reflect-metadata'],
-    anchor: join(SRC, 'tools', 'check-ledger.ts'),
+    anchor: join(TOOLS, 'check-ledger.ts'),
   },
   {
     name: 'app',
@@ -707,7 +709,7 @@ import b from '@opentelemetry/sdk-trace';`;
     // layer | a file of it | an import it may not make
     const REAL = [
       'wallet/infrastructure/persistence | wallet/infrastructure/persistence/wallet.mapper.ts | messaging/domain/outbox-message.ts',
-      'tools | tools/check-ledger.ts | wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts',
+      'tools | ../tools/check-ledger.ts | wallet/infrastructure/persistence/mikro-orm-wallet.repository.ts',
       'workers | workers/workers.module.ts | wagering/http/wager-transactions.controller.ts',
       'wagering/messaging | wagering/messaging/wager-transaction-message.handler.ts | messaging/sqs/sqs-queue-consumer.ts',
     ].map((row) => row.split(' | ') as [string, string, string]);
@@ -757,7 +759,8 @@ describe('import boundaries', () => {
 
   it('keeps every ORM record import inside persistence or the ORM config', () => {
     // This file is skipped: its tests hold import statements as text.
-    const files = [...new Bun.Glob('**/*.ts').scanSync({ cwd: SRC, absolute: true })]
+    const files = [SRC, TOOLS]
+      .flatMap((cwd) => [...new Bun.Glob('**/*.ts').scanSync({ cwd, absolute: true })])
       .filter((file) => file !== import.meta.path)
       .sort();
     const violations = files.flatMap((file) =>

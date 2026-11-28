@@ -1,17 +1,17 @@
 import 'reflect-metadata';
 import { MikroORM } from '@mikro-orm/postgresql';
-import { type AppConfig, ConfigError, loadConfig } from '../config/env.schema.ts';
-import { buildMikroOrmOptions } from '../database/mikro-orm.config.ts';
-import { MikroOrmTransactionRunner } from '../database/mikro-orm-transaction-runner.ts';
-import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
-import type { MoneySum } from '../shared/money-sum.ts';
+import { type AppConfig, ConfigError, loadConfig } from '../src/config/env.schema.ts';
+import { buildMikroOrmOptions } from '../src/database/mikro-orm.config.ts';
+import { MikroOrmTransactionRunner } from '../src/database/mikro-orm-transaction-runner.ts';
+import { safeErrorFieldsWithoutStack } from '../src/shared/error-fields.ts';
+import type { MoneySum } from '../src/shared/money-sum.ts';
 import {
   checkLedgerBooks,
   type LedgerBooksCheck,
-} from '../wallet/application/check-ledger-books.ts';
-import type { LedgerBooks, SideTotals } from '../wallet/domain/ledger-books.ts';
-import { SystemAccount } from '../wallet/domain/system-account.ts';
-import { MikroOrmLedgerBooksReader } from '../wallet/infrastructure/persistence/mikro-orm-ledger-books-reader.ts';
+} from '../src/wallet/application/check-ledger-books.ts';
+import type { LedgerBooks, SideTotals } from '../src/wallet/domain/ledger-books.ts';
+import { SystemAccount } from '../src/wallet/domain/system-account.ts';
+import { MikroOrmLedgerBooksReader } from '../src/wallet/infrastructure/persistence/mikro-orm-ledger-books-reader.ts';
 
 // Checks that the double-entry books close in every currency: both sides sum to zero, every
 // wallet's stored balance matches its own entries and every wallet entry has the counterpart that

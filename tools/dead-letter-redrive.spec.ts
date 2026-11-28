@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import type { Message } from '@aws-sdk/client-sqs';
-import { ConfigError } from '../config/env.schema.ts';
-import { deadLetterMessage } from '../messaging/sqs/dead-letter.ts';
+import { ConfigError } from '../src/config/env.schema.ts';
+import { deadLetterMessage } from '../src/messaging/sqs/dead-letter.ts';
 import {
   DeadLetterNotDeletedError,
   EXIT_CODES,

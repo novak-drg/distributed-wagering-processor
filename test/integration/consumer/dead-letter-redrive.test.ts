@@ -5,7 +5,7 @@ import { SendMessageCommand, type SQSClient } from '@aws-sdk/client-sqs';
 import type { MikroORM } from '@mikro-orm/postgresql';
 import { deadLetterMessage } from '../../../src/messaging/sqs/dead-letter.ts';
 import { createSqsClient } from '../../../src/messaging/sqs/sqs.client.ts';
-import { failureOf, type RedriveSummary, redrive } from '../../../src/tools/dead-letter-redrive.ts';
+import { failureOf, type RedriveSummary, redrive } from '../../../tools/dead-letter-redrive.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { integrationConfig, integrationEnv } from '../support/env.ts';
 import { markSensitiveAmount, recordLogLine } from '../support/log-hygiene.ts';
