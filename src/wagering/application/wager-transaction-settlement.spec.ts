@@ -252,7 +252,6 @@ describe('WagerTransactionSettlement.settle: a reversal of a settled BET', () =>
   it.each([
     ['a REFUND after a WIN', WagerTransactionKind.Refund, WON],
     ['a REFUND after a LOSS', WagerTransactionKind.Refund, LOST],
-    ['a ROLLBACK of the BET after a WIN', WagerTransactionKind.Rollback, WON],
   ] as const)(
     '%s is rejected as REFERENCE_ALREADY_SETTLED, with neither entry nor counterpart',
     async (_label, kind, settlements) => {
@@ -272,14 +271,28 @@ describe('WagerTransactionSettlement.settle: a reversal of a settled BET', () =>
     },
   );
 
+  it('a REFUND of a BET not settled credits the stake back, after one lookup of the BET', async () => {
+    const tx = transaction(WagerTransactionKind.Refund, true);
+    const settlementLookups: string[] = [];
+
+    const result = await settlement(reference(WagerTransactionKind.Bet), {
+      settlements: NO_SETTLEMENTS,
+      settlementLookups,
+    }).settle(tx, wallet(), NOW);
+
+    expect(tx.status).toBe(WagerTransactionStatus.Processed);
+    expect(settledMovement(result)?.entry.direction).toBe(LedgerDirection.Credit);
+    expect(settlementLookups).toEqual(['reference-1']);
+  });
+
   it.each([
-    ['a REFUND of a BET not settled', WagerTransactionKind.Refund, NO_SETTLEMENTS],
-    ['a ROLLBACK of a BET not settled', WagerTransactionKind.Rollback, NO_SETTLEMENTS],
-    ['a ROLLBACK of the BET after a LOSS', WagerTransactionKind.Rollback, LOST],
+    ['not settled', NO_SETTLEMENTS],
+    ['after a WIN', WON],
+    ['after a LOSS', LOST],
   ] as const)(
-    '%s credits the stake back, after one lookup of the BET',
-    async (_label, kind, settlements) => {
-      const tx = transaction(kind, true);
+    'a ROLLBACK of the BET %s credits the stake back without looking the settlements up',
+    async (_label, settlements) => {
+      const tx = transaction(WagerTransactionKind.Rollback, true);
       const settlementLookups: string[] = [];
 
       const result = await settlement(reference(WagerTransactionKind.Bet), {
@@ -289,7 +302,8 @@ describe('WagerTransactionSettlement.settle: a reversal of a settled BET', () =>
 
       expect(tx.status).toBe(WagerTransactionStatus.Processed);
       expect(settledMovement(result)?.entry.direction).toBe(LedgerDirection.Credit);
-      expect(settlementLookups).toEqual(['reference-1']);
+      expect(settledMovement(result)?.counterpart.account).toBe(SystemAccount.Stakes);
+      expect(settlementLookups).toEqual([]);
     },
   );
 

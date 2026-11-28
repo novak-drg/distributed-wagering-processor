@@ -254,25 +254,22 @@ describe('evaluateReference of a settled BET', () => {
     ).toEqual(rejected(FailureCode.ReferenceAlreadySettled));
   });
 
-  it('rejects a ROLLBACK of the BET after a WIN as REFERENCE_ALREADY_SETTLED', () => {
-    expect(
-      evaluateReference(
-        request(WagerTransactionKind.Rollback),
-        stored(WagerTransactionKind.Bet),
-        WON,
-      ),
-    ).toEqual(rejected(FailureCode.ReferenceAlreadySettled));
-  });
-
-  it('accepts a ROLLBACK of the BET after a LOSS: a LOSS moved nothing', () => {
-    expect(
-      evaluateReference(
-        request(WagerTransactionKind.Rollback),
-        stored(WagerTransactionKind.Bet),
-        LOST,
-      ),
-    ).toEqual(ACCEPT);
-  });
+  it.each([
+    ['WIN', WON],
+    ['LOSS', LOST],
+    ['WIN and a LOSS', BOTH],
+  ] as const)(
+    'accepts a ROLLBACK of the BET after a %s: a ROLLBACK is the correction',
+    (_label, facts) => {
+      expect(
+        evaluateReference(
+          request(WagerTransactionKind.Rollback),
+          stored(WagerTransactionKind.Bet),
+          facts,
+        ),
+      ).toEqual(ACCEPT);
+    },
+  );
 
   it.each([WagerTransactionKind.Win, WagerTransactionKind.Loss])(
     'still accepts a %s of a BET a WIN and a LOSS settled',
