@@ -5,7 +5,10 @@ export interface QueueMessage {
   readonly body: string;
   /** 1 on the first delivery. */
   readonly receiveCount: number;
-  /** From the correlationId message attribute when it is safe, otherwise a new id. */
+  /**
+   * From the correlationId message attribute when it is safe, otherwise the broker's message id,
+   * so every delivery of the message carries the same one.
+   */
   readonly correlationId: string;
 }
 

@@ -6,6 +6,7 @@ import { createTestQueues, type TestQueues } from '../support/queues.ts';
 import { wagerMessage } from '../support/wager-messages.ts';
 import {
   createObserver,
+  eventsOf,
   inboxRow,
   ledgerOf,
   newWallet,
@@ -169,6 +170,43 @@ describe('retries of a transient failure', () => {
       expect((await transactionsOf(db, wallet.id)).map((tx) => tx.status)).toEqual(['PROCESSED']);
       expect((await inboxRow(db, message.messageId))?.processedAt).not.toBeNull();
       expect(await queues.counts('dlq')).toEqual({ visible: 0, notVisible: 0 });
+      await expectInvariant(db, harness, wallet.id);
+    });
+  });
+
+  it('keeps one correlation id across the deliveries of a message sent without one', async () => {
+    await scenario(3, async ({ queues, harness, lock, start }) => {
+      const wallet = await newWallet(db);
+      const held = await lock(wallet.id);
+      const message = wagerMessage(wallet);
+      // The message of section 10 carries no correlationId attribute.
+      const brokerMessageId = await queues.send(JSON.stringify(message), { groupId: wallet.id });
+
+      start();
+      await pollUntil('the first retry', async () => (retriesOf(harness) >= 1 ? true : undefined));
+      await held.release();
+      await pollUntil('the message processed', async () =>
+        harness.logger
+          .withMessage('queue message handled')
+          .find((line) => line.fields.reason === 'PROCESSED'),
+      );
+
+      const handled = harness.logger.withMessage('queue message handled');
+      expect(
+        handled.map((line) => [line.fields.receiveCount, line.fields.reason, line.correlationId]),
+      ).toEqual([
+        [1, 'LOCK_TIMEOUT', brokerMessageId],
+        [2, 'PROCESSED', brokerMessageId],
+      ]);
+      const [transaction] = await transactionsOf(db, wallet.id);
+      const [stored] = await db.sql<{ correlation_id: string | null }>(
+        'SELECT correlation_id FROM wager_transactions WHERE id = ?',
+        [transaction?.id],
+      );
+      expect(stored?.correlation_id).toBe(brokerMessageId);
+      const events = await eventsOf(db, transaction?.id ?? '');
+      expect(events.length).toBeGreaterThan(0);
+      expect(events.every((event) => event.payload.correlationId === brokerMessageId)).toBe(true);
       await expectInvariant(db, harness, wallet.id);
     });
   });

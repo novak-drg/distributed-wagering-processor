@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -14,10 +15,10 @@ import {
   type Tracer,
   trace,
 } from '@opentelemetry/api';
-import { resolveCorrelationId } from '../../observability/logging/http-logging.middleware.ts';
 import { runWithCorrelationId } from '../../observability/logging/request-context.ts';
 import type { ApplicationLogger } from '../../shared/application-logger.ts';
 import { exponentialBackoffMs } from '../../shared/backoff.ts';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import { safeErrorFields } from '../../shared/error-fields.ts';
 import type { Metrics } from '../../shared/metrics.ts';
 import {
@@ -98,6 +99,17 @@ function receiveCountOf(value: string | undefined): number {
   return value !== undefined && Number.isSafeInteger(count) && count >= 1 ? count : 1;
 }
 
+/**
+ * The correlationId attribute when it is safe; otherwise the broker's message id, which every
+ * delivery of the message shares, so its handlings can be followed by one id.
+ */
+function correlationIdOf(attribute: string | undefined, brokerMessageId: string): string {
+  if (isCorrelationId(attribute)) {
+    return attribute;
+  }
+  return isCorrelationId(brokerMessageId) ? brokerMessageId : randomUUID();
+}
+
 function receivedFrom(message: Message): Received | undefined {
   const { MessageId, ReceiptHandle, Attributes, MessageAttributes } = message;
   // SQS always sends both; without a receipt handle the message can be neither deleted nor
@@ -111,7 +123,7 @@ function receivedFrom(message: Message): Received | undefined {
       brokerMessageId: MessageId,
       body: message.Body ?? '',
       receiveCount: receiveCountOf(Attributes?.ApproximateReceiveCount),
-      correlationId: resolveCorrelationId(MessageAttributes?.correlationId?.StringValue),
+      correlationId: correlationIdOf(MessageAttributes?.correlationId?.StringValue, MessageId),
     },
     receiptHandle: ReceiptHandle,
     groupId: groupId === undefined || groupId === '' ? UNKNOWN_GROUP : groupId,

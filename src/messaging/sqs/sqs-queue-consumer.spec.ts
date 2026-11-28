@@ -732,6 +732,47 @@ describe('SqsQueueConsumer', () => {
     expect(logger.withMessage('queue message handler failed')).toEqual([]);
   });
 
+  it('gives a message without a correlation id its broker id, the same on every delivery', async () => {
+    const { sqs, script, logger, consumer, stop } = setup({
+      A1: { action: 'RETRY', reason: 'LOCK_TIMEOUT' },
+    });
+    const withoutCorrelation = (receiveCount: number) =>
+      sqsMessage('A1', 'A', receiveCount, { MessageAttributes: {} });
+    sqs.push(withoutCorrelation(1));
+    sqs.push(withoutCorrelation(2));
+
+    consumer.start();
+    await sqs.receivesStarted(3);
+    await stop();
+
+    expect(script.handled.map((message) => message.correlationId)).toEqual([
+      'broker-A1',
+      'broker-A1',
+    ]);
+    expect(script.correlations).toEqual(['broker-A1', 'broker-A1']);
+    expect(logger.withMessage('queue message handled').map((line) => line.correlationId)).toEqual([
+      'broker-A1',
+      'broker-A1',
+    ]);
+  });
+
+  it('falls back to a new id when neither the attribute nor the broker id is a safe correlation id', async () => {
+    const { sqs, script, consumer, stop } = setup();
+    sqs.push(
+      sqsMessage('A1', 'A', 1, {
+        MessageId: 'not a safe id',
+        MessageAttributes: {},
+      }),
+    );
+
+    consumer.start();
+    await sqs.receivesStarted(2);
+    await stop();
+
+    expect(script.handled[0]?.brokerMessageId).toBe('not a safe id');
+    expect(script.handled[0]?.correlationId).toMatch(UUID);
+  });
+
   it('reads a missing or invalid receive count as 1, a missing group as unknown-group, and replaces an unsafe correlation id', async () => {
     const { sqs, script, consumer, stop } = setup({
       A1: { action: 'DEAD_LETTER', reason: 'INVALID_MESSAGE', detail: 'body: is not valid JSON' },
@@ -752,7 +793,7 @@ describe('SqsQueueConsumer', () => {
 
     const [a1, b1] = script.handled;
     expect(a1?.receiveCount).toBe(1);
-    expect(a1?.correlationId).toMatch(UUID);
+    expect(a1?.correlationId).toBe('broker-A1');
     expect(b1?.receiveCount).toBe(1);
     expect(script.correlations[0]).toBe(a1?.correlationId);
     const [copy] = sqs.of('SendMessage');
