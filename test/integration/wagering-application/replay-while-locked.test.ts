@@ -8,10 +8,11 @@ import type {
   ApplyWagerTransactionOutcome,
   SubmitWagerTransactionCommand,
 } from '../../../src/wagering/application/apply-wager-transaction.contract.ts';
+import { holdWalletLock } from '../consumer/support.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { newId, openWallet } from '../support/fixtures.ts';
 import { markSensitiveAmount } from '../support/log-hygiene.ts';
-import { pollUntil } from '../support/poll.ts';
+import { LOCK_NOT_AVAILABLE, lockState, settledWithoutWaiting } from '../support/wallet-lock.ts';
 import {
   bound,
   brl,
@@ -29,6 +30,7 @@ import {
   tablesSnapshot,
   transactionsOf,
   type WalletRef,
+  waitForLockWaiters,
 } from './support.ts';
 
 // Balances these tests expect: no log line may hold them.
@@ -39,7 +41,6 @@ markSensitiveAmount('75.00', '50.00');
 // holds the wallet row locked for the whole run, and PostgreSQL is asked whether any session is
 // blocked by it; nothing sleeps.
 
-const LOCK_NOT_AVAILABLE = '55P03';
 const TIMEOUT_MS = 30_000;
 const CONTEXT: ApplyContext = { correlationId: 'correlation-replay-while-locked' };
 
@@ -55,92 +56,6 @@ afterAll(async () => {
   await observer?.close(true);
   await db?.drop();
 });
-
-/** Takes the wallet's row lock on a connection of the observer and keeps it until `release`. */
-async function holdWalletLock(
-  walletId: string,
-): Promise<{ pid: number; release(): Promise<void> }> {
-  let reportPid: (pid: number) => void = () => {};
-  const locked = new Promise<number>((resolve) => {
-    reportPid = resolve;
-  });
-  let release: () => void = () => {};
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const holding = observer.em.fork().transactional(async (em) => {
-    const [row] = await em.execute<{ pid: number }[]>(
-      'SELECT pg_backend_pid() AS pid FROM wallets WHERE id = ? FOR UPDATE',
-      [walletId],
-    );
-    if (row === undefined) {
-      throw new Error('the wallet does not exist');
-    }
-    reportPid(row.pid);
-    await released;
-  });
-  const pid = await Promise.race([
-    locked,
-    holding.then(() => {
-      throw new Error('the holder ended before taking the lock');
-    }),
-  ]);
-  return {
-    pid,
-    release: async () => {
-      release();
-      await holding;
-    },
-  };
-}
-
-/** Whether PostgreSQL shows a session of this database blocked by `holder`. */
-async function blockedBy(holder: number): Promise<boolean> {
-  const rows = await observer.em.fork().execute<{ pid: number }[]>(
-    `SELECT pid FROM pg_stat_activity
-      WHERE datname = current_database() AND ?::integer = ANY(pg_blocking_pids(pid))`,
-    [holder],
-  );
-  return rows.length > 0;
-}
-
-/** Awaits `running`, failing as soon as a session is seen blocked by `holder` before it settles. */
-async function settledWithoutWaiting<T>(holder: number, running: Promise<T>): Promise<T> {
-  let settled = false;
-  running.then(
-    () => {
-      settled = true;
-    },
-    () => {
-      settled = true;
-    },
-  );
-  const seen = await pollUntil(
-    `the run settled, or a session blocked by backend ${holder}`,
-    async () => {
-      if (settled) {
-        return 'settled';
-      }
-      return (await blockedBy(holder)) ? 'waited for the wallet lock' : undefined;
-    },
-    { timeoutMs: 20_000, intervalMs: 5 },
-  );
-  expect(seen).toBe('settled');
-  return running;
-}
-
-/** The lock state of the wallet row as another session finds it, without waiting. */
-async function lockState(walletId: string): Promise<string> {
-  try {
-    await observer.em
-      .fork()
-      .execute('SELECT id FROM wallets WHERE id = ? FOR UPDATE NOWAIT', [walletId]);
-    return 'acquired';
-  } catch (error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : 'unknown';
-  }
-}
 
 function summary(outcome: ApplyWagerTransactionOutcome): unknown {
   if (outcome.type !== 'RESULT') {
@@ -175,12 +90,16 @@ describe('a key already stored, with the wallet lock held by another session', (
     async () => {
       const { wallet, harness, placed, original } = await placedBet();
       const before = await tablesSnapshot(db);
-      const holder = await holdWalletLock(wallet.id);
+      const holder = await holdWalletLock(observer, wallet.id);
       let replay: ApplyWagerTransactionOutcome;
       let state: string;
       try {
-        replay = await settledWithoutWaiting(holder.pid, harness.useCase.execute(placed, CONTEXT));
-        state = await lockState(wallet.id);
+        replay = await settledWithoutWaiting(
+          observer,
+          holder.pid,
+          harness.useCase.execute(placed, CONTEXT),
+        );
+        state = await lockState(observer, wallet.id);
       } finally {
         await holder.release();
       }
@@ -212,15 +131,16 @@ describe('a key already stored, with the wallet lock held by another session', (
     async () => {
       const { wallet, harness, placed } = await placedBet();
       const before = await tablesSnapshot(db);
-      const holder = await holdWalletLock(wallet.id);
+      const holder = await holdWalletLock(observer, wallet.id);
       let conflict: ApplyWagerTransactionOutcome;
       let state: string;
       try {
         conflict = await settledWithoutWaiting(
+          observer,
           holder.pid,
           harness.useCase.execute({ ...placed, money: brl('50.00') }, CONTEXT),
         );
-        state = await lockState(wallet.id);
+        state = await lockState(observer, wallet.id);
       } finally {
         await holder.release();
       }
@@ -242,14 +162,10 @@ describe('a key already stored, with the wallet lock held by another session', (
     'still queues a new request on the lock, and applies it once the lock is released',
     async () => {
       const { wallet, harness } = await placedBet();
-      const holder = await holdWalletLock(wallet.id);
+      const holder = await holdWalletLock(observer, wallet.id);
       const running = harness.useCase.execute(command(wallet), CONTEXT);
       try {
-        await pollUntil(
-          `a session blocked by backend ${holder.pid}`,
-          async () => ((await blockedBy(holder.pid)) ? true : undefined),
-          { timeoutMs: 20_000, intervalMs: 5 },
-        );
+        await waitForLockWaiters(observer, 1, holder.pid);
       } finally {
         await holder.release();
       }

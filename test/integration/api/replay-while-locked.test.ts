@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import type { MikroORM } from '@mikro-orm/postgresql';
-import { pollUntil } from '../support/poll.ts';
+import { LOCK_NOT_AVAILABLE, lockState, settledWithoutWaiting } from '../support/wallet-lock.ts';
 import { createObserver } from '../wagering-application/support.ts';
 import {
   type ApiContext,
@@ -22,7 +22,6 @@ import {
 // with another payload, while another session holds the wallet row locked. PostgreSQL is asked
 // whether the request ever waited on that lock; nothing sleeps.
 
-const LOCK_NOT_AVAILABLE = '55P03';
 const TIMEOUT_MS = 30_000;
 
 let ctx: ApiContext;
@@ -37,54 +36,6 @@ afterAll(async () => {
   await observer?.close(true);
   await ctx?.close();
 });
-
-/** Whether PostgreSQL shows a session of this database blocked by `holder`. */
-async function blockedBy(holder: number): Promise<boolean> {
-  const rows = await observer.em.fork().execute<{ pid: number }[]>(
-    `SELECT pid FROM pg_stat_activity
-      WHERE datname = current_database() AND ?::integer = ANY(pg_blocking_pids(pid))`,
-    [holder],
-  );
-  return rows.length > 0;
-}
-
-/** Awaits `running`, failing as soon as a session is seen blocked by `holder` before it settles. */
-async function settledWithoutWaiting<T>(holder: number, running: Promise<T>): Promise<T> {
-  let settled = false;
-  running.then(
-    () => {
-      settled = true;
-    },
-    () => {
-      settled = true;
-    },
-  );
-  const seen = await pollUntil(
-    `the request answered, or a session blocked by backend ${holder}`,
-    async () => {
-      if (settled) {
-        return 'answered';
-      }
-      return (await blockedBy(holder)) ? 'waited for the wallet lock' : undefined;
-    },
-    { timeoutMs: 20_000, intervalMs: 5 },
-  );
-  expect(seen).toBe('answered');
-  return running;
-}
-
-/** The lock state of the wallet row as another session finds it, without waiting. */
-async function lockState(walletId: string): Promise<string> {
-  try {
-    await observer.em
-      .fork()
-      .execute('SELECT id FROM wallets WHERE id = ? FOR UPDATE NOWAIT', [walletId]);
-    return 'acquired';
-  } catch (error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : 'unknown';
-  }
-}
 
 function lockWaits(): number {
   return ctx.app.metrics.snapshot().histograms.wallet_lock_wait_seconds?.count ?? 0;
@@ -115,12 +66,13 @@ describe('POST /wagering/transactions with a known key and the wallet lock held'
       let conflict: ApiResponse;
       let state: string;
       try {
-        replay = await settledWithoutWaiting(holder.pid, submit(ctx, placed));
+        replay = await settledWithoutWaiting(observer, holder.pid, submit(ctx, placed));
         conflict = await settledWithoutWaiting(
+          observer,
           holder.pid,
           submit(ctx, { ...placed, body: { ...placed.body, money: money('30.00') } }),
         );
-        state = await lockState(wallet.id);
+        state = await lockState(observer, wallet.id);
       } finally {
         await holder.release();
       }

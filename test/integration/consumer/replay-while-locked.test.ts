@@ -5,6 +5,7 @@ import { markSensitiveAmount } from '../support/log-hygiene.ts';
 import { pollUntil } from '../support/poll.ts';
 import { createTestQueues } from '../support/queues.ts';
 import { wagerMessage } from '../support/wager-messages.ts';
+import { blockedBy, LOCK_NOT_AVAILABLE, lockState } from '../support/wallet-lock.ts';
 import {
   createObserver,
   inboxRow,
@@ -30,8 +31,6 @@ markSensitiveAmount('75.00');
 
 setDefaultTimeout(60_000);
 
-const LOCK_NOT_AVAILABLE = '55P03';
-
 let db: TestDatabase;
 let observer: MikroORM;
 
@@ -44,29 +43,6 @@ afterAll(async () => {
   await observer?.close(true);
   await db?.drop();
 });
-
-/** Whether PostgreSQL shows a session of this database blocked by `holder`. */
-async function blockedBy(holder: number): Promise<boolean> {
-  const rows = await observer.em.fork().execute<{ pid: number }[]>(
-    `SELECT pid FROM pg_stat_activity
-      WHERE datname = current_database() AND ?::integer = ANY(pg_blocking_pids(pid))`,
-    [holder],
-  );
-  return rows.length > 0;
-}
-
-/** The lock state of the wallet row as another session finds it, without waiting. */
-async function lockState(walletId: string): Promise<string> {
-  try {
-    await observer.em
-      .fork()
-      .execute('SELECT id FROM wallets WHERE id = ? FOR UPDATE NOWAIT', [walletId]);
-    return 'acquired';
-  } catch (error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : 'unknown';
-  }
-}
 
 describe('a new message with the key of a processed transaction, the wallet lock held', () => {
   it('is answered as a replay, recorded in the inbox and acked while the lock stays held', async () => {
@@ -107,14 +83,14 @@ describe('a new message with the key of a processed transaction, the wallet lock
           if (handledResent() !== undefined) {
             return 'handled';
           }
-          return (await blockedBy(holderPid)) ? 'waited for the wallet lock' : undefined;
+          return (await blockedBy(observer, holderPid)) ? 'waited for the wallet lock' : undefined;
         },
         { timeoutMs: 20_000, intervalMs: 5 },
       );
       expect(seen).toBe('handled');
       // Acked: deleted from the queue, still under the held lock.
       await waitUntilEmpty(queues, 'queue');
-      expect(await lockState(wallet.id)).toBe(LOCK_NOT_AVAILABLE);
+      expect(await lockState(observer, wallet.id)).toBe(LOCK_NOT_AVAILABLE);
       await holder.release();
 
       expect(handledResent()?.fields).toMatchObject({
