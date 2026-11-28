@@ -43,6 +43,10 @@ export class ReconcileWalletUseCase implements ReconcileWallet {
           storedBalance,
           calculatedBalance,
           difference,
+          // One verdict for two checks: the balance against its ledger (difference) and the house
+          // counterpart of every entry (unbalancedEntries). A balance that matches can still sit on
+          // entries without their counterpart, and either defect must reach the divergence log and
+          // metric; the two fields say which one it was.
           consistent: difference.isZero() && summary.unbalancedEntries === 0,
           checkedEntries: summary.entryCount,
           unbalancedEntries: summary.unbalancedEntries,
