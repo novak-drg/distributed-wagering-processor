@@ -270,7 +270,17 @@ describe('a request without a valid token', () => {
   it('is logged at debug with the reason only', () => {
     const refusals = ctx.logs.withMessage('authentication refused');
 
-    const allowedFields = ['level', 'time', 'service', 'correlationId', 'msg', 'code', 'claim'];
+    const allowedFields = [
+      'level',
+      'time',
+      'service',
+      'hostname',
+      'pid',
+      'correlationId',
+      'msg',
+      'code',
+      'claim',
+    ];
     expect(refusals.length).toBeGreaterThan(0);
     for (const line of refusals) {
       expect(line.level).toBe('debug');

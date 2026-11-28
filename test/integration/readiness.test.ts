@@ -93,6 +93,8 @@ describe('readiness against the compose infrastructure', () => {
       level: 'warn',
       time: expect.any(String),
       service: expect.any(String),
+      hostname: expect.any(String),
+      pid: expect.any(Number),
       correlationId: 'ready-log',
       dependency: 'postgres',
       errorName: expect.any(String),

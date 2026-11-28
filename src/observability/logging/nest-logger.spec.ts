@@ -34,8 +34,14 @@ function capture(): { raw: string[]; lines: () => Line[]; nest: NestLogger } {
   };
 }
 
-/** A line without its time and service. */
-function withoutBase({ time: _time, service: _service, ...line }: Line): Line {
+/** A line without its time, service, hostname and pid. */
+function withoutBase({
+  time: _time,
+  service: _service,
+  hostname: _hostname,
+  pid: _pid,
+  ...line
+}: Line): Line {
   return line;
 }
 
