@@ -1,15 +1,29 @@
 import { MikroORM } from '@mikro-orm/postgresql';
 import { loadConfig } from '../config/env.schema.ts';
 import { createLogger } from '../observability/logging/logger.ts';
+import { startupFailureFields } from '../observability/logging/startup-failure.ts';
 import { buildMikroOrmOptions } from './mikro-orm.config.ts';
 
 const COMMANDS = ['up', 'down', 'status'] as const;
 type Command = (typeof COMMANDS)[number];
 
+class UsageError extends Error {}
+
+/**
+ * The line a failed command prints: the problems of an invalid configuration or the usage text,
+ * else the name and code of the error. Never its message, which a driver may fill with a query
+ * and its values.
+ */
+export function migrationFailureLine(error: unknown): string {
+  const fields =
+    error instanceof UsageError ? { reason: error.message } : startupFailureFields(error);
+  return JSON.stringify({ level: 'error', msg: 'migration failed', ...fields });
+}
+
 function parseCommand(arg: string | undefined): Command {
   const command = COMMANDS.find((candidate) => candidate === arg);
   if (!command) {
-    throw new Error(`Usage: migrate.ts <${COMMANDS.join('|')}>`);
+    throw new UsageError(`Usage: migrate.ts <${COMMANDS.join('|')}>`);
   }
   return command;
 }
@@ -42,8 +56,7 @@ async function main(): Promise<void> {
       }
     }
   } catch (error) {
-    // ConfigError messages list variable names only, so they are safe to print.
-    console.error(`migration failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(migrationFailureLine(error));
     process.exitCode = 1;
   } finally {
     await orm?.close();

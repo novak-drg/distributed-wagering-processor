@@ -64,6 +64,23 @@ async function pollUntil<T>(
   }
 }
 
+/** A failure the check itself words: a status it got or a thing it did not find. */
+class CheckError extends Error {}
+
+/** Its own wording, else only the name of the error and its code: never the text of another's. */
+function describeFailure(error: unknown): string {
+  if (error instanceof CheckError) {
+    return error.message;
+  }
+  if (!(error instanceof Error)) {
+    return 'error';
+  }
+  const { code } = error as { code?: unknown };
+  return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(code)
+    ? `${error.name} ${code}`
+    : error.name;
+}
+
 let failures = 0;
 
 function report(ok: boolean, name: string, detail?: string): void {
@@ -120,7 +137,7 @@ async function dataSourceQuery(
   });
   const results = (json as { results?: Record<string, QueryResult> } | undefined)?.results;
   if (results === undefined) {
-    throw new Error(`query API answered ${status} without results`);
+    throw new CheckError(`query API answered ${status} without results`);
   }
   return results;
 }
@@ -202,7 +219,7 @@ async function sqsCall(operation: string, body: unknown): Promise<unknown> {
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new Error(`SQS ${operation} answered ${response.status}`);
+    throw new CheckError(`SQS ${operation} answered ${response.status}`);
   }
   return await response.json();
 }
@@ -239,7 +256,7 @@ class Traffic {
     });
     const body = (await response.json().catch(() => undefined)) as { id?: unknown } | undefined;
     if (!response.ok || typeof body?.id !== 'string') {
-      throw new Error(`opening a wallet answered ${response.status}`);
+      throw new CheckError(`opening a wallet answered ${response.status}`);
     }
     this.walletId = body.id;
   }
@@ -247,7 +264,7 @@ class Traffic {
   /** The body of one BET of this player on the open wallet. */
   private betBody(amount: string): Record<string, unknown> {
     if (this.walletId === undefined) {
-      throw new Error('no wallet open');
+      throw new CheckError('no wallet open');
     }
     this.sent += 1;
     return {
@@ -284,7 +301,7 @@ class Traffic {
       QueueUrl?: unknown;
     };
     if (typeof QueueUrl !== 'string') {
-      throw new Error(`no URL for the queue ${WAGER_QUEUE}`);
+      throw new CheckError(`no URL for the queue ${WAGER_QUEUE}`);
     }
     await sqsCall('SendMessage', {
       QueueUrl,
@@ -517,7 +534,7 @@ async function runDashboardQueries(panels: readonly Panel[]): Promise<QueryOutco
       continue;
     }
     const results = await dataSourceQuery(targets, 'now-15m', 'now').catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : 'query failed';
+      const message = describeFailure(error);
       return Object.fromEntries(
         targets.map((target) => [target.refId, { error: message } satisfies QueryResult]),
       );
@@ -665,8 +682,6 @@ main()
   .then((code) => process.exit(code))
   .catch((error: unknown) => {
     // The messages above are written here and never carry a response body.
-    console.error(
-      `observability check aborted: ${error instanceof Error ? error.message : 'error'}`,
-    );
+    console.error(`observability check aborted: ${describeFailure(error)}`);
     process.exit(1);
   });
