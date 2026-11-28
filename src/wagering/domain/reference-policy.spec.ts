@@ -572,8 +572,8 @@ describe('evaluateReference check order: immutable facts first, reference status
   });
 
   it('a transaction that references itself is rejected by kind and never waits on itself', () => {
-    const self = request(WagerTransactionKind.Rollback, {
-      externalTransactionId: 'transaction-1',
+    // create() refuses one; rehydrate() builds it as a row written before that rule would read.
+    const self = stored(WagerTransactionKind.Rollback, {
       referenceExternalTransactionId: 'transaction-1',
     });
 

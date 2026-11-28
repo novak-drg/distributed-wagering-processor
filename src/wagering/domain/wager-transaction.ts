@@ -44,6 +44,18 @@ export interface CreateOpeningTransactionProps {
   at: Date;
 }
 
+/** The business fields of an OPENING, which its payload hash is computed from. */
+export interface OpeningFields {
+  providerId: string;
+  externalTransactionId: string;
+  playerId: string;
+  walletId: string;
+  roundId: string;
+  gameId: string;
+  kind: WagerTransactionKind;
+  money: Money;
+}
+
 export interface WagerTransactionState extends CreateWagerTransactionProps {
   status: WagerTransactionStatus;
   referenceTransactionId?: string;
@@ -150,6 +162,10 @@ export class WagerTransaction {
     if (kindRequiresReference(props.kind) && reference === undefined) {
       throw new InvalidWagerTransactionError('REFUND and ROLLBACK require a reference');
     }
+    // It could never be resolved and would wait until the retry limit.
+    if (reference === props.externalTransactionId) {
+      throw new InvalidWagerTransactionError('a transaction cannot reference itself');
+    }
 
     return new WagerTransaction({
       ...props,
@@ -165,17 +181,10 @@ export class WagerTransaction {
    */
   static createOpening(props: CreateOpeningTransactionProps): WagerTransaction {
     const state: WagerTransactionState = {
+      ...WagerTransaction.openingFields(props),
       id: props.id,
-      providerId: INTERNAL_PROVIDER_ID,
-      externalTransactionId: `opening:${props.walletId}`,
       idempotencyKey: `${INTERNAL_PROVIDER_ID}:opening:${props.walletId}`,
       payloadHash: props.payloadHash,
-      walletId: props.walletId,
-      playerId: props.playerId,
-      roundId: 'opening',
-      gameId: 'opening',
-      kind: WagerTransactionKind.Opening,
-      money: props.money,
       createdAt: props.at,
       status: WagerTransactionStatus.Processed,
       processedAt: props.at,
@@ -185,6 +194,25 @@ export class WagerTransaction {
     assertRequiredStrings(state);
     assertPositive(props.money);
     return new WagerTransaction(state);
+  }
+
+  /**
+   * The business fields of a wallet's OPENING, derived from the wallet: the ones createOpening
+   * stores, and so the ones its payload hash is computed from.
+   */
+  static openingFields(
+    wallet: Pick<CreateOpeningTransactionProps, 'walletId' | 'playerId' | 'money'>,
+  ): OpeningFields {
+    return {
+      providerId: INTERNAL_PROVIDER_ID,
+      externalTransactionId: `opening:${wallet.walletId}`,
+      playerId: wallet.playerId,
+      walletId: wallet.walletId,
+      roundId: 'opening',
+      gameId: 'opening',
+      kind: WagerTransactionKind.Opening,
+      money: wallet.money,
+    };
   }
 
   /** Rebuilds persisted state. Does not revalidate: the state was valid when it was written. */

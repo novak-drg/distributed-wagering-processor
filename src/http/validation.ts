@@ -2,12 +2,9 @@ import { z } from 'zod';
 import { isBlank } from '../shared/blank.ts';
 import { InvalidMoneyError } from '../shared/errors.ts';
 import { Money } from '../shared/money.ts';
-import { isStorableText } from '../shared/storable-text.ts';
+import { EXTERNAL_TEXT_MAX_LENGTH, isStorableText } from '../shared/storable-text.ts';
 import type { ErrorDetail } from './error-body.ts';
 import { RequestValidationError } from './http-errors.ts';
-
-/** Longest text that comes from outside (provider, player, round, game and external ids). */
-export const EXTERNAL_TEXT_MAX_LENGTH = 100;
 
 // An unknown key is echoed as the field name only when it looks like a field name: the key is
 // client input, and an arbitrary one could be long or hold anything.

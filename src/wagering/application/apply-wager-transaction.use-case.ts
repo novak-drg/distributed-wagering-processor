@@ -16,7 +16,11 @@ import {
 } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { Metrics } from '../../shared/metrics.ts';
-import { isStorableText } from '../../shared/storable-text.ts';
+import {
+  EXTERNAL_TEXT_MAX_LENGTH,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+  isStorableText,
+} from '../../shared/storable-text.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
@@ -39,10 +43,6 @@ const EXTERNAL_TRANSACTION_CONFLICT: ApplyWagerTransactionOutcome = {
 const WALLET_NOT_FOUND: ApplyWagerTransactionOutcome = { type: 'WALLET_NOT_FOUND' };
 const DUPLICATE_DELIVERY: ApplyWagerTransactionOutcome = { type: 'DUPLICATE_DELIVERY' };
 const MESSAGE_ID_CONFLICT: ApplyWagerTransactionOutcome = { type: 'MESSAGE_ID_CONFLICT' };
-
-/** The column limits: text from outside and the idempotency key. */
-const EXTERNAL_TEXT_MAX_LENGTH = 100;
-const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
 
 const EXTERNAL_TEXT_FIELDS = [
   'providerId',
@@ -201,9 +201,8 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
   ): WagerTransaction {
     assertCommandFields(command);
     const payloadHash = computePayloadHash(command);
-    let tx: WagerTransaction;
     try {
-      tx = WagerTransaction.create({
+      return WagerTransaction.create({
         id: this.ids.next(),
         providerId: command.providerId,
         externalTransactionId: command.externalTransactionId,
@@ -225,11 +224,6 @@ export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
       }
       throw error;
     }
-    // It could never be resolved and would wait until the retry limit.
-    if (tx.referenceExternalTransactionId === tx.externalTransactionId) {
-      throw new InvalidCommandError('a transaction cannot reference itself');
-    }
-    return tx;
   }
 
   /**

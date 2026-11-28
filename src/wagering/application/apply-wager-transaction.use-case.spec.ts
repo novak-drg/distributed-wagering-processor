@@ -250,6 +250,17 @@ describe('ApplyWagerTransactionUseCase before any I/O', () => {
     expect(calls).toEqual([]);
   });
 
+  it('refuses a transaction that references itself, touching no port', async () => {
+    const { error, calls } = await refusal({
+      kind: WagerTransactionKind.Refund,
+      referenceExternalTransactionId: 'transaction-123',
+    });
+
+    expect(error).toBeInstanceOf(InvalidCommandError);
+    expect((error as Error).message).toBe('a transaction cannot reference itself');
+    expect(calls).toEqual([]);
+  });
+
   it('lets a valid command through to the runner', async () => {
     const { error, calls } = await refusal({});
 

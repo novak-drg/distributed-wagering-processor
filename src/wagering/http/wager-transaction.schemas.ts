@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { IdempotencyKeyRequiredError, RequestValidationError } from '../../http/http-errors.ts';
 import {
-  EXTERNAL_TEXT_MAX_LENGTH,
   externalTextSchema,
   isBoundedStorableText,
   moneySchema,
@@ -9,13 +8,15 @@ import {
   storableTextSchema,
 } from '../../http/validation.ts';
 import { isBlank } from '../../shared/blank.ts';
+import {
+  EXTERNAL_TEXT_MAX_LENGTH,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+} from '../../shared/storable-text.ts';
 import type { SubmitWagerTransactionCommand } from '../application/apply-wager-transaction.contract.ts';
 import { INTERNAL_PROVIDER_ID } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
 
 export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
-
-const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
 
 // Prefix of the keys of internal transactions (the wallet opening credit).
 const RESERVED_KEY_PREFIX = `${INTERNAL_PROVIDER_ID}:`;

@@ -242,6 +242,22 @@ describe('WagerTransaction.create', () => {
     },
   );
 
+  it.each([
+    WagerTransactionKind.Win,
+    WagerTransactionKind.Loss,
+    WagerTransactionKind.Refund,
+    WagerTransactionKind.Rollback,
+  ])('refuses a %s that references itself, which could never be resolved', (kind) => {
+    const self = () =>
+      create(kind, {
+        externalTransactionId: 'transaction-123',
+        referenceExternalTransactionId: 'transaction-123',
+      });
+
+    expect(self).toThrow(InvalidWagerTransactionError);
+    expect(self).toThrow('a transaction cannot reference itself');
+  });
+
   it('keeps its own copy of createdAt and returns copies', () => {
     const createdAt = new Date(T0);
     const tx = create(WagerTransactionKind.Bet, { createdAt });
@@ -288,6 +304,44 @@ describe('WagerTransaction.createOpening', () => {
     expect(tx.observedBalance?.toJSON()).toEqual({ amount: '1000.00', currency: 'BRL' });
     expect(tx.isTerminal()).toBe(true);
     expect(tx.ledgerDirectionFor()).toBe(LedgerDirection.Credit);
+  });
+
+  it('stores the business fields openingFields derives from the wallet', () => {
+    const money = brl('1000.00');
+    const fields = WagerTransaction.openingFields({
+      walletId: 'wallet-1',
+      playerId: 'player-1',
+      money,
+    });
+    const tx = WagerTransaction.createOpening({
+      id: 'opening-tx',
+      walletId: 'wallet-1',
+      playerId: 'player-1',
+      money,
+      payloadHash: HASH,
+      at: T0,
+    });
+
+    expect(fields).toEqual({
+      providerId: INTERNAL_PROVIDER_ID,
+      externalTransactionId: 'opening:wallet-1',
+      playerId: 'player-1',
+      walletId: 'wallet-1',
+      roundId: 'opening',
+      gameId: 'opening',
+      kind: WagerTransactionKind.Opening,
+      money,
+    });
+    expect({
+      providerId: tx.providerId,
+      externalTransactionId: tx.externalTransactionId,
+      playerId: tx.playerId,
+      walletId: tx.walletId,
+      roundId: tx.roundId,
+      gameId: tx.gameId,
+      kind: tx.kind,
+      money: tx.money,
+    }).toEqual(fields);
   });
 
   it('refuses a zero amount', () => {
