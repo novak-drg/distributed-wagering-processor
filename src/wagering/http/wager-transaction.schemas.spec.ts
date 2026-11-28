@@ -229,10 +229,32 @@ describe('reuse of the body schema by other entries', () => {
     ['256 characters', 'x'.repeat(256), 'must have at most 255 characters'],
     ['blank', '  ', 'must not be blank'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
+    ['a space before it', ' provider-a:transaction-123', 'must not start or end with whitespace'],
+    ['a space after it', 'provider-a:transaction-123 ', 'must not start or end with whitespace'],
+    ['a tab or a newline at the ends', '\tkey\n', 'must not start or end with whitespace'],
   ])('applies the header rules to the key: refuses %s', (_label, key, message) => {
     expect(
       detailsOf(() => parseWith(withKey, { ...validBody(), idempotencyKey: key }, 'message')),
     ).toContainEqual({ field: 'idempotencyKey', message });
+  });
+});
+
+describe('idempotencyKeySchema', () => {
+  it.each([
+    ['provider-a:transaction-123', true],
+    ['a b c', true],
+    [' provider-a:transaction-123', false],
+    ['provider-a:transaction-123 ', false],
+    ['  ', false],
+  ])('accepts %p: %p', (key, accepted) => {
+    expect(idempotencyKeySchema.safeParse(key).success).toBe(accepted);
+  });
+
+  it('gives one issue for a blank key, not one per rule', () => {
+    const result = idempotencyKeySchema.safeParse('   ');
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => issue.message)).toEqual(['must not be blank']);
   });
 });
 
@@ -251,6 +273,8 @@ describe('parseIdempotencyKey', () => {
     ['a NUL character', 'key\u0000', 'must not contain a NUL character or a lone surrogate'],
     ['a lone surrogate', 'key\uDC00', 'must not contain a NUL character or a lone surrogate'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
+    ['whitespace at an end', ' key', 'must not start or end with whitespace'],
+    ['a no-break space at an end', 'key\u00a0', 'must not start or end with whitespace'],
   ])('refuses %s on the Idempotency-Key field', (_, key, message) => {
     expect(detailsOf(() => parseIdempotencyKey([key]))).toContainEqual({
       field: 'Idempotency-Key',

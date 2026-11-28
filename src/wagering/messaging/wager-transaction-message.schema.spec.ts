@@ -126,6 +126,9 @@ describe('wagerTransactionMessageSchema', () => {
     expect(detailsOf(message({}, { idempotencyKey: 'internal:opening:x' }))).toEqual([
       { field: 'data.idempotencyKey', message: 'must not start with "internal:"' },
     ]);
+    expect(detailsOf(message({}, { idempotencyKey: ' provider-a:transaction-123 ' }))).toEqual([
+      { field: 'data.idempotencyKey', message: 'must not start or end with whitespace' },
+    ]);
     expect(detailsOf(message({}, { idempotencyKey: 'k'.repeat(256) }))).toEqual([
       { field: 'data.idempotencyKey', message: 'must have at most 255 characters' },
     ]);

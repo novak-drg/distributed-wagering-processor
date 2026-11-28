@@ -8,6 +8,7 @@ import {
   parseWith,
   storableTextSchema,
 } from '../../http/validation.ts';
+import { isBlank } from '../../shared/blank.ts';
 import type { SubmitWagerTransactionCommand } from '../application/apply-wager-transaction.contract.ts';
 import { INTERNAL_PROVIDER_ID } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
@@ -73,11 +74,18 @@ export function toSubmitWagerTransactionBody(
   return command;
 }
 
-/** An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix. */
-export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH).refine(
-  (key) => !key.startsWith(RESERVED_KEY_PREFIX),
-  `must not start with "${RESERVED_KEY_PREFIX}"`,
-);
+/**
+ * An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix and
+ * without whitespace at either end. The HTTP parser strips the spaces around a header value, so a
+ * key that keeps them could only come through the queue, as a different key for the same operation;
+ * refusing it makes both channels accept exactly the same keys.
+ */
+export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH)
+  .refine((key) => isBlank(key) || key.trim() === key, 'must not start or end with whitespace')
+  .refine(
+    (key) => !key.startsWith(RESERVED_KEY_PREFIX),
+    `must not start with "${RESERVED_KEY_PREFIX}"`,
+  );
 
 /**
  * The Idempotency-Key header, as every value received (Node's `headersDistinct`; `headers` would
