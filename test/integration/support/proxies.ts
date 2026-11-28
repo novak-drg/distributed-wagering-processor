@@ -294,13 +294,15 @@ export function holdFirst(proxies: Iterable<SqsProxy>, rule: HoldRule): Promise<
  * A TCP proxy to PostgreSQL that can freeze: every connection, open or new, stays open while
  * nothing flows either way, as when the server or the network goes silent. It can also black-hole
  * only the connections open now, as a failover that leaves them half-open while new ones reach the
- * new server. Point DATABASE_PORT at `port` after start().
+ * new server, or go down: every connection is closed until it comes back. Point DATABASE_PORT at
+ * `port` after start().
  */
 export class PgProxy {
   private readonly sockets = new Set<net.Socket>();
   /** Sockets whose data is dropped for good. */
   private readonly blackholed = new Set<net.Socket>();
   private frozen = false;
+  private down = false;
   private readonly server: net.Server;
   private listeningPort = 0;
 
@@ -343,6 +345,22 @@ export class PgProxy {
     }
   }
 
+  /**
+   * The server goes down: every connection open now is closed, and from now on every new one is
+   * closed as soon as it arrives, until comeBack().
+   */
+  goDown(): void {
+    this.down = true;
+    for (const socket of this.sockets) {
+      socket.destroy();
+    }
+  }
+
+  /** The server is back: new connections reach it again. */
+  comeBack(): void {
+    this.down = false;
+  }
+
   /** Closes every connection and stops listening. */
   async stop(): Promise<void> {
     for (const socket of this.sockets) {
@@ -354,6 +372,10 @@ export class PgProxy {
   }
 
   private connect(client: net.Socket): void {
+    if (this.down) {
+      client.destroy();
+      return;
+    }
     const upstream = net.connect(this.targetPort, '127.0.0.1');
     for (const socket of [client, upstream]) {
       this.sockets.add(socket);
