@@ -441,6 +441,72 @@ describe('a transaction waiting for its reference', () => {
     },
     TIMEOUT_MS,
   );
+
+  it.each([
+    [WagerTransactionKind.Refund, 'ext-bet-9'],
+    [WagerTransactionKind.Rollback, 'ext-bet-10'],
+  ] as const)(
+    'reverses the BET once when a REFUND and then a %s of it both waited for it: the second is rejected as REFERENCE_ALREADY_REVERSED',
+    async (secondKind, betId) => {
+      const { clock, arrivals, worker, metrics } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const refund = await arrive(arrivals, reversal(wallet, WagerTransactionKind.Refund, betId));
+      clock.set(at(T0, 10));
+      const second = await arrive(arrivals, reversal(wallet, secondKind, betId));
+      expect([refund.status, second.status]).toEqual([
+        WagerTransactionStatus.PendingReference,
+        WagerTransactionStatus.PendingReference,
+      ]);
+      clock.set(at(T0, 200));
+      const placed = await arrive(arrivals, bet(wallet, betId));
+
+      // Both due; the REFUND is the older, so it reverses the BET and the second finds it reversed.
+      clock.set(at(T0, 1_010));
+      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 1, rejected: 1 }));
+
+      expect(await storedTransaction(db, refund.id)).toMatchObject({
+        status: 'PROCESSED',
+        referenceTransactionId: placed.id,
+        observedBalance: '100.00',
+      });
+      expect(await storedTransaction(db, second.id)).toMatchObject({
+        status: 'REJECTED',
+        failureCode: FailureCode.ReferenceAlreadyReversed,
+        referenceTransactionId: null,
+        observedBalance: '100.00',
+        attempts: 0,
+        nextAttemptAt: null,
+        processedAt: at(T0, 1_010).toISOString(),
+      });
+      // One credit back: the balance is the initial one again.
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [
+          entry.transactionId,
+          entry.direction,
+          entry.balanceAfter,
+        ]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT', '100.00'],
+        [placed.id, 'DEBIT', '75.00'],
+        [refund.id, 'CREDIT', '100.00'],
+      ]);
+      const events = await eventsOf(db, second.id);
+      expect(events.map((event) => event.eventType)).toEqual([
+        'WagerTransactionPendingReference',
+        'WagerTransactionRejected',
+      ]);
+      expect(events[1]?.payload.data).toMatchObject({
+        transactionId: second.id,
+        failureCode: 'REFERENCE_ALREADY_REVERSED',
+      });
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'PROCESSED' })).toBe(
+        1,
+      );
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'REJECTED' })).toBe(1);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
 });
 
 describe('one pass', () => {
