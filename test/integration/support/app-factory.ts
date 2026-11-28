@@ -13,7 +13,10 @@ import { AUTHENTICATOR, type Authenticator } from '../../../src/http/auth/authen
 import { createLogger, LOGGER } from '../../../src/observability/logging/logger.ts';
 import { GAUGE_READ_TIMEOUT_MS } from '../../../src/observability/metrics/gauges.ts';
 import { PrometheusMetrics } from '../../../src/platform/prometheus-metrics.ts';
-import { WALLET_ADMISSION_OPTIONS } from '../../../src/wagering/application/wallet-admission.ts';
+import {
+  WALLET_ADMISSION_OPTIONS,
+  walletSlotsFor,
+} from '../../../src/wagering/application/wallet-admission.ts';
 import {
   DEFAULT_WORKERS_OPTIONS,
   WORKERS_OPTIONS,
@@ -101,6 +104,11 @@ export interface StartAppOptions {
   readonly gaugeReadTimeoutMs?: number;
   /** Runs of one wallet that may hold a connection at once; the application's number by default. */
   readonly walletSlots?: number;
+  /**
+   * How long a run waits in its wallet's line for a slot before it fails as LOCK_TIMEOUT; the
+   * application's deadline by default, the runner's default lock timeout (5 s).
+   */
+  readonly walletWaitTimeoutMs?: number;
 }
 
 export interface RunningApp {
@@ -136,10 +144,12 @@ export async function startApp(
   if (options.gaugeReadTimeoutMs !== undefined) {
     builder = builder.overrideProvider(GAUGE_READ_TIMEOUT_MS).useValue(options.gaugeReadTimeoutMs);
   }
-  if (options.walletSlots !== undefined) {
+  if (options.walletSlots !== undefined || options.walletWaitTimeoutMs !== undefined) {
+    // What is not given keeps the application's own value (wagering.module.ts).
     builder = builder.overrideProvider(WALLET_ADMISSION_OPTIONS).useValue({
-      slotsPerWallet: options.walletSlots,
-      waitTimeoutMs: DEFAULT_TRANSACTION_RUNNER_OPTIONS.lockTimeoutMs,
+      slotsPerWallet: options.walletSlots ?? walletSlotsFor(config.databasePool.maxConnections),
+      waitTimeoutMs:
+        options.walletWaitTimeoutMs ?? DEFAULT_TRANSACTION_RUNNER_OPTIONS.lockTimeoutMs,
     });
   }
   // Always overridden: the application's own default starts every worker.
