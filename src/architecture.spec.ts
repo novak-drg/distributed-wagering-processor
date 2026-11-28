@@ -425,6 +425,8 @@ const LAYERS: Layer[] = [
     allowedFiles: [
       join(SRC, 'app.module.ts'),
       join(SRC, 'database', 'database.module.ts'),
+      // The HTTP adapter the application is created with.
+      join(SRC, 'http', 'draining-express-adapter.ts'),
       join(SRC, 'http', 'http.module.ts'),
       join(SRC, 'messaging', 'sqs', 'sqs.module.ts'),
       join(SRC, 'observability', 'metrics', 'metrics.module.ts'),

@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
 import { loadConfig } from './config/env.schema.ts';
+import { DrainingExpressAdapter } from './http/draining-express-adapter.ts';
 import {
   ESCAPED_ERROR_MESSAGE,
   installEscapedErrorHandlers,
@@ -33,7 +34,10 @@ async function bootstrap(): Promise<void> {
   logger = createLogger(config);
   await startTracing(config, logger);
 
-  const app = await NestFactory.create(AppModule.forRoot(config), {
+  // Its close lets the requests in progress answer and ends the keep-alive connections that
+  // clients keep reusing, which would otherwise hold the shutdown until the SIGKILL.
+  const httpAdapter = new DrainingExpressAdapter(logger);
+  const app = await NestFactory.create(AppModule.forRoot(config), httpAdapter, {
     logger: new NestLogger(logger),
     // A provider that fails to build rejects here instead of ending the process, so the failure
     // gets its fatal line below.
