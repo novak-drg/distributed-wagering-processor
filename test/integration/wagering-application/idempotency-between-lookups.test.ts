@@ -47,7 +47,7 @@ afterAll(async () => {
 
 interface HeldLookups {
   transactions: WagerTransactionRepository;
-  /** Resolves once the first lookup by key has read, and is held. */
+  /** Resolves once the lookup by key under the wallet lock has read, and is held. */
   lookedUp: Promise<void>;
   release: () => void;
   /** Ids each lookup returned, in order (undefined when it found nothing). */
@@ -56,8 +56,9 @@ interface HeldLookups {
 }
 
 /**
- * The real repository, except that the first lookup by key, once it has read, waits for `release`:
- * the run that made it has seen nothing under its key and has not looked up its provider pair yet.
+ * The real repository, except that the second lookup by key, the one under the wallet lock, once it
+ * has read, waits for `release`: the run that made it has seen nothing under its key, before the
+ * lock and under it, and has not looked up its provider pair yet.
  */
 function heldAfterKeyLookup(): HeldLookups {
   const real = new MikroOrmWagerTransactionRepository(db.runner);
@@ -81,7 +82,7 @@ function heldAfterKeyLookup(): HeldLookups {
       findByIdempotencyKey: async (key) => {
         const found = await real.findByIdempotencyKey(key);
         byKey.push(found?.id);
-        if (byKey.length === 1) {
+        if (byKey.length === 2) {
           signal();
           await released;
         }
@@ -153,8 +154,9 @@ describe('the winner commits between the two lookups of the loser (different wal
 
       expect(won.idempotentReplay).toBe(false);
       expect(won.transaction.status).toBe(WagerTransactionStatus.Processed);
-      // The interleaving: nothing by key, then the committed winner by provider pair.
-      expect(held.byKey).toEqual([undefined]);
+      // The interleaving: nothing by key (before the lock and under it), then the committed winner
+      // by provider pair.
+      expect(held.byKey).toEqual([undefined, undefined]);
       expect(held.byProvider).toEqual([won.transaction.id]);
       expect(lost).toEqual({ type: 'IDEMPOTENCY_CONFLICT' });
       expect(await storedIdsForKey(idempotencyKey)).toEqual([won.transaction.id]);

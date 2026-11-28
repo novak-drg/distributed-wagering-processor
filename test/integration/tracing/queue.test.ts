@@ -57,6 +57,7 @@ const CONSUMED_BET_STATEMENTS = [
   'START',
   'SELECT',
   'INSERT inbox_messages',
+  'SELECT wager_transactions',
   'SELECT wallets',
   'SELECT wager_transactions',
   'SELECT wager_transactions',
