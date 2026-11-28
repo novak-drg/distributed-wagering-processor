@@ -31,13 +31,15 @@ import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
 // one is stopped (SIGTERM where signals are delivered, SIGKILL on Windows); then both start again.
 // The queue picks them, never time: the first instance to ack a message and then the first of the
 // two others. Each one's ack is held at its SQS proxy, so it dies with a message received, applied
-// and not acked. Each death waits for a quarter, then half, of the HTTP load to be answered; only
-// then does the test lock a wallet of its own, send a bet of it to the instance and, once
-// PostgreSQL shows that bet waiting for the lock, send the signal, so the instance dies with a
-// request it cannot have answered and nothing of the load is awaited in between. The killed
-// instance's message comes back as a duplicate delivery and its bet is sent again to another
-// instance; the stopped one finishes both. Every wallet ends equal to its ledger, and every
-// message and every HTTP transaction is applied once.
+// and not acked. From the first held ack on, the first one's receives go unanswered, so once each
+// of its loops is done with the message it had, the rest of the queue load goes to the two others.
+// Each death waits for a quarter, then half, of the HTTP load to be answered; only then does the
+// test lock a wallet of its own, send a bet of it to the instance and, once PostgreSQL shows that
+// bet waiting for the lock, send the signal, so the instance dies with a request it cannot have
+// answered and nothing of the load is awaited in between. The killed instance's message comes back
+// as a duplicate delivery and its bet is sent again to another instance; the stopped one finishes
+// both. Every wallet ends equal to its ledger, and every message and every HTTP transaction is
+// applied once.
 
 setDefaultTimeout(120_000);
 
@@ -63,8 +65,9 @@ const HELD_INTERVAL_MS = 5;
  * How long after its ack was held a death may come: the 5 s visibility of the file's queue, half
  * the 10 s deadline of an SQS call. Past it the broker hands the held message to another instance
  * while its holder still runs, and the death would no longer be what brings it back. The window
- * holds the wait for the HTTP answers and, for the second death, the first death; it is a guard
- * of the test, failed by a machine too slow or stalled, not an assertion on the service.
+ * holds the wait for the HTTP answers and, for the first death, the wait for the second held ack;
+ * for the second death, the first death too. It is a guard of the test, failed by a machine too
+ * slow or stalled, not an assertion on the service.
  */
 const KILL_WITHIN_MS = 5_000;
 /**
@@ -413,16 +416,18 @@ function ackRule(): HoldRule {
   return { action: 'DeleteMessage', when: 'before-forward', queueName: env.queues.names.queue };
 }
 
-/** The first ack sent through any of these instances' proxies is held; the others pass. */
-function holdFirstAckOf(names: readonly string[]): Hold {
+function proxyOf(name: string): SqsProxy {
+  const proxy = env.proxies.get(name);
+  if (proxy === undefined) {
+    throw new Error(`no proxy for ${name}`);
+  }
+  return proxy;
+}
+
+/** The first ack sent through any of these proxies is held; the others pass. */
+function holdFirstAckAt(proxies: readonly SqsProxy[]): Hold {
   const turn: HoldTurn = { taken: false };
-  const armed = names.map((name) => {
-    const proxy = env.proxies.get(name);
-    if (proxy === undefined) {
-      throw new Error(`no proxy for ${name}`);
-    }
-    return proxy.hold(ackRule(), turn);
-  });
+  const armed = proxies.map((proxy) => proxy.hold(ackRule(), turn));
   const hold: Hold = {
     held: Promise.race(armed.map((each) => each.held)),
     cancel: () => {
@@ -435,19 +440,46 @@ function holdFirstAckOf(names: readonly string[]): Hold {
   return hold;
 }
 
-function takenWithin(hold: Hold, description: string): Promise<Taken> {
-  let taken: Taken | undefined;
-  void hold.held.then((held) => {
+/** The call once `held` resolves, with the moment the proxy took it. */
+function takenOf(held: Promise<HeldCall>): Promise<Taken> {
+  return held.then((call) => {
     let gone = false;
-    void held.callerGone.then(() => {
+    void call.callerGone.then(() => {
       gone = true;
     });
-    taken = { held, heldAt: performance.now(), callerGone: () => gone };
+    return { held: call, heldAt: performance.now(), callerGone: () => gone };
   });
-  return pollUntil(description, async () => taken, {
-    timeoutMs: HELD_TIMEOUT_MS,
-    intervalMs: HELD_INTERVAL_MS,
+}
+
+/**
+ * Holds the first ack of the load, through any instance, then the first ack of one of the two
+ * others. The holder's other receive loops would go on taking the load, and could take all of it
+ * before the two others ack anything. So once the first ack is held, in the same turn of the event
+ * loop, its proxy leaves every receive that reaches it from then on unanswered, never forwarded,
+ * and the second hold is armed: each other loop of the holder handles at most one more message,
+ * the one it has or the one its receive already sent brings, and the rest of the load goes to the
+ * two others. The holder is killed; started again, it gets a new proxy, which forwards them.
+ */
+function holdTwoAcks(): { readonly first: Promise<Taken>; readonly second: Promise<Taken> } {
+  const proxies = NAMES.map(proxyOf);
+  const first = holdFirstAckAt(proxies).held;
+  const second = first.then((held) => {
+    held.proxy.set('ReceiveMessage', 'hang');
+    return holdFirstAckAt(proxies.filter((proxy) => proxy !== held.proxy)).held;
   });
+  return { first: takenOf(first), second: takenOf(second) };
+}
+
+function takenWithin(
+  taken: Promise<Taken>,
+  description: string,
+  timeoutMs = HELD_TIMEOUT_MS,
+): Promise<Taken> {
+  let value: Taken | undefined;
+  void taken.then((each) => {
+    value = each;
+  });
+  return pollUntil(description, async () => value, { timeoutMs, intervalMs: HELD_INTERVAL_MS });
 }
 
 /** The messages that the wager queue's receives through `proxy` delivered. */
@@ -688,19 +720,27 @@ describe('restart of the service', () => {
       };
     };
 
-    // Armed before the first message is sent, so it holds the first ack of the load.
-    const firstHold = holdFirstAckOf(NAMES);
+    // Armed before the first message is sent, so the first hold takes the first ack of the load.
+    const acks = holdTwoAcks();
     const heads = valuesOf(loads.map((load) => sendInOrder(load.walletId, load.head)));
     // Awaited below; a failure that comes first is not an unhandled rejection.
     heads.catch(() => {});
 
-    const firstTaken = await takenWithin(firstHold, 'the first ack of the load held');
-    // The holder receives nothing more, and the other groups of its batch go on and are acked, so
-    // the two other instances take the rest of the load until one of them acks. Both die soon
-    // after, and the messages of both come back within the same visibility timeout.
-    const others = NAMES.filter((name) => name !== firstTaken.held.instance);
-    const secondHold = holdFirstAckOf(others);
-    const secondTaken = await takenWithin(secondHold, 'an ack of one of the two others held');
+    const firstTaken = await takenWithin(acks.first, 'the first ack of the load held');
+    // The holder takes at most one more message per loop, so the two others take the rest of the
+    // load until one of them acks (holdTwoAcks). That ack has to come within the first one's
+    // window, which also holds the HTTP load started after it. Both die soon after, and the
+    // messages of both come back within the same visibility timeout.
+    let secondTaken: Taken;
+    try {
+      secondTaken = await takenWithin(
+        acks.second,
+        'an ack of one of the two others held',
+        Math.max(KILL_WITHIN_MS - ageOf(firstTaken), 0),
+      );
+    } catch (error) {
+      throw tooLate(firstTaken, 'no ack of the two others held yet', error);
+    }
     // The HTTP load starts now, so that both deaths come in the middle of it; started with the
     // queue load, it ends before the first ack on an idle machine.
     const bets = interleave(loads.map((load) => load.httpBets));
@@ -843,6 +883,9 @@ describe('restart of the service', () => {
         .map((line) => line.messageId),
     ).size;
     const replays = answers.filter((answer) => answer.body.idempotentReplay === true).length;
+    const unanswered = firstTaken.held.proxy
+      .callsOf('ReceiveMessage')
+      .filter((call) => call.mode === 'hang').length;
     const told = (death: Death): string =>
       `${death.instance.name} ${death.signal} at ${death.httpAnswered}/${allBets.length} HTTP answered (${death.handled} handled) ` +
       `with ${death.unacked} messages received and not acked (the held ack's message on receive ${death.heldReceiveCount}), ` +
@@ -850,7 +893,8 @@ describe('restart of the service', () => {
       `${Math.round(death.heldForMs)} ms after its ack was held, exit in ${Math.round(death.exitMs)} ms`;
     console.info(
       `restart: ${told(first)}; ${told(second)}; ` +
-        `the second ack held ${Math.round(secondTaken.heldAt - firstTaken.heldAt)} ms after the first; ` +
+        `the second ack held ${Math.round(secondTaken.heldAt - firstTaken.heldAt)} ms after the first, ` +
+        `${unanswered} receives of ${first.instance.name} left unanswered after its ack was held; ` +
         `the first held message handled again on receive ${again.receiveCount} as ${again.reason}; ` +
         `${client.resent} HTTP resends, ${replays} replays, at most ${client.limit.peak} in flight per instance; ` +
         `${redelivered} messages received more than once`,
