@@ -10,12 +10,18 @@ import { Wallet } from '../../wallet/domain/wallet.ts';
 import type { WalletRepository } from '../../wallet/domain/wallet-repository.ts';
 import { WagerTransaction } from '../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../domain/wager-transaction-kind.ts';
-import type { WagerTransactionRepository } from '../domain/wager-transaction-repository.ts';
+import type {
+  DuePendingReferencesFilter,
+  WagerTransactionRepository,
+} from '../domain/wager-transaction-repository.ts';
 import {
   PendingReferencesStalledError,
   type RetryPendingReferencesOptions,
 } from './retry-pending-references.contract.ts';
-import { RetryPendingReferencesUseCase } from './retry-pending-references.use-case.ts';
+import {
+  LOCKED_WALLET_WINDOW_MS,
+  RetryPendingReferencesUseCase,
+} from './retry-pending-references.use-case.ts';
 
 const NOW = new Date('2026-11-27T12:00:00.000Z');
 const WALLET_A = '0192f291-27dd-7d3f-8071-5f8685deef37';
@@ -578,4 +584,116 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     expect(metrics.recorded).toEqual([]);
     expect(calls).toEqual([]);
   });
+});
+
+interface WindowPasses {
+  useCase: RetryPendingReferencesUseCase;
+  /** The wallets each read was asked to leave out while locked, one entry per pass. */
+  reads: (readonly string[] | undefined)[];
+  /** Moves the clock. */
+  setNow(instant: Date): void;
+}
+
+/**
+ * Passes over tx-1 of wallet A and tx-2 of wallet B, two due REFUNDs whose references never
+ * arrived. The lock of wallet A fails with `lockFailures`, one per call, then succeeds.
+ */
+function windowPasses(lockFailures: unknown[]): WindowPasses {
+  const walletOf: Readonly<Record<string, string>> = { 'tx-1': WALLET_A, 'tx-2': WALLET_B };
+  const reads: (readonly string[] | undefined)[] = [];
+  let now = NOW;
+  const quiet = (): void => {};
+  const useCase = new RetryPendingReferencesUseCase({
+    runner: { run: (work) => work() },
+    wallets: {
+      lockById: async (id: string) => {
+        const failure = id === WALLET_A ? lockFailures.shift() : undefined;
+        if (failure !== undefined) {
+          throw failure;
+        }
+        return Wallet.open({ id, playerId: 'player-1', initialBalance: Money.zero('BRL'), at: NOW })
+          .wallet;
+      },
+    } as unknown as WalletRepository,
+    transactions: {
+      findDuePendingReferences: async (
+        _now: Date,
+        _limit: number,
+        filter?: DuePendingReferencesFilter,
+      ) => {
+        reads.push(filter?.skipWhileLocked);
+        return Object.entries(walletOf).map(([id, walletId]) => waiting(id, walletId));
+      },
+      claimPendingReference: async () => true,
+      findById: async (id: string) => waiting(id, walletOf[id]),
+      findByProviderAndExternalId: async () => undefined,
+      update: async () => {},
+    } as unknown as WagerTransactionRepository,
+    outbox: untouchable<OutboxRepository>('outbox', []),
+    clock: { now: () => new Date(now) },
+    ids: { next: () => 'correlation-1' },
+    metrics: new RecordingMetrics(),
+    logger: { debug: quiet, info: quiet, warn: quiet, error: quiet },
+    options: { maxAttempts: 10, batchSize: 2 },
+  });
+  return {
+    useCase,
+    reads,
+    setNow: (instant) => {
+      now = instant;
+    },
+  };
+}
+
+describe('RetryPendingReferencesUseCase after a lock wait ran out', () => {
+  const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+
+  it('has the next reads leave the wallet out while it is locked, until its window ends', async () => {
+    const { useCase, reads, setNow } = windowPasses([lockTimeout]);
+
+    expect(await useCase.runOnce()).toMatchObject({ examined: 2, rescheduled: 1 });
+    // Whether the wallet is still locked is for the read to find out; this one says it is free.
+    expect(await useCase.runOnce()).toMatchObject({ examined: 2, rescheduled: 2 });
+    setNow(new Date(NOW.getTime() + LOCKED_WALLET_WINDOW_MS - 1));
+    await useCase.runOnce();
+    setNow(new Date(NOW.getTime() + LOCKED_WALLET_WINDOW_MS));
+    await useCase.runOnce();
+    await useCase.runOnce();
+
+    expect(reads).toEqual([[], [WALLET_A], [WALLET_A], [], []]);
+  });
+
+  it('starts the window again when the wait runs out again after it', async () => {
+    const { useCase, reads, setNow } = windowPasses([lockTimeout, lockTimeout]);
+
+    await useCase.runOnce();
+    // The window has ended: this read leaves nothing out, and the wait runs out again.
+    setNow(new Date(NOW.getTime() + LOCKED_WALLET_WINDOW_MS));
+    await useCase.runOnce();
+    setNow(new Date(NOW.getTime() + 2 * LOCKED_WALLET_WINDOW_MS - 1));
+    await useCase.runOnce();
+
+    expect(reads).toEqual([[], [], [WALLET_A]]);
+  });
+
+  it('has the next reads leave the wallet out when the wait of the recovery ran out', async () => {
+    const { useCase, reads } = windowPasses([new PersistenceError({ code: 'XX000' }), lockTimeout]);
+
+    await useCase.runOnce();
+    await useCase.runOnce();
+
+    expect(reads).toEqual([[], [WALLET_A]]);
+  });
+
+  it.each(['DEADLOCK', 'SERIALIZATION_FAILURE'] as const)(
+    'leaves out no wallet after %s, which ends no lock wait',
+    async (reason) => {
+      const { useCase, reads } = windowPasses([new TransientFailureError(reason, 'SQLSTATE')]);
+
+      await useCase.runOnce();
+      await useCase.runOnce();
+
+      expect(reads).toEqual([[], []]);
+    },
+  );
 });

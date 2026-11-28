@@ -1,4 +1,4 @@
-import { QueryOrder } from '@mikro-orm/core';
+import type { EntityDictionary } from '@mikro-orm/core';
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
 import { isUniqueViolation, toPersistenceError } from '../../../database/persistence-errors.ts';
@@ -17,10 +17,13 @@ import {
 } from '../../domain/reference-policy.ts';
 import type { WagerTransaction } from '../../domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../domain/wager-transaction-kind.ts';
-import type { WagerTransactionRepository } from '../../domain/wager-transaction-repository.ts';
+import type {
+  DuePendingReferencesFilter,
+  WagerTransactionRepository,
+} from '../../domain/wager-transaction-repository.ts';
 import { WagerTransactionStatus } from '../../domain/wager-transaction-status.ts';
 import { wagerTransactionFromRow, wagerTransactionToRow } from './wager-transaction.mapper.ts';
-import { WagerTransactionRecord } from './wager-transaction.record.ts';
+import { WagerTransactionRecord, type WagerTransactionRow } from './wager-transaction.record.ts';
 
 const SINGLE_REVERSAL_KEY = 'wager_transactions_single_reversal_key';
 
@@ -57,6 +60,21 @@ const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) 
    AND NOT EXISTS (
      SELECT 1 FROM wager_transactions r
       WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
+
+// Ordered by the place of each row among the due rows of its wallet first, so the wallets take
+// turns. The probe takes the lock of each listed wallet that is free, as the worker's wallet lock
+// would (FOR UPDATE), but never waits: the rows of the listed wallets someone else holds are left
+// out. The status and the instant are literals once the parameters are inlined, so the partial
+// index on next_attempt_at serves the read.
+const DUE_PENDING_REFERENCES_SQL = `WITH free AS (
+  SELECT id FROM wallets WHERE id = ANY (?::uuid[]) FOR UPDATE SKIP LOCKED
+)
+SELECT t.* FROM wager_transactions t
+ WHERE t.status = ? AND t.next_attempt_at <= ?::timestamptz
+   AND (t.wallet_id <> ALL (?::uuid[]) OR t.wallet_id IN (SELECT id FROM free))
+ ORDER BY row_number() OVER (PARTITION BY t.wallet_id ORDER BY t.next_attempt_at, t.id),
+          t.next_attempt_at, t.id
+ LIMIT ?`;
 
 // FOR NO KEY UPDATE, not FOR UPDATE: the FOR KEY SHARE of a foreign key check does not wait for it.
 const CLAIM_PENDING_REFERENCE_SQL = `SELECT id FROM wager_transactions
@@ -192,21 +210,25 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     return { win: row.win, loss: row.loss };
   }
 
-  async findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]> {
+  async findDuePendingReferences(
+    now: Date,
+    limit: number,
+    filter: DuePendingReferencesFilter = {},
+  ): Promise<WagerTransaction[]> {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new RangeError('limit must be an integer of at least 1');
     }
+    // No wallet has an id that is not a uuid, so leaving one out changes nothing; the rest are
+    // safe inside an array literal.
+    const skipped = `{${(filter.skipWhileLocked ?? []).filter(isUuid).join(',')}}`;
     const em = this.runner.entityManager();
-    const rows = await em.find(
-      WagerTransactionRecord,
-      { status: WagerTransactionStatus.PendingReference, nextAttemptAt: { $lte: now } },
-      {
-        orderBy: { nextAttemptAt: QueryOrder.ASC, id: QueryOrder.ASC },
-        limit,
-        disableIdentityMap: true,
-      },
+    const rows = await em.execute<EntityDictionary<WagerTransactionRow>[]>(
+      DUE_PENDING_REFERENCES_SQL,
+      [skipped, WagerTransactionStatus.PendingReference, now.toISOString(), skipped, limit],
     );
-    return rows.map(wagerTransactionFromRow);
+    return rows.map((row) =>
+      wagerTransactionFromRow(em.map(WagerTransactionRecord, row, { disableIdentityMap: true })),
+    );
   }
 
   async claimPendingReference(id: string): Promise<boolean> {

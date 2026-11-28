@@ -1,6 +1,15 @@
 import type { ReversalState, UnreversedSettlements } from './reference-policy.ts';
 import type { WagerTransaction } from './wager-transaction.ts';
 
+/** What a read of the due PENDING_REFERENCE rows leaves out. */
+export interface DuePendingReferencesFilter {
+  /**
+   * Wallets whose rows are left out while another transaction holds the wallet row. Each one is
+   * probed with SELECT ... FOR UPDATE SKIP LOCKED, which never waits: a free one is read as usual.
+   */
+  readonly skipWhileLocked?: readonly string[];
+}
+
 export interface WagerTransactionRepository {
   /** INSERT. DuplicateTransactionError on any unique violation. */
   insert(transaction: WagerTransaction): Promise<void>;
@@ -19,8 +28,19 @@ export interface WagerTransactionRepository {
   findReversalState(referenceTransactionId: string): Promise<ReversalState>;
   /** Which kinds of PROCESSED WIN or LOSS point at this BET with no PROCESSED ROLLBACK undoing them. */
   findUnreversedSettlements(betTransactionId: string): Promise<UnreversedSettlements>;
-  /** PENDING_REFERENCE rows whose nextAttemptAt is due, oldest first. Plain read, no lock. */
-  findDuePendingReferences(now: Date, limit: number): Promise<WagerTransaction[]>;
+  /**
+   * PENDING_REFERENCE rows whose nextAttemptAt is due. The wallets take turns: the oldest due row
+   * of every wallet comes before the second one of any, then the second ones, and so on, each turn
+   * oldest first. So a wallet's rows come oldest first, and one wallet with many due rows cannot
+   * keep the rows of the others out of the limit. No lock on the rows read; the probe of
+   * `skipWhileLocked` locks the free ones of those wallets until the current transaction ends, or
+   * for the statement outside one.
+   */
+  findDuePendingReferences(
+    now: Date,
+    limit: number,
+    filter?: DuePendingReferencesFilter,
+  ): Promise<WagerTransaction[]>;
   /**
    * SELECT ... FOR NO KEY UPDATE SKIP LOCKED of the row, if it is PENDING_REFERENCE. True when the
    * current transaction now holds its row lock; false, without waiting, when another transaction
