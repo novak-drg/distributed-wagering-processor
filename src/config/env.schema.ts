@@ -25,6 +25,12 @@ const optionalHttpUrlVar = z
     'must be empty or an http(s) URL',
   );
 
+/**
+ * Connections per instance when DATABASE_POOL_MAX is absent. Three instances hold 63 with the
+ * connection of the metrics gauges, below PostgreSQL's default max_connections of 100.
+ */
+export const DEFAULT_DATABASE_POOL_MAX = 20;
+
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 const NODE_ENVS = ['development', 'test', 'production'] as const;
 // Required, with no default: an unauthenticated API has to be asked for explicitly.
@@ -63,6 +69,8 @@ const envSchema = z
     DATABASE_NAME: requiredString,
     DATABASE_USER: requiredString,
     DATABASE_PASSWORD: requiredString,
+    // Optional: absent means DEFAULT_DATABASE_POOL_MAX.
+    DATABASE_POOL_MAX: integerVar(1, 100).optional(),
     AWS_REGION: requiredString,
     AWS_ACCESS_KEY_ID: requiredString,
     AWS_SECRET_ACCESS_KEY: requiredString,
@@ -112,6 +120,10 @@ export interface AppConfig {
     readonly name: string;
     readonly user: string;
     readonly password: string;
+  };
+  /** The ORM's connection pool of this instance. */
+  readonly databasePool: {
+    readonly maxConnections: number;
   };
   readonly aws: {
     readonly region: string;
@@ -223,6 +235,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       user: e.DATABASE_USER,
       password: e.DATABASE_PASSWORD,
     },
+    databasePool: { maxConnections: e.DATABASE_POOL_MAX ?? DEFAULT_DATABASE_POOL_MAX },
     aws: {
       region: e.AWS_REGION,
       accessKeyId: e.AWS_ACCESS_KEY_ID,
