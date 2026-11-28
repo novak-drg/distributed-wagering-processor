@@ -73,7 +73,7 @@ Os cenários sem quente não mudaram (`distinct`: -0,6% com 1 instância e +0,7%
 
 A quente ficou mais lenta dentro do `hot-cold` porque antes ela tinha o pool inteiro e as frias quase não andavam; agora as frias andam e dividem a CPU e o banco com ela (inferido: a medição não separa a causa). A vazão total do bloco subiu de 137 para 414 req/s com uma instância e de 206 para 337 com três. Sozinha (cenário `hot`), a quente ficou igual (-2% e +12%). O p50 da quente subiu e o p99 caiu, o que é compatível com a fila ser por ordem de chegada, quando antes a distribuição era bimodal (inferido).
 
-A diferença entre 1 e 3 instâncias nas frias (95% e 81% da linha de base) não é firme com uma repetição de 4 s por bloco, e a causa não foi isolada. A execução de referência de [`docs/LOAD_TEST.md`](../LOAD_TEST.md#a-carteira-quente-ao-lado-de-carteiras-frias) (3 repetições de 8 s) deu a ordem inversa: 88% da vazão da linha de base com uma instância (263 contra 299 req/s) e 93% com três (251 contra 269 req/s), sem nenhum erro.
+A diferença entre 1 e 3 instâncias nas frias (95% e 81% da linha de base) não é firme com uma repetição de 4 s por bloco, e a causa não foi isolada. A execução de referência de [`docs/LOAD_TEST.md`](../LOAD_TEST.md#a-carteira-quente-ao-lado-de-carteiras-frias) (3 repetições de 8 s) deu a ordem inversa: 89% da vazão da linha de base com uma instância (269 contra 302 req/s) e 104% com três (316 contra 305 req/s), sem nenhum erro.
 
 **O que sobra de custo.**
 
