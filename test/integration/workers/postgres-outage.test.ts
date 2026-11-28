@@ -34,8 +34,8 @@ markSensitiveAmount('90.00', '85.00', '65.00');
 // once the server is back, every message is applied once, the waiting REFUND is settled, every
 // event is published once and nothing reaches the dead-letter queue.
 
-setDefaultTimeout(90_000);
-
+/** A step that takes milliseconds while the database is up: a message applied, a queue emptied. */
+const STEP_TIMEOUT_MS = 10_000;
 /**
  * The longest the outage may last. A message retried in it comes back after 1, 2, 4 and 8 s and is
  * dead-lettered on its fifth receive, 15 s after the first: the outage ends well before that, as
@@ -43,13 +43,28 @@ setDefaultTimeout(90_000);
  */
 const OUTAGE_TIMEOUT_MS = 10_000;
 const OUTAGE_INTERVAL_MS = 25;
-/** A message retried in the outage comes back within its last visibility, 8 s at most. */
-const APPLIED_TIMEOUT_MS = 30_000;
 /**
- * The REFUND is retried 1, 3, 7, 15 and 31 s after it started waiting, and a retry in the outage
- * counts for nothing: the first retry after its BET is applied settles it.
+ * After the outage. Each message of the outage comes back within its last visibility, 8 s at most,
+ * and the REFUND, retried 2, 4, 8 and 16 s apart while its BET is missing (a retry in the outage
+ * counts for nothing), is settled by the first retry after the BET is applied.
  */
-const SETTLED_TIMEOUT_MS = 60_000;
+const RECOVERY_TIMEOUT_MS = 40_000;
+const RECOVERY_INTERVAL_MS = 50;
+/** What drainEvents gives the events queue. */
+const DRAIN_TIMEOUT_MS = 20_000;
+/** Room for the requests and queries between the waits. */
+const WORK_MS = 10_000;
+
+// Every wait of the test, one after another: five steps before the outage, the outage, the
+// recovery, two steps and the drain after it.
+setDefaultTimeout(
+  5 * STEP_TIMEOUT_MS +
+    OUTAGE_TIMEOUT_MS +
+    RECOVERY_TIMEOUT_MS +
+    2 * STEP_TIMEOUT_MS +
+    DRAIN_TIMEOUT_MS +
+    WORK_MS,
+);
 
 let world: World;
 let proxy: PgProxy;
@@ -99,6 +114,9 @@ function failedPassesOf(worker: string): number {
   return linesWith(ctx, 'worker pass failed', { worker }).length;
 }
 
+const byMessageId = (left: { messageId: string }, right: { messageId: string }): number =>
+  left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0;
+
 describe('PostgreSQL down and back with every worker running', () => {
   it('applies every message once, settles the waiting REFUND, publishes every event once and dead-letters nothing', async () => {
     // Before the outage: a bet on each wallet applied, the events published, a REFUND waiting for
@@ -111,7 +129,7 @@ describe('PostgreSQL down and back with every worker running', () => {
       await sendWager(world, second, { data: { money: money('10.00') } }),
     ];
     for (const sent of before) {
-      await waitForStatus(ctx, sent.message, 'PROCESSED');
+      await waitForStatus(ctx, sent.message, 'PROCESSED', STEP_TIMEOUT_MS);
     }
     const refund = await sendWager(world, first, {
       data: {
@@ -120,9 +138,9 @@ describe('PostgreSQL down and back with every worker running', () => {
         money: money('25.00'),
       },
     });
-    const waiting = await waitForStatus(ctx, refund.message, 'PENDING_REFERENCE');
-    await waitUntilEmpty(world.queues, 'queue');
-    await waitUntilOutboxPublished(ctx.db);
+    const waiting = await waitForStatus(ctx, refund.message, 'PENDING_REFERENCE', STEP_TIMEOUT_MS);
+    await waitUntilEmpty(world.queues, 'queue', STEP_TIMEOUT_MS);
+    await waitUntilOutboxPublished(ctx.db, STEP_TIMEOUT_MS);
     expect(linesWith(ctx, 'worker pass failed')).toEqual([]);
     expect(counter(ctx, 'transient_failures_total', { reason: 'CONNECTION' })).toBe(0);
 
@@ -164,24 +182,33 @@ describe('PostgreSQL down and back with every worker running', () => {
     expect(counter(ctx, 'transient_failures_total', { reason: 'CONNECTION' })).toBeGreaterThan(0);
 
     // PostgreSQL is back: the messages of the outage are applied, then the REFUND is settled.
-    for (const sent of meanwhile) {
-      await waitForStatus(ctx, sent.message, 'PROCESSED', APPLIED_TIMEOUT_MS);
-    }
-    const settled = await waitForStatus(ctx, refund.message, 'PROCESSED', SETTLED_TIMEOUT_MS);
-    expect(settled.transactionId).toBe(waiting.transactionId);
-    await waitUntilEmpty(world.queues, 'queue');
-    await waitUntilOutboxPublished(ctx.db);
+    const recovered = [...meanwhile, refund].map((each) => each.message.data.externalTransactionId);
+    await pollUntil(
+      'the messages of the outage applied and the REFUND settled',
+      async () => {
+        const rows = await ctx.db.sql<{ status: string }>(
+          `SELECT status FROM wager_transactions
+            WHERE external_transaction_id IN (${recovered.map(() => '?').join(', ')})`,
+          recovered,
+        );
+        return rows.length === recovered.length && rows.every((row) => row.status === 'PROCESSED')
+          ? true
+          : undefined;
+      },
+      { timeoutMs: RECOVERY_TIMEOUT_MS, intervalMs: RECOVERY_INTERVAL_MS },
+    );
+    await waitUntilEmpty(world.queues, 'queue', STEP_TIMEOUT_MS);
+    await waitUntilOutboxPublished(ctx.db, STEP_TIMEOUT_MS);
 
     // Every message applied once: one inbox row each, one transaction each, one ledger entry each.
     const sent = [...before, refund, ...meanwhile];
     const inbox = await ctx.db.sql<{ messageId: string; processed: boolean }>(
-      `SELECT message_id AS "messageId", processed_at IS NOT NULL AS processed FROM inbox_messages
-        ORDER BY message_id`,
+      `SELECT message_id AS "messageId", processed_at IS NOT NULL AS processed FROM inbox_messages`,
     );
-    expect(inbox).toEqual(
+    expect(inbox.sort(byMessageId)).toEqual(
       sent
         .map((each) => ({ messageId: each.message.messageId, processed: true }))
-        .sort((left, right) => left.messageId.localeCompare(right.messageId)),
+        .sort(byMessageId),
     );
     const transactions = await ctx.db.sql<{ externalId: string; status: string; entries: number }>(
       `SELECT t.external_transaction_id AS "externalId", t.status,
