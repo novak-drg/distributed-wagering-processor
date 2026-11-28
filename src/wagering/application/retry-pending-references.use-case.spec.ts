@@ -586,6 +586,114 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
   });
 });
 
+interface LastAttempt {
+  useCase: RetryPendingReferencesUseCase;
+  /** `status:attempts:failureCode` of every update, in order. */
+  updates: string[];
+  /** The event types written to the outbox, in order. */
+  events: string[];
+}
+
+/**
+ * A pass over one ROLLBACK at its last attempt (a limit of one retry, already spent) whose reference
+ * is the WIN `reference`, or not stored yet without one.
+ */
+function lastAttempt(reference: WagerTransaction | undefined): LastAttempt {
+  const rollbackAtLastAttempt = (): WagerTransaction => {
+    const tx = WagerTransaction.create({
+      id: 'rollback-1',
+      providerId: 'provider-a',
+      externalTransactionId: 'rollback-1',
+      idempotencyKey: 'provider-a:rollback-1',
+      payloadHash: 'a'.repeat(64),
+      walletId: WALLET_A,
+      playerId: 'player-1',
+      roundId: 'round-1',
+      gameId: 'game-1',
+      kind: WagerTransactionKind.Rollback,
+      money: Money.from({ amount: '1.00', currency: 'BRL' }),
+      referenceExternalTransactionId: 'win-1',
+      createdAt: new Date(NOW.getTime() - 60_000),
+    });
+    tx.markPendingReference(new Date(NOW.getTime() - 60_000));
+    // Due at NOW again: 2 s after this retry.
+    tx.scheduleReferenceRetry(new Date(NOW.getTime() - 2_000));
+    return tx;
+  };
+  const updates: string[] = [];
+  const events: string[] = [];
+  const quiet = (): void => {};
+  let sequence = 0;
+  const useCase = new RetryPendingReferencesUseCase({
+    runner: { run: (work) => work() },
+    wallets: {
+      lockById: async (id: string) =>
+        Wallet.open({ id, playerId: 'player-1', initialBalance: Money.zero('BRL'), at: NOW })
+          .wallet,
+    } as unknown as WalletRepository,
+    transactions: {
+      findDuePendingReferences: async () => [rollbackAtLastAttempt()],
+      claimPendingReference: async () => true,
+      findById: async () => rollbackAtLastAttempt(),
+      findByProviderAndExternalId: async () => reference,
+      findReversalState: async () => 'NONE',
+      update: async (tx: WagerTransaction) => {
+        updates.push(`${tx.status}:${tx.attempts}:${String(tx.failureCode)}`);
+      },
+    } as unknown as WagerTransactionRepository,
+    outbox: {
+      insertAll: async (messages: readonly { eventType: string }[]) => {
+        events.push(...messages.map((message) => message.eventType));
+      },
+    } as unknown as OutboxRepository,
+    clock: { now: () => new Date(NOW) },
+    ids: {
+      next: () => {
+        sequence += 1;
+        return `id-${sequence}`;
+      },
+    },
+    metrics: new RecordingMetrics(),
+    logger: { debug: quiet, info: quiet, warn: quiet, error: quiet },
+    options: { maxAttempts: 1, batchSize: 1 },
+  });
+  return { useCase, updates, events };
+}
+
+describe('RetryPendingReferencesUseCase at the retry limit', () => {
+  it('rejects a transaction whose reference is still not stored as REFERENCE_NOT_FOUND', async () => {
+    const { useCase, updates, events } = lastAttempt(undefined);
+
+    expect(await useCase.runOnce()).toMatchObject({ examined: 1, rejected: 1 });
+    expect(updates).toEqual(['REJECTED:1:REFERENCE_NOT_FOUND']);
+    expect(events).toEqual(['WagerTransactionRejected']);
+  });
+
+  it('waits again, without an event, for a reference stored and still waiting', async () => {
+    const win = WagerTransaction.create({
+      id: 'win-tx-1',
+      providerId: 'provider-a',
+      externalTransactionId: 'win-1',
+      idempotencyKey: 'provider-a:win-1',
+      payloadHash: 'b'.repeat(64),
+      walletId: WALLET_A,
+      playerId: 'player-1',
+      roundId: 'round-1',
+      gameId: 'game-1',
+      kind: WagerTransactionKind.Win,
+      money: Money.from({ amount: '1.00', currency: 'BRL' }),
+      referenceExternalTransactionId: 'bet-1',
+      createdAt: new Date(NOW.getTime() - 50_000),
+    });
+    win.markPendingReference(new Date(NOW.getTime() - 50_000));
+    const { useCase, updates, events } = lastAttempt(win);
+
+    expect(await useCase.runOnce()).toMatchObject({ examined: 1, rescheduled: 1, rejected: 0 });
+    expect(updates).toEqual(['PENDING_REFERENCE:2:undefined']);
+    expect(events).toEqual([]);
+  });
+});
+
 interface WindowPasses {
   useCase: RetryPendingReferencesUseCase;
   /** The wallets each read was asked to leave out while locked, one entry per pass. */

@@ -300,9 +300,15 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     let movement: SettledMovement | undefined;
     if (settlement.type === 'DECIDED') {
       movement = settledMovement(settlement);
-    } else if (tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)) {
+    } else if (
+      settlement.referenceFound !== true &&
+      tx.hasExhaustedReferenceAttempts(this.options.maxAttempts)
+    ) {
       tx.reject(FailureCode.ReferenceNotFound, wallet.balance, now);
     } else {
+      // Below the limit, or past it with the reference stored and not decided yet. That wait
+      // ends: the reference has a limit of its own, and only a ROLLBACK has a reference that can
+      // be waiting (a WIN or REFUND, whose own reference is a BET, which never waits).
       tx.scheduleReferenceRetry(now);
       await this.transactions.update(tx);
       // WagerTransactionPendingReference went out when the wait started; a retry publishes nothing.

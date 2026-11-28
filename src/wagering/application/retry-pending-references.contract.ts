@@ -37,7 +37,10 @@ export class PendingReferencesStalledError extends Error {
 
 export const RETRY_PENDING_REFERENCES = Symbol('RetryPendingReferences');
 
-/** Reference retries before REFERENCE_NOT_FOUND: about 18.5 minutes after the wait started. */
+/**
+ * Reference retries before REFERENCE_NOT_FOUND, for a reference still not stored: about 18.5
+ * minutes after the wait started. A reference stored and still waiting is waited for past it.
+ */
 export const REFERENCE_RETRY_MAX_ATTEMPTS = 10;
 
 export interface RetryPendingReferencesOptions {
