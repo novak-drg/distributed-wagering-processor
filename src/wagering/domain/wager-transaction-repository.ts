@@ -5,7 +5,8 @@ import type { WagerTransaction } from './wager-transaction.ts';
 export interface DuePendingReferencesFilter {
   /**
    * Wallets whose rows are left out while another transaction holds the wallet row. Each one is
-   * probed with SELECT ... FOR UPDATE SKIP LOCKED, which never waits: a free one is read as usual.
+   * probed with SELECT ... FOR UPDATE SKIP LOCKED, which never waits, before the read, and the lock
+   * it takes on a free one is released before the read too: a free one is read as usual.
    */
   readonly skipWhileLocked?: readonly string[];
 }
@@ -33,9 +34,8 @@ export interface WagerTransactionRepository {
    * fixed number of times the limit. Within the head the wallets take turns: the row due first of
    * every wallet comes before the second one of any, then the second ones, and so on, each turn in
    * the order they are due. So a wallet's rows come in that order, and one wallet with many due rows
-   * cannot keep the other rows of the head out of the limit. No lock on the rows read; the probe of
-   * `skipWhileLocked` locks the free ones of those wallets until the current transaction ends, or
-   * for the statement outside one.
+   * cannot keep the other rows of the head out of the limit. No lock on the rows read, and none
+   * left on the wallets of `skipWhileLocked`. With `skipWhileLocked`, inside a transaction only.
    */
   findDuePendingReferences(
     now: Date,

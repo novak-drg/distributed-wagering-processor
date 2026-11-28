@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import type { MikroORM } from '@mikro-orm/postgresql';
+import { TransactionRequiredError } from '../../../src/database/persistence-errors.ts';
 import { Money } from '../../../src/shared/money.ts';
 import { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
@@ -78,13 +79,14 @@ function walletId(index: number): string {
   return walletIds[index] as string;
 }
 
+/** The read in a runner transaction of its own, as the worker makes it. */
 async function dueNames(
   now: Date,
   limit = 100,
   filter?: DuePendingReferencesFilter,
 ): Promise<string[]> {
   const names = new Map([...ids].map(([name, id]) => [id, name]));
-  return (await repository.findDuePendingReferences(now, limit, filter)).map(
+  return (await db.runner.run(() => repository.findDuePendingReferences(now, limit, filter))).map(
     ({ id }) => names.get(id) ?? id,
   );
 }
@@ -115,9 +117,7 @@ describe('findDuePendingReferences with wallets to skip while locked', () => {
     const holder = await holdWalletLock(observer, walletId(0));
     try {
       // The runner's transaction waits 5 s for a lock and then fails: the probe waits for none.
-      const read = await db.runner.run(() =>
-        dueNames(LATER, 100, { skipWhileLocked: [walletId(0)] }),
-      );
+      const read = await dueNames(LATER, 100, { skipWhileLocked: [walletId(0)] });
       expect(read).toEqual(['b1', 'c1', 'b2']);
       // Not listed, a held wallet is read as usual.
       expect(await dueNames(LATER)).toEqual(['a1', 'b1', 'c1', 'a2', 'b2', 'a3']);
@@ -137,7 +137,7 @@ describe('findDuePendingReferences with wallets to skip while locked', () => {
     ]);
   });
 
-  it('holds the lock of a free listed wallet until the transaction of the read ends', async () => {
+  it('releases the lock of a free listed wallet before it reads, in the transaction of the read', async () => {
     const lockedFromElsewhere = async (): Promise<boolean> => {
       try {
         await observer.em
@@ -151,13 +151,21 @@ describe('findDuePendingReferences with wallets to skip while locked', () => {
       }
     };
 
-    const during = await db.runner.run(async () => {
-      await repository.findDuePendingReferences(LATER, 100, { skipWhileLocked: [walletId(1)] });
-      return lockedFromElsewhere();
+    const [read, during] = await db.runner.run(async () => {
+      const due = await repository.findDuePendingReferences(LATER, 100, {
+        skipWhileLocked: [walletId(1)],
+      });
+      return [due.length, await lockedFromElsewhere()] as const;
     });
 
-    expect(during).toBe(true);
-    expect(await lockedFromElsewhere()).toBe(false);
+    expect(read).toBe(6);
+    expect(during).toBe(false);
+  });
+
+  it('refuses to probe outside a transaction', async () => {
+    await expect(
+      repository.findDuePendingReferences(LATER, 100, { skipWhileLocked: [walletId(0)] }),
+    ).rejects.toBeInstanceOf(TransactionRequiredError);
   });
 
   it('ignores an id that is not a uuid, which no wallet has', async () => {

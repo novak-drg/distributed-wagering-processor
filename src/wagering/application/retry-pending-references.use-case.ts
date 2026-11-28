@@ -148,8 +148,10 @@ export interface RetryPendingReferencesDependencies {
  * per turn, within a bounded head of the rows due first, so no wallet keeps the other rows of that
  * head out of a batch. And once a lock wait of a wallet ran out, the next reads of this instance
  * leave its rows out while its row is still locked, for LOCKED_WALLET_WINDOW_MS: the wait is not
- * repeated on every pass. That check of the read never waits, so it adds no wait to the lock order
- * above. Neither decides anything; the claim, the wallet lock and the re-read under it still do.
+ * repeated on every pass. That check never waits, and the lock it takes on a free wallet is released
+ * before the rows are read: it holds wallet locks only for the probe, never while it waits for
+ * anything, so it closes no cycle with the lock order above. Neither decides anything; the claim,
+ * the wallet lock and the re-read under it still do.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly runner: TransactionRunner;
