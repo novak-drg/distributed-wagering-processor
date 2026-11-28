@@ -131,6 +131,25 @@ function recordDisposition(span: Span, disposition: Disposition): void {
   }
 }
 
+/** "REASON: detail", or the reason alone, cut to the detail limit. */
+function reasonAndDetail(disposition: Exclude<Disposition, { readonly action: 'ACK' }>): string {
+  return boundedDetail(
+    disposition.detail === undefined
+      ? disposition.reason
+      : `${disposition.reason}: ${disposition.detail}`,
+  );
+}
+
+/** What a dead letter whose send failed became: a retry that names the reason it was meant for. */
+function deadLetterSendFailed(disposition: Disposition): Disposition {
+  return {
+    action: 'RETRY',
+    reason: DEAD_LETTER_SEND_FAILED,
+    ...(disposition.action === 'ACK' ? {} : { detail: reasonAndDetail(disposition) }),
+    ...(disposition.messageId === undefined ? {} : { messageId: disposition.messageId }),
+  };
+}
+
 function assertInteger(value: number, min: number, max: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new RangeError(`${name} must be an integer from ${min} to ${max}`);
@@ -406,21 +425,26 @@ export class SqsQueueConsumer {
     const { message } = handling.received;
     return runWithCorrelationId(message.correlationId, async () => {
       const startedAt = performance.now();
-      const disposition = this.withinLimit(await this.decide(message), message.receiveCount);
-      recordDisposition(span, disposition);
+      const decided = this.withinLimit(await this.decide(message), message.receiveCount);
+      recordDisposition(span, decided);
       if (handling.abandoned) {
         return 'STOP_GROUP';
       }
-      const settled = await this.apply(handling, disposition);
+      const settled = await this.apply(handling, decided);
       if (handling.abandoned) {
         return 'STOP_GROUP';
+      }
+      // A dead letter that could not be sent stayed on the queue with a backoff: a retry.
+      const disposition = settled ? decided : deadLetterSendFailed(decided);
+      if (disposition !== decided) {
+        recordDisposition(span, disposition);
       }
       const durationMs = performance.now() - startedAt;
       this.metrics.observe('queue_message_handling_seconds', durationMs / 1000, {
         disposition: disposition.action,
       });
       this.logHandled(message, disposition, durationMs);
-      return disposition.action === 'RETRY' || !settled ? 'STOP_GROUP' : 'CONTINUE';
+      return disposition.action === 'RETRY' ? 'STOP_GROUP' : 'CONTINUE';
     });
   }
 
@@ -456,11 +480,7 @@ export class SqsQueueConsumer {
     return {
       action: 'DEAD_LETTER',
       reason: RETRIES_EXHAUSTED,
-      detail: boundedDetail(
-        disposition.detail === undefined
-          ? disposition.reason
-          : `${disposition.reason}: ${disposition.detail}`,
-      ),
+      detail: reasonAndDetail(disposition),
       ...(disposition.messageId === undefined ? {} : { messageId: disposition.messageId }),
     };
   }
