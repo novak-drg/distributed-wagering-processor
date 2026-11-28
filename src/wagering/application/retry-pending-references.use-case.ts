@@ -65,9 +65,12 @@ function assertPositiveInteger(value: number, name: string): void {
 
 /**
  * The scheduled retry of PENDING_REFERENCE transactions. Every candidate is settled in a SQL
- * transaction of its own that first locks its wallet and re-reads the transaction under that lock,
- * as the apply use case does: instances running at the same time queue on the lock, and the one
- * that comes second finds the transaction decided or no longer due and skips it.
+ * transaction of its own that first claims the waiting row, then locks its wallet and re-reads the
+ * transaction under that lock, as the apply use case does. The claim never waits: a row another
+ * instance holds, or that no longer waits, is skipped, so instances running at the same time share
+ * the candidates instead of queueing on the same wallet. Lock order: the waiting row, then its
+ * wallet. No other path locks a waiting row, and the FOR KEY SHARE of a foreign key check does not
+ * conflict with the claim, so no one holding a wallet ever waits for a claimed row.
  *
  * A transient failure writes nothing and counts no attempt: the transaction is still due on the
  * next pass. One tied to the candidate (a lock wait past lock_timeout, a deadlock, a serialization
@@ -162,7 +165,10 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
 
   /** The body of a settlement run, in the statement order the schema demands. */
   private async settle(candidate: WagerTransaction, correlationId: string): Promise<Resolution> {
-    const wallet = await this.lockWallet(candidate.walletId);
+    const wallet = await this.claimAndLock(candidate);
+    if (wallet === undefined) {
+      return { outcome: 'SKIPPED', transaction: candidate };
+    }
     // Read right after the lock and shared by the transaction, the ledger entry and the events.
     const now = this.clock.now();
     const tx = await this.reread(candidate.id);
@@ -202,7 +208,9 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
    * a transaction still due waits one more step, or fails at the limit. FAILED has no event.
    */
   private async recover(candidate: WagerTransaction): Promise<Resolution> {
-    await this.lockWallet(candidate.walletId);
+    if ((await this.claimAndLock(candidate)) === undefined) {
+      return { outcome: 'SKIPPED', transaction: candidate };
+    }
     const now = this.clock.now();
     const tx = await this.reread(candidate.id);
     if (!tx.isReferenceRetryDue(now)) {
@@ -218,9 +226,16 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     return { outcome: 'RESCHEDULED', transaction: tx };
   }
 
-  /** The wallet lock, taken before anything is read or written about the transaction. */
-  private async lockWallet(walletId: string): Promise<Wallet> {
-    const wallet = await this.wallets.lockById(walletId);
+  /**
+   * The claim of the waiting row, without waiting, then the lock of its wallet, which waits as in
+   * the apply use case: both before anything is read or written about the transaction. Undefined,
+   * with the wallet left alone, when another transaction holds the row or it no longer waits.
+   */
+  private async claimAndLock(candidate: WagerTransaction): Promise<Wallet | undefined> {
+    if (!(await this.transactions.claimPendingReference(candidate.id))) {
+      return undefined;
+    }
+    const wallet = await this.wallets.lockById(candidate.walletId);
     if (wallet === undefined) {
       // The foreign key keeps the wallet of a stored transaction, and wallets are never deleted.
       throw new Error('the wallet of a waiting transaction does not exist');
@@ -228,7 +243,7 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     return wallet;
   }
 
-  /** The committed state of the transaction, read under the wallet lock. */
+  /** The committed state of the transaction, read under its claim and the wallet lock. */
   private async reread(id: string): Promise<WagerTransaction> {
     const tx = await this.transactions.findById(id);
     if (tx === undefined) {

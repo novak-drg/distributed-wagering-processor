@@ -57,6 +57,11 @@ const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) 
      SELECT 1 FROM wager_transactions r
       WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
 
+// FOR NO KEY UPDATE, not FOR UPDATE: the FOR KEY SHARE of a foreign key check does not wait for it.
+const CLAIM_PENDING_REFERENCE_SQL = `SELECT id FROM wager_transactions
+ WHERE id = ? AND status = ?
+   FOR NO KEY UPDATE SKIP LOCKED`;
+
 /**
  * WagerTransactionRepository with explicit statements, sent in the order they are called because
  * the triggers depend on that order: no persist or flush. Reads bypass the identity map, because
@@ -201,6 +206,19 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
       },
     );
     return rows.map(wagerTransactionFromRow);
+  }
+
+  async claimPendingReference(id: string): Promise<boolean> {
+    // Taken before the id check, so a claim outside a transaction always fails loudly.
+    const em = this.runner.transactionalEntityManager();
+    if (!isUuid(id)) {
+      return false;
+    }
+    const rows = await em.execute<{ id: string }[]>(CLAIM_PENDING_REFERENCE_SQL, [
+      id,
+      WagerTransactionStatus.PendingReference,
+    ]);
+    return rows.length === 1;
   }
 
   private async findOne(
