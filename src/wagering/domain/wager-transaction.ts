@@ -84,7 +84,10 @@ export class WagerTransaction {
   readonly money: Money;
   /** Id at the provider, not the internal id. */
   readonly referenceExternalTransactionId: string | undefined;
-  /** Of the request that created it; undefined for the opening and for rows stored before it was kept. */
+  /**
+   * Of the request that created it; undefined for the opening, for rows stored before it was kept
+   * and for one outside the format the column accepts.
+   */
   readonly correlationId: string | undefined;
   private readonly _createdAt: Date;
   private _status: WagerTransactionStatus;
@@ -147,7 +150,12 @@ export class WagerTransaction {
       throw new InvalidWagerTransactionError('REFUND and ROLLBACK require a reference');
     }
 
-    return new WagerTransaction({ ...props, status: WagerTransactionStatus.Pending, attempts: 0 });
+    return new WagerTransaction({
+      ...props,
+      correlationId: storableCorrelationId(props.correlationId),
+      status: WagerTransactionStatus.Pending,
+      attempts: 0,
+    });
   }
 
   /**
@@ -413,6 +421,19 @@ export class WagerTransaction {
       throw new InvalidTransactionStateError(`a ${this._status} transaction cannot change state`);
     }
   }
+}
+
+/** The format the correlation_id column accepts: the rule of the HTTP header and the queue attribute. */
+const CORRELATION_ID_FORMAT = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * The correlation id when the column would keep it, otherwise none, as a row from before the column:
+ * a tracing value never fails the write of a transaction.
+ */
+function storableCorrelationId(correlationId: string | undefined): string | undefined {
+  return correlationId !== undefined && CORRELATION_ID_FORMAT.test(correlationId)
+    ? correlationId
+    : undefined;
 }
 
 /** REFUND and ROLLBACK always name the transaction they reverse. */

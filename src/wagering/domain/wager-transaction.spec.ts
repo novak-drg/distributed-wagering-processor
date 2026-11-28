@@ -160,6 +160,28 @@ describe('WagerTransaction.create', () => {
     expect(create(WagerTransactionKind.Bet).correlationId).toBeUndefined();
   });
 
+  it('keeps a correlation id of 128 characters of every allowed kind', () => {
+    const correlationId = `Az09._:-${'a'.repeat(120)}`;
+
+    expect(create(WagerTransactionKind.Bet, { correlationId }).correlationId).toBe(correlationId);
+  });
+
+  it.each([
+    ['an empty one', ''],
+    ['a space', 'request 1'],
+    ['a line break', 'request-1\nforged'],
+    ['a character outside ASCII', 'requête-1'],
+    ['129 characters', 'a'.repeat(129)],
+  ])(
+    'keeps no correlation id instead of %s, and still creates the transaction',
+    (_label, correlationId) => {
+      const tx = create(WagerTransactionKind.Bet, { correlationId });
+
+      expect(tx.correlationId).toBeUndefined();
+      expect(tx.status).toBe(WagerTransactionStatus.Pending);
+    },
+  );
+
   it('refuses OPENING, which is internal', () => {
     expect(() => create(WagerTransactionKind.Opening)).toThrow(InvalidWagerTransactionError);
   });
