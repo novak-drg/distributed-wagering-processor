@@ -1,9 +1,10 @@
-import type { Money } from '../../shared/money.ts';
+import type { MoneySum } from '../../shared/money-sum.ts';
 import type { SystemAccount } from './system-account.ts';
 
+/** Every total of the books is a sum of many rows, so it may pass the range of Money. */
 export interface SideTotals {
-  readonly credits: Money;
-  readonly debits: Money;
+  readonly credits: MoneySum;
+  readonly debits: MoneySum;
 }
 
 export interface CurrencyBooks {
@@ -13,7 +14,7 @@ export interface CurrencyBooks {
   /** Every house entry of the currency, by account; an account without entries has zero totals. */
   readonly accounts: Readonly<Record<SystemAccount, SideTotals>>;
   /** Sum of the stored balances of the currency's wallets. */
-  readonly storedBalances: Money;
+  readonly storedBalances: MoneySum;
   /** Wallets of the currency whose stored balance differs from the sum of their own entries. */
   readonly divergentWallets: number;
 }

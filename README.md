@@ -53,11 +53,15 @@ As três respondem em `localhost:3000` (`app`), `localhost:3001` (`app-2`) e `lo
 docker compose logs app app-2 app-3
 ```
 
+O prefixo de cada linha é o nome do serviço mais o índice da réplica: `app-1`, `app-2-1` e `app-3-1`.
+
 Para derrubar, use o mesmo profile; sem ele, as réplicas continuam de pé:
 
 ```bash
 docker compose --profile replicas down
 ```
+
+Esse comando derruba **o projeto inteiro** (PostgreSQL, SQS e as três instâncias), não só as réplicas. Os volumes continuam; só `docker compose down -v` os apaga.
 
 O `docker compose up` sem o profile continua subindo só uma instância (`app`). Por que um profile e não `--scale`, e o que os testes provam com várias instâncias, está em "Várias instâncias e falhas, com processos" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -131,7 +135,7 @@ docker compose exec app bun run ledger:check
 
 O `docker compose exec app bun run ...` imprime, antes do JSON, uma linha `$ bun run src/tools/...` com o comando que o Bun executa. Isso vale para todo comando desse tipo neste README; para ficar só com o JSON, use `bun run --silent`.
 
-No host, crie o `.env` antes (`cp .env.example .env`, como o `setup`). Sem ele, o comando sai com `2` e `ConfigError`:
+No host, crie o `.env` antes (`cp .env.example .env`, como o `setup`). Sem ele, o comando sai com `2` e um `ConfigError` que lista as variáveis ausentes:
 
 ```bash
 cp .env.example .env
@@ -169,13 +173,15 @@ docker compose exec app bun run sqs:send-example -- --wallet 01a21bf3-3c3b-7107-
 # {"messageId":"01a21bf3-47ed-7196-bad5-19eb4e188fd3","brokerMessageId":"520210a5-9a7a-48d1-b613-8400dbae8047","externalTransactionId":"demo-bet-1","correlationId":"c517bb19-0d5a-4437-971b-878ef72d969d"}
 ```
 
-Para rodar no host, instale as dependências e crie o `.env` antes (uma vez):
+Em vez do comando acima, também dá para rodar a ferramenta no host (use um bloco ou o outro, não os dois). Instale as dependências e crie o `.env` antes (uma vez); sem o `.env`, o script termina com um erro de configuração que lista as variáveis ausentes:
 
 ```bash
 bun install --frozen-lockfile
 cp .env.example .env
 bun run sqs:send-example -- --wallet 01a21bf3-3c3b-7107-83a9-6fac86d86972 --player 01a21bf3-3c06-707e-a1ce-84da5368bd3d --external demo-bet-1
 ```
+
+Os dois blocos usam o mesmo `externalTransactionId` (`demo-bet-1`). Se você rodar os dois, a segunda mensagem sai com outro `messageId` e a mesma idempotency key (`provider-a:demo-bet-1`), então é tratada como repetição idempotente: não cria outra transação nem debita de novo. Para enviar uma aposta nova, troque o valor de `--external`.
 
 O `.env.example` traz `AUTH_MODE=anonymous`, o modo do `docker compose up` padrão. A ferramenta fala direto com a fila, então não precisa de token mesmo com o profile `auth` de pé.
 
@@ -252,6 +258,15 @@ curl -s -w '\nHTTP %{http_code}\n' -X POST http://localhost:3000/wagering/transa
 ```
 
 A rejeição fica gravada como qualquer outra, sem mover saldo. Repetir o `REFUND` rejeitado com a mesma `Idempotency-Key` devolve a mesma rejeição; por isso o segundo reembolso usa uma key nova.
+
+**Reconciliação da carteira.** Com a carteira do passo 1 já movimentada, `POST /wallets/:walletId/reconciliation` confere o saldo gravado contra o saldo reconstruído pelo ledger. Depois dos passos 1 a 5 e da cadeia acima, o saldo é `950.00` e a carteira tem 7 lançamentos (a abertura, as duas apostas da fila e as quatro transações da cadeia que moveram saldo; a rejeitada não move):
+
+```bash
+curl -s -X POST http://localhost:3000/wallets/01a21bf3-3c3b-7107-83a9-6fac86d86972/reconciliation
+# {"walletId":"01a21bf3-3c3b-7107-83a9-6fac86d86972","storedBalance":{"amount":"950.00","currency":"BRL"},"calculatedBalance":{"amount":"950.00","currency":"BRL"},"difference":{"amount":"0.00","currency":"BRL"},"consistent":true,"checkedEntries":7,"unbalancedEntries":0}
+```
+
+Uma divergência é sinalizada na resposta (`consistent: false`), logada e contada em métrica, e nunca é corrigida. A regra completa está em "Reconciliação por carteira" em [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Autenticação com Keycloak (profile `auth`)
 
@@ -403,7 +418,7 @@ O plano padrão roda, para cada grupo de instâncias (uma e três), quatro cená
 | `--log-level info\|warn`               | nível de log das instâncias (padrão `info`, o do Compose)       |
 | `--out <pasta>`                        | onde gravar o relatório (padrão `load-results`)                 |
 
-Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os quatro cenários, uma e três instâncias) levou de 1 min 27 s a 2 min 13 s em cinco execuções. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 527 s (cerca de 9 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
+Um argumento inválido lista todos os problemas e sai com código `2`, sem subir nada. Duração: o `--quick` completo (os quatro cenários, uma e três instâncias) leva de cerca de 1 min 15 s a 2 min 15 s, conforme a carga da máquina. O plano padrão, com três repetições de 10 s (janela e aquecimento) por bloco, levou 527 s (cerca de 9 minutos) na execução de referência descrita em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md); a maior parte é a espera pelo esvaziamento da outbox depois de cada repetição.
 
 Cada execução grava `load-results/<data>-<id>/` (ignorada pelo git) com `report.md` (ambiente, metodologia, tabela-resumo e uma seção por bloco), `report.json` (os mesmos dados) e `instances/<nome>.log` (a saída de cada instância). No fim de cada repetição o comando espera o sistema ficar quieto e confere, no banco da execução: saldo igual ao ledger, cadeia de versões sem buraco, nenhum débito duplicado, nenhum saldo negativo, outbox publicada, livros de partidas dobradas fechados e o que cada cliente viu contra o que ficou gravado. O código de saída é `0` se tudo passou, `1` se alguma conferência falhou ou um bloco não rodou, `2` para argumento inválido e `130` se foi interrompido. A execução **nunca falha por ser lenta**: não há meta de desempenho, só de corretude.
 
@@ -454,7 +469,7 @@ Se instâncias da aplicação ficaram vivas (um processo `bun` com `instance-mai
 | `bun run observability:down`  | Derruba o projeto inteiro, réplicas incluídas (ver "Observabilidade").                                         |
 | `bun run observability:check` | Confere o profile de ponta a ponta: Grafana, alvos, traces e consultas do dashboard.                           |
 
-Os scripts que rodam no host leem as variáveis de ambiente do processo (Bun carrega o `.env` automaticamente). Para uso local: `cp .env.example .env`.
+Os scripts que rodam no host leem as variáveis de ambiente do processo (Bun carrega o `.env` automaticamente). Para uso local: `cp .env.example .env`. Sem o `.env`, o script termina com um erro de configuração que lista as variáveis ausentes.
 
 ## Testes
 

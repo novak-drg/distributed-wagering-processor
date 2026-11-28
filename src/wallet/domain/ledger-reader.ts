@@ -1,4 +1,4 @@
-import type { Money } from '../../shared/money.ts';
+import type { MoneySum } from '../../shared/money-sum.ts';
 import type { WalletLedgerEntry } from './wallet-ledger-entry.ts';
 
 export interface LedgerPage {
@@ -8,8 +8,9 @@ export interface LedgerPage {
 
 export interface LedgerSummary {
   entryCount: number;
-  totalCredits: Money;
-  totalDebits: Money;
+  /** Sums, not balances: the entries of a wallet may add up beyond the range of Money. */
+  totalCredits: MoneySum;
+  totalDebits: MoneySum;
   /** Entries of the wallet whose house counterpart is missing or does not cancel them. */
   unbalancedEntries: number;
 }

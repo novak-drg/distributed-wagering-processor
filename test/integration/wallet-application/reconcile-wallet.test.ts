@@ -42,6 +42,17 @@ markSensitiveAmount(
   '105.00',
 );
 
+/** The Money maximum, NUMERIC(19,2). */
+const MAX = '99999999999999999.99';
+markSensitiveAmount(
+  MAX,
+  `-${MAX}`,
+  '25.00',
+  '100000000000000000.00',
+  '-0.01',
+  '199999999999999999.98',
+);
+
 // ReconcileWalletUseCase over the real repositories. Divergences cannot be committed while the
 // triggers are on, so they are forged with the user triggers of one table switched off for the
 // statements that break the rule.
@@ -130,6 +141,61 @@ async function forgeDebitEntry(
     await em.insert(WalletLedgerEntryRecord, entry);
     await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
     await em.insert(SystemLedgerEntryRecord, counterpartRow(entry, 'STAKES'));
+  });
+}
+
+interface ForgedEntry {
+  kind: 'BET' | 'WIN';
+  amount: string;
+  balanceBefore: string;
+  balanceAfter: string;
+}
+
+/**
+ * Commits a PROCESSED transaction and its entry for each of `entries`, from version 2 on, each with
+ * its house counterpart, on a wallet whose balance stays where it is: the wallet ledger triggers off
+ * for those INSERTs. Each row still passes its CHECKs; only balance and ledger diverge.
+ */
+async function forgeEntries(
+  wallet: { id: string; playerId: string },
+  entries: readonly ForgedEntry[],
+): Promise<void> {
+  await db.orm.em.fork().transactional(async (em) => {
+    const sql = sqlOf(em);
+    const rows = entries.map((forged, index) => {
+      const transaction = transactionRow({
+        walletId: wallet.id,
+        playerId: wallet.playerId,
+        kind: forged.kind,
+        status: 'PROCESSED',
+        amount: forged.amount,
+        observedBalanceAmount: forged.balanceAfter,
+      });
+      const entry: WalletLedgerEntryRow = {
+        id: newId(),
+        walletId: wallet.id,
+        transactionId: transaction.id,
+        direction: forged.kind === 'BET' ? 'DEBIT' : 'CREDIT',
+        amount: forged.amount,
+        currency: CURRENCY,
+        balanceBefore: forged.balanceBefore,
+        balanceAfter: forged.balanceAfter,
+        walletVersion: index + 2,
+        createdAt: new Date(),
+      };
+      return { transaction, entry, account: forged.kind === 'BET' ? 'STAKES' : 'PAYOUTS' } as const;
+    });
+    for (const { transaction } of rows) {
+      await em.insert(WagerTransactionRecord, transaction);
+    }
+    await sql('ALTER TABLE wallet_ledger_entries DISABLE TRIGGER USER');
+    for (const { entry } of rows) {
+      await em.insert(WalletLedgerEntryRecord, entry);
+    }
+    await sql('ALTER TABLE wallet_ledger_entries ENABLE TRIGGER USER');
+    for (const { entry, account } of rows) {
+      await em.insert(SystemLedgerEntryRecord, counterpartRow(entry, account));
+    }
   });
 }
 
@@ -366,6 +432,102 @@ describe('a divergent wallet', () => {
       [DIVERGENCES]: 1,
       [RECONCILIATIONS_DIVERGENT]: 1,
     });
+  });
+});
+
+describe('ledger sums beyond the range of Money', () => {
+  it('reports a wallet at the maximum as consistent although its credits pass the maximum', async () => {
+    const { wallet } = await openWallet(db, { balance: MAX });
+    for (const kind of ['BET', 'WIN'] as const) {
+      await insertProcessedTransaction(db, {
+        walletId: wallet.id,
+        playerId: wallet.playerId,
+        kind,
+        amount: '25.00',
+      });
+    }
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: MAX,
+      calculatedBalance: MAX,
+      difference: '0.00',
+      consistent: true,
+      checkedEntries: 3,
+      unbalancedEntries: 0,
+    });
+    expect(app.metrics.snapshot().counters).toEqual({ [RECONCILIATIONS_CONSISTENT]: 1 });
+    expect(app.logger.lines).toEqual([]);
+    const balances = await walletBalances(db, wallet.id);
+    expect(balances.stored).toBe(balances.reconstructed);
+  });
+
+  it('reports a calculated balance above the maximum as a divergence, and corrects nothing', async () => {
+    const { wallet } = await openWallet(db, { balance: MAX });
+    // A WIN of 0.01 in the ledger that never reached the balance.
+    await forgeEntries(wallet, [
+      { kind: 'WIN', amount: '0.01', balanceBefore: '0.00', balanceAfter: '0.01' },
+    ]);
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: MAX,
+      calculatedBalance: '100000000000000000.00',
+      difference: '-0.01',
+      consistent: false,
+      checkedEntries: 2,
+      unbalancedEntries: 0,
+    });
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    expect(app.logger.lines.map((line) => [line.level, line.fields])).toEqual([
+      ['warn', { walletId: wallet.id, checkedEntries: 2, unbalancedEntries: 0, consistent: false }],
+    ]);
+  });
+
+  it('reports a difference above the maximum as a divergence, and corrects nothing', async () => {
+    const { wallet } = await openWallet(db, { balance: MAX });
+    // Two BETs of the maximum in the ledger that never reached the balance.
+    const betOfMax = {
+      kind: 'BET',
+      amount: MAX,
+      balanceBefore: MAX,
+      balanceAfter: '0.00',
+    } as const;
+    await forgeEntries(wallet, [betOfMax, betOfMax]);
+    const before = await snapshot(wallet.id);
+    const app = walletApplication(db);
+
+    const report = reportOf(await app.reconcile.execute(wallet.id));
+
+    expect(report).toEqual({
+      walletId: wallet.id,
+      storedBalance: MAX,
+      calculatedBalance: `-${MAX}`,
+      difference: '199999999999999999.98',
+      consistent: false,
+      checkedEntries: 3,
+      unbalancedEntries: 0,
+    });
+    expect(await snapshot(wallet.id)).toEqual(before);
+    expect(app.metrics.snapshot().counters).toEqual({
+      [DIVERGENCES]: 1,
+      [RECONCILIATIONS_DIVERGENT]: 1,
+    });
+    const logged = app.logger.serialized();
+    for (const value of [MAX, '199999999999999999.98']) {
+      expect(logged).not.toContain(value);
+    }
   });
 });
 

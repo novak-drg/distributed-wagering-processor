@@ -1,6 +1,5 @@
 import type { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
-import { moneyFromColumns } from '../../../database/money-columns.ts';
-import { Money } from '../../../shared/money.ts';
+import { MoneySum } from '../../../shared/money-sum.ts';
 import type {
   CurrencyBooks,
   LedgerBooks,
@@ -22,7 +21,8 @@ export interface LedgerBooksRow {
 }
 
 // One statement, so every part reads the same snapshot even under READ COMMITTED. Sums leave as
-// text with 2 places, so they never pass through a JS number. The unbalanced filter is the one of
+// text with 2 places, so they never pass through a JS number, and become MoneySum: a sum of many
+// rows may pass the NUMERIC(19,2) range of one balance. The unbalanced filter is the one of
 // the per-wallet reconciliation: a missing counterpart, or one that does not cancel the entry.
 // DIVERGENT counts, by currency, the wallets whose balance differs from their own entries, which
 // the sums by currency miss when two differences cancel out; it leaves a row only above zero.
@@ -57,19 +57,19 @@ SELECT 'DIVERGENT', w.currency, NULL, NULL, NULL, count(*)::integer
  GROUP BY w.currency`;
 
 interface MutableSide {
-  credits: Money;
-  debits: Money;
+  credits: MoneySum;
+  debits: MoneySum;
 }
 
 interface MutableCurrency {
   wallets: MutableSide;
   accounts: Record<SystemAccount, MutableSide>;
-  storedBalances: Money;
+  storedBalances: MoneySum;
   divergentWallets: number | undefined;
 }
 
 function zeroSide(currency: string): MutableSide {
-  return { credits: Money.zero(currency), debits: Money.zero(currency) };
+  return { credits: MoneySum.zero(currency), debits: MoneySum.zero(currency) };
 }
 
 function emptyCurrency(currency: string): MutableCurrency {
@@ -80,7 +80,7 @@ function emptyCurrency(currency: string): MutableCurrency {
       [SystemAccount.Stakes]: zeroSide(currency),
       [SystemAccount.Payouts]: zeroSide(currency),
     },
-    storedBalances: Money.zero(currency),
+    storedBalances: MoneySum.zero(currency),
     divergentWallets: undefined,
   };
 }
@@ -96,7 +96,7 @@ function isCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-function addTo(side: MutableSide, direction: string, amount: Money): void {
+function addTo(side: MutableSide, direction: string, amount: MoneySum): void {
   if (direction === LedgerDirection.Credit) {
     side.credits = side.credits.add(amount);
   } else if (direction === LedgerDirection.Debit) {
@@ -153,7 +153,7 @@ export function ledgerBooksFromRows(rows: readonly LedgerBooksRow[]): LedgerBook
       books.divergentWallets = wallets;
       continue;
     }
-    const total = moneyFromColumns(required(row.total, 'total', row.part), currency);
+    const total = MoneySum.from({ amount: required(row.total, 'total', row.part), currency });
     const books = booksOf(currency);
     if (row.part === 'WALLET') {
       addTo(books.wallets, required(row.direction, 'direction', row.part), total);

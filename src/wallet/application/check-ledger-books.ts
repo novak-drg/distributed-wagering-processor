@@ -1,11 +1,11 @@
-import type { Money } from '../../shared/money.ts';
+import type { MoneySum } from '../../shared/money-sum.ts';
 import type { CurrencyBooks, LedgerBooks, SideTotals } from '../domain/ledger-books.ts';
 import { SystemAccount } from '../domain/system-account.ts';
 
 export interface CurrencyCheck {
   readonly currency: string;
   /** Wallet credits − debits + every account's credits − debits: zero in balanced books. */
-  readonly total: Money;
+  readonly total: MoneySum;
   /**
    * No divergent wallet, so differences of opposite sign in two wallets cannot cancel out, and the
    * stored balances add up to wallet credits − debits.
@@ -22,7 +22,7 @@ export interface LedgerBooksCheck {
   readonly balanced: boolean;
 }
 
-function net(side: SideTotals): Money {
+function net(side: SideTotals): MoneySum {
   return side.credits.subtract(side.debits);
 }
 

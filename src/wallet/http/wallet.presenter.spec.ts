@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { decodeLedgerCursor } from '../../http/ledger-cursor.ts';
 import { Money } from '../../shared/money.ts';
+import { MoneySum } from '../../shared/money-sum.ts';
 import { LedgerDirection } from '../domain/ledger-direction.ts';
 import { Wallet } from '../domain/wallet.ts';
 import { WalletLedgerEntry } from '../domain/wallet-ledger-entry.ts';
@@ -12,6 +13,7 @@ import {
 } from './wallet.presenter.ts';
 
 const brl = (amount: string) => Money.from({ amount, currency: 'BRL' });
+const sum = (amount: string) => MoneySum.from({ amount, currency: 'BRL' });
 const WALLET_ID = '0192f291-27dd-7d3f-8071-5f8685deef37';
 const AT = new Date('2026-11-27T10:00:00.000Z');
 
@@ -143,8 +145,8 @@ describe('presentReconciliation', () => {
       report: {
         walletId: WALLET_ID,
         storedBalance: brl('975.00'),
-        calculatedBalance: brl('975.00'),
-        difference: brl('0.00'),
+        calculatedBalance: sum('975.00'),
+        difference: sum('0.00'),
         consistent: true,
         checkedEntries: 42,
         unbalancedEntries: 0,
@@ -179,8 +181,8 @@ describe('presentReconciliation', () => {
       report: {
         walletId: WALLET_ID,
         storedBalance: brl('10.00'),
-        calculatedBalance: brl('15.00'),
-        difference: brl('10.00').subtract(brl('15.00')),
+        calculatedBalance: sum('15.00'),
+        difference: sum('10.00').subtract(sum('15.00')),
         consistent: false,
         checkedEntries: 3,
         unbalancedEntries: 0,
@@ -200,8 +202,8 @@ describe('presentReconciliation', () => {
       report: {
         walletId: WALLET_ID,
         storedBalance: brl('975.00'),
-        calculatedBalance: brl('975.00'),
-        difference: brl('0.00'),
+        calculatedBalance: sum('975.00'),
+        difference: sum('0.00'),
         consistent: false,
         checkedEntries: 42,
         unbalancedEntries: 2,
@@ -217,6 +219,35 @@ describe('presentReconciliation', () => {
         consistent: false,
         checkedEntries: 42,
         unbalancedEntries: 2,
+      },
+    });
+  });
+
+  it('answers a divergence beyond the range of Money in the same shape, amounts as text', () => {
+    const max = '99999999999999999.99';
+    const result = presentReconciliation({
+      type: 'RECONCILED',
+      report: {
+        walletId: WALLET_ID,
+        storedBalance: brl(max),
+        calculatedBalance: sum(`-${max}`),
+        difference: sum('199999999999999999.98'),
+        consistent: false,
+        checkedEntries: 3,
+        unbalancedEntries: 0,
+      },
+    });
+
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        walletId: WALLET_ID,
+        storedBalance: { amount: max, currency: 'BRL' },
+        calculatedBalance: { amount: `-${max}`, currency: 'BRL' },
+        difference: { amount: '199999999999999999.98', currency: 'BRL' },
+        consistent: false,
+        checkedEntries: 3,
+        unbalancedEntries: 0,
       },
     });
   });

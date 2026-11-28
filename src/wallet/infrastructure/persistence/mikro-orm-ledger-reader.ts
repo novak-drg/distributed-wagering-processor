@@ -1,8 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
-import { moneyFromColumns } from '../../../database/money-columns.ts';
 import { isUuid } from '../../../database/uuid.ts';
-import { Money } from '../../../shared/money.ts';
+import { MoneySum } from '../../../shared/money-sum.ts';
 import type { LedgerPage, LedgerReader, LedgerSummary } from '../../domain/ledger-reader.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import { ledgerEntryFromRow } from './wallet-ledger-entry.mapper.ts';
@@ -16,7 +15,8 @@ interface SummaryRow {
 }
 
 // Casts in SQL: raw queries hand count(*) and numeric back unparsed. The sums leave as text with
-// 2 places, zero included, so they never pass through a JS number. The counterpart is joined by
+// 2 places, zero included, so they never pass through a JS number, and become MoneySum: a sum of
+// entries may pass the NUMERIC(19,2) range of one balance. The counterpart is joined by
 // its primary key, so each entry stays one row; an entry is unbalanced when its counterpart is
 // missing or does not cancel it. The account is not checked: it classifies, it does not balance.
 const SUMMARY_SQL = `SELECT count(*)::integer AS entry_count,
@@ -64,7 +64,7 @@ export class MikroOrmLedgerReader implements LedgerReader {
 
   async summarize(walletId: string, currency: string): Promise<LedgerSummary> {
     if (!isUuid(walletId)) {
-      const zero = Money.zero(currency);
+      const zero = MoneySum.zero(currency);
       return { entryCount: 0, totalCredits: zero, totalDebits: zero, unbalancedEntries: 0 };
     }
     const em = this.runner.entityManager();
@@ -74,8 +74,8 @@ export class MikroOrmLedgerReader implements LedgerReader {
     }
     return {
       entryCount: row.entry_count,
-      totalCredits: moneyFromColumns(row.total_credits, currency),
-      totalDebits: moneyFromColumns(row.total_debits, currency),
+      totalCredits: MoneySum.from({ amount: row.total_credits, currency }),
+      totalDebits: MoneySum.from({ amount: row.total_debits, currency }),
       unbalancedEntries: row.unbalanced_entries,
     };
   }
