@@ -4,6 +4,7 @@ import {
   type SendMessageBatchRequestEntry,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import type { EventPublisher, PublishResult } from '../application/event-publisher.ts';
 import type { OutboxMessage } from '../domain/outbox-message.ts';
 import type { QueueUrls } from './queue-urls.ts';
@@ -25,9 +26,6 @@ const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 // What SQS accepts as MessageGroupId: 1 to 128 ASCII letters, digits and punctuation.
 const MESSAGE_GROUP_ID = /^[\x21-\x7E]{1,128}$/;
 
-// The correlationId rule of the HTTP header and of the queue consumer.
-const CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
-
 /** The wallet of the event, its unit of ordering; the aggregate when the payload has no usable one. */
 function groupIdOf(message: OutboxMessage): string {
   const { data } = message.payload;
@@ -44,7 +42,7 @@ function attributesOf(message: OutboxMessage): Record<string, MessageAttributeVa
   };
   const { correlationId } = message.payload;
   // An attribute SQS refuses would fail the entry on every attempt; the body carries the id anyway.
-  if (typeof correlationId === 'string' && CORRELATION_ID.test(correlationId)) {
+  if (isCorrelationId(correlationId)) {
     attributes.correlationId = { DataType: 'String', StringValue: correlationId };
   }
   return attributes;

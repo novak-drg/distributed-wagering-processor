@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { isStorableText } from '../database/storable-text.ts';
 import { isBlank } from '../shared/blank.ts';
 import { InvalidMoneyError } from '../shared/errors.ts';
 import { Money } from '../shared/money.ts';
+import { isStorableText } from '../shared/storable-text.ts';
 import type { ErrorDetail } from './error-body.ts';
 import { RequestValidationError } from './http-errors.ts';
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { isUuid } from '../database/uuid.ts';
+import { isUuid } from '../shared/uuid.ts';
 import { UuidV7IdGenerator } from './uuid-v7-id-generator.ts';
 
 // 8-4-4-4-12 lowercase hex, version nibble 7, RFC 9562 variant (10xx).

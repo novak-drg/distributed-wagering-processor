@@ -143,13 +143,13 @@ const LAYERS: Layer[] = [
   {
     name: 'platform',
     dir: join(SRC, 'platform'),
-    // Logging for the LOGGER token the module aliases; uuid.ts for the id generator's spec.
+    // Logging for the LOGGER token the module aliases.
     allowedDirs: [
       join(SRC, 'platform'),
       join(SRC, 'shared'),
       join(SRC, 'observability', 'logging'),
     ],
-    allowedFiles: [join(SRC, 'database', 'uuid.ts')],
+    allowedFiles: [],
     allowedPackages: ['@nestjs/common'],
     // The module's spec resolves its providers in a Nest testing container.
     specPackages: ['@nestjs/testing'],
@@ -265,13 +265,8 @@ const LAYERS: Layer[] = [
       join(SRC, 'config'),
       join(SRC, 'observability', 'logging'),
     ],
-    // What PostgreSQL can store and the id format decide what input can exist; the authenticator
-    // refuses the provider id the wagering domain reserves for itself.
-    allowedFiles: [
-      join(SRC, 'database', 'storable-text.ts'),
-      join(SRC, 'database', 'uuid.ts'),
-      join(SRC, 'wagering', 'domain', 'wager-transaction.ts'),
-    ],
+    // The authenticator refuses the provider id the wagering domain reserves for itself.
+    allowedFiles: [join(SRC, 'wagering', 'domain', 'wager-transaction.ts')],
     // jose verifies the identity provider's access tokens.
     allowedPackages: ['@nestjs/', 'zod', 'node:', 'jose'],
     anchor: join(SRC, 'http', 'exception.filter.ts'),
@@ -648,12 +643,12 @@ describe('findViolations for platform', () => {
   const platform = LAYERS.find((candidate) => candidate.name === 'platform') as Layer;
   const platformFile = join(SRC, 'platform', 'x.ts');
 
-  it('lets platform import shared, logging, the uuid check and @nestjs/common', () => {
+  it('lets platform import shared, logging and @nestjs/common', () => {
     const source = [
       `import { Global, Module } from '@nestjs/common';`,
       `import type { Clock } from '../shared/clock.ts';`,
       `import { LOGGER } from '../observability/logging/logger.ts';`,
-      `import { isUuid } from '../database/uuid.ts';`,
+      `import { isUuid } from '../shared/uuid.ts';`,
       `import { SystemClock } from './system-clock.ts';`,
     ].join('\n');
 
@@ -880,7 +875,7 @@ describe('findViolations for application and http', () => {
     ).toHaveLength(8);
   });
 
-  it('lets http import shared, config, logging, two database files, one domain file, Nest, zod, jose and node built-ins', () => {
+  it('lets http import shared, config, logging, one domain file, Nest, zod, jose and node built-ins', () => {
     const allowed = [
       `import { Catch } from '@nestjs/common';`,
       `import { APP_FILTER } from '@nestjs/core';`,
@@ -888,14 +883,15 @@ describe('findViolations for application and http', () => {
       `import { jwtVerify } from 'jose';`,
       `import type { AddressInfo } from 'node:net';`,
       `import { APP_CONFIG } from '../config/config.module.ts';`,
-      `import { isStorableText } from '../database/storable-text.ts';`,
-      `import { isUuid } from '../database/uuid.ts';`,
+      `import { isStorableText } from '../shared/storable-text.ts';`,
+      `import { isUuid } from '../shared/uuid.ts';`,
       `import { INTERNAL_PROVIDER_ID } from '../wagering/domain/wager-transaction.ts';`,
       `import { LOGGER } from '../observability/logging/logger.ts';`,
       `import { Money } from '../shared/money.ts';`,
     ].join('\n');
     const forbidden = [
       `import { DatabaseModule } from '../database/database.module.ts';`,
+      `import { assertTextArgument } from '../database/storable-text.ts';`,
       `import { Wallet } from '../wallet/domain/wallet.ts';`,
       `import { FailureCode } from '../wagering/domain/failure-code.ts';`,
       `import { HealthService } from '../observability/health/health.service.ts';`,
@@ -904,7 +900,7 @@ describe('findViolations for application and http', () => {
     ].join('\n');
 
     expect(findViolations(layer('http'), httpFile, allowed)).toEqual([]);
-    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(6);
+    expect(findViolations(layer('http'), httpFile, forbidden)).toHaveLength(7);
   });
 
   it('keeps jose out of every layer but http', () => {

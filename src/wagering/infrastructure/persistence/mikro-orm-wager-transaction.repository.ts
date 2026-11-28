@@ -2,13 +2,14 @@ import { QueryOrder } from '@mikro-orm/core';
 import { Injectable } from '@nestjs/common';
 import { MikroOrmTransactionRunner } from '../../../database/mikro-orm-transaction-runner.ts';
 import { isUniqueViolation, toPersistenceError } from '../../../database/persistence-errors.ts';
-import { assertTextArgument, isStorableText } from '../../../database/storable-text.ts';
-import { isUuid } from '../../../database/uuid.ts';
+import { assertTextArgument } from '../../../database/storable-text.ts';
 import {
   ConcurrentModificationError,
   type DuplicateTransactionConflict,
   DuplicateTransactionError,
 } from '../../../shared/errors.ts';
+import { isStorableText } from '../../../shared/storable-text.ts';
+import { isUuid } from '../../../shared/uuid.ts';
 import {
   NO_SETTLEMENTS,
   type ReversalState,

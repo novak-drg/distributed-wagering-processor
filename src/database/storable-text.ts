@@ -1,8 +1,5 @@
 import { isStorableText } from '../shared/storable-text.ts';
 
-// Defined in shared so the use cases check commands with the same rule before any I/O.
-export { isStorableText };
-
 /**
  * Throws TypeError unless `value` is a string. A lookup argument that is an object or an array
  * would otherwise reach the ORM as a query operator and match rows it was never meant to.

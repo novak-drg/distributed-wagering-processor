@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Inject, Injectable, type NestMiddleware } from '@nestjs/common';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import { type AppLogger, LOGGER } from './logger.ts';
 import { runWithCorrelationId } from './request-context.ts';
 
@@ -9,11 +10,8 @@ export type HttpRequest = IncomingMessage & { originalUrl?: string };
 
 export const CORRELATION_ID_HEADER = 'x-correlation-id';
 
-// Bounded, printable subset: the id is echoed in a response header and written to every log line.
-const VALID_CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
-
 export function resolveCorrelationId(header: string | string[] | undefined): string {
-  if (typeof header === 'string' && VALID_CORRELATION_ID.test(header)) {
+  if (isCorrelationId(header)) {
     return header;
   }
   return randomUUID();

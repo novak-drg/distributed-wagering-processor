@@ -1,5 +1,6 @@
 import { exponentialBackoffMs } from '../../shared/backoff.ts';
 import { isBlank } from '../../shared/blank.ts';
+import { isCorrelationId } from '../../shared/correlation-id.ts';
 import {
   CurrencyMismatchError,
   InvalidTransactionStateError,
@@ -423,17 +424,12 @@ export class WagerTransaction {
   }
 }
 
-/** The format the correlation_id column accepts: the rule of the HTTP header and the queue attribute. */
-const CORRELATION_ID_FORMAT = /^[A-Za-z0-9._:-]{1,128}$/;
-
 /**
  * The correlation id when the column would keep it, otherwise none, as a row from before the column:
  * a tracing value never fails the write of a transaction.
  */
 function storableCorrelationId(correlationId: string | undefined): string | undefined {
-  return correlationId !== undefined && CORRELATION_ID_FORMAT.test(correlationId)
-    ? correlationId
-    : undefined;
+  return isCorrelationId(correlationId) ? correlationId : undefined;
 }
 
 /** REFUND and ROLLBACK always name the transaction they reverse. */
