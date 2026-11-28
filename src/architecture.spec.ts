@@ -329,8 +329,9 @@ const LAYERS: Layer[] = [
       join(SRC, 'http', 'auth', 'public.decorator.ts'),
       join(SRC, 'http', 'http-errors.ts'),
     ],
-    // The checkers ping PostgreSQL and the queues through their own clients.
-    allowedPackages: ['@nestjs/common', '@mikro-orm/postgresql', '@aws-sdk/client-sqs'],
+    // The checkers ping PostgreSQL and the queues through their own clients; pg for the readiness
+    // check's own connection, apart from the pool of the requests.
+    allowedPackages: ['@nestjs/common', '@mikro-orm/postgresql', '@aws-sdk/client-sqs', 'pg'],
     anchor: join(SRC, 'observability', 'health', 'health.service.ts'),
   },
   {
