@@ -55,10 +55,12 @@ describe('a pass that can record none of its due transactions', () => {
     'makes the loop back off with growing pauses instead of reading the same rows again at once',
     async () => {
       const clock = new FixedClock(T0);
-      const wallet = await newWallet(db, '100.00');
       const arrivals = createHarness(db, { clock });
       const waiting = [];
+      // One wallet each: a transaction that could not be recorded holds the later ones of its own
+      // wallet back, so only separate wallets have every candidate tried in each pass.
       for (let index = 0; index < WAITING; index += 1) {
+        const wallet = await newWallet(db, '100.00');
         waiting.push(
           await arrive(
             arrivals,
@@ -118,7 +120,7 @@ describe('a pass that can record none of its due transactions', () => {
           attempts: 0,
         });
       }
-      expect(await expectEveryWalletIntact(db)).toBe(1);
+      expect(await expectEveryWalletIntact(db)).toBe(WAITING);
     },
     TIMEOUT_MS,
   );

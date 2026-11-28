@@ -75,8 +75,10 @@ interface Handled {
   readonly holdsWallet: boolean;
 }
 
+/** Put off by a transient failure of its own. */
 const DEFERRED: Handled = { outcome: undefined, holdsWallet: true };
-const NOT_RECORDED: Handled = { outcome: undefined, holdsWallet: false };
+/** Its settlement and its recovery both failed: it stays due, undecided. */
+const NOT_RECORDED: Handled = { outcome: undefined, holdsWallet: true };
 
 /** A candidate whose claim brought no row back; its wallet is left alone. */
 function skippedOnClaim(candidate: WagerTransaction): Resolution {
@@ -116,9 +118,10 @@ export interface RetryPendingReferencesDependencies {
  * failure) leaves it, and the later candidates of its wallet, for the next pass, and the pass goes
  * on with the other wallets; any other stops the pass. Any other
  * failure is recovered in a new run under the same lock: the transaction waits one more backoff
- * step, or at the retry limit becomes FAILED. A pass in which neither could record any of its due
- * transactions throws PendingReferencesStalledError, so the loop backs off instead of reading the
- * same rows again at once.
+ * step, or at the retry limit becomes FAILED; when the recovery fails too, the transaction and the
+ * later candidates of its wallet wait for the next pass. A pass in which neither could record any
+ * of its due transactions throws PendingReferencesStalledError, so the loop backs off instead of
+ * reading the same rows again at once.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly runner: TransactionRunner;
@@ -168,9 +171,9 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     };
     // In sequence, oldest first: a transaction resolved here is committed before the next one,
     // which may reference it, is read. A reference is always of the same wallet, so once one
-    // candidate of a wallet is left unresolved (held by another instance, or put off by a transient
-    // failure), the later ones of that wallet wait for the next pass instead of being decided
-    // against it.
+    // candidate of a wallet is left unresolved (held by another instance, put off by a transient
+    // failure, or not recorded because its settlement and recovery both failed), the later ones of
+    // that wallet wait for the next pass instead of being decided against it.
     const heldWallets = new Set<string>();
     let examined = 0;
     let recorded = 0;

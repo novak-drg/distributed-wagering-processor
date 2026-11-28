@@ -249,7 +249,8 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
   });
 
   it('throws PendingReferencesStalledError when not one due transaction could be recorded', async () => {
-    const due = [waiting('tx-1'), waiting('tx-2')];
+    // Two wallets: a transaction not recorded holds the later ones of its own wallet back.
+    const due = [waiting('tx-1', WALLET_A), waiting('tx-2', WALLET_B)];
     const lines: string[] = [];
     const logger: ApplicationLogger = {
       debug: () => {},
@@ -381,6 +382,41 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     ]);
     expect(metrics.recorded).toEqual([
       { name: 'pending_reference_retries_total', labels: undefined },
+    ]);
+  });
+
+  it('leaves the rest of the wallet to the next pass when a transaction could not be recorded, and goes on with the other wallets', async () => {
+    // Both runs of tx-1 fail with an error a new run would not fix; tx-3 of the same wallet may
+    // reference it, tx-2 of the other wallet does not.
+    const { useCase, lines, calls } = buildPass([
+      new PersistenceError({ code: 'XX000' }),
+      new PersistenceError({ code: 'XX000' }),
+    ]);
+
+    const report = await useCase.runOnce();
+
+    expect(report).toEqual({
+      examined: 2,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 1,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(calls).toEqual([
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-1',
+      'lock:A',
+      'claim:tx-2',
+      'lock:B',
+      'reread:tx-2',
+      'update:tx-2',
+    ]);
+    expect(lines).toEqual([
+      'error:pending reference resolution failed:tx-1:SETTLE:undefined',
+      'error:pending reference resolution failed:tx-1:RECOVER:undefined',
+      'info:pending reference handled:tx-2:undefined:undefined',
     ]);
   });
 
