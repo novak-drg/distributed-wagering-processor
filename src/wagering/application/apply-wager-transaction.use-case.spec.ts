@@ -103,22 +103,23 @@ interface Ports {
 
 function useCase(calls: string[], ports: Ports = {}): ApplyWagerTransactionUseCase {
   let sequence = 0;
-  return new ApplyWagerTransactionUseCase(
-    ports.runner ?? untouchable<TransactionRunner>('runner', calls),
-    ports.wallets ?? untouchable<WalletRepository>('wallets', calls),
-    ports.transactions ?? untouchable<WagerTransactionRepository>('transactions', calls),
-    ports.inbox ?? untouchable<InboxRepository>('inbox', calls),
-    untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date(NOW) },
-    {
+  return new ApplyWagerTransactionUseCase({
+    runner: ports.runner ?? untouchable<TransactionRunner>('runner', calls),
+    wallets: ports.wallets ?? untouchable<WalletRepository>('wallets', calls),
+    transactions:
+      ports.transactions ?? untouchable<WagerTransactionRepository>('transactions', calls),
+    inbox: ports.inbox ?? untouchable<InboxRepository>('inbox', calls),
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: {
       next: () => {
         sequence += 1;
         return `id-${sequence}`;
       },
     },
-    recordingMetrics(calls, ports.observed),
-    recordingLogger(calls, ports.lines ?? []),
-  );
+    metrics: recordingMetrics(calls, ports.observed),
+    logger: recordingLogger(calls, ports.lines ?? []),
+  });
 }
 
 /** A runner that records its call and runs the work, as one SQL transaction would. */

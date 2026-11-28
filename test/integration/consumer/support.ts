@@ -110,17 +110,17 @@ export function createConsumerHarness(
   const wallets = new MikroOrmWalletRepository(runner);
   const metrics = new InMemoryMetrics();
   const logger = new CorrelatedLogger();
-  const useCase = new ApplyWagerTransactionUseCase(
+  const useCase = new ApplyWagerTransactionUseCase({
     runner,
     wallets,
-    new MikroOrmWagerTransactionRepository(runner),
-    new MikroOrmInboxRepository(runner),
-    new MikroOrmOutboxRepository(runner),
-    new SystemClock(),
-    new UuidV7IdGenerator(),
+    transactions: new MikroOrmWagerTransactionRepository(runner),
+    inbox: new MikroOrmInboxRepository(runner),
+    outbox: new MikroOrmOutboxRepository(runner),
+    clock: new SystemClock(),
+    ids: new UuidV7IdGenerator(),
     metrics,
     logger,
-  );
+  });
   const handler = new WagerTransactionMessageHandler(useCase, metrics, logger);
   const reconciliation = new ReconcileWalletUseCase(
     runner,

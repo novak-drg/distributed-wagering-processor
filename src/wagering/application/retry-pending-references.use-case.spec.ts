@@ -91,17 +91,17 @@ function build(
     get: (target, property, receiver) =>
       property === 'findDuePendingReferences' ? findDue : Reflect.get(target, property, receiver),
   });
-  const useCase = new RetryPendingReferencesUseCase(
+  const useCase = new RetryPendingReferencesUseCase({
     runner,
-    untouchable<WalletRepository>('wallets', calls),
+    wallets: untouchable<WalletRepository>('wallets', calls),
     transactions,
-    untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date(NOW) },
-    untouchable<IdGenerator>('ids', calls),
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: untouchable<IdGenerator>('ids', calls),
     metrics,
-    untouchable<ApplicationLogger>('logger', calls),
+    logger: untouchable<ApplicationLogger>('logger', calls),
     options,
-  );
+  });
   return { useCase, calls, metrics };
 }
 
@@ -144,9 +144,9 @@ function buildPass(
     };
   const calls: string[] = [];
   const metrics = new RecordingMetrics();
-  const useCase = new RetryPendingReferencesUseCase(
-    { run: (work) => work() },
-    {
+  const useCase = new RetryPendingReferencesUseCase({
+    runner: { run: (work) => work() },
+    wallets: {
       lockById: async (id: string) => {
         calls.push(`lock:${walletNames.get(id)}`);
         const failure = lockFailures.shift();
@@ -157,7 +157,7 @@ function buildPass(
           .wallet;
       },
     } as unknown as WalletRepository,
-    {
+    transactions: {
       findDuePendingReferences: async () =>
         Object.entries(PASS_WALLETS).map(([id, walletId]) => waiting(id, walletId)),
       claimPendingReference: async (id: string) => {
@@ -173,13 +173,13 @@ function buildPass(
         calls.push(`update:${tx.id}`);
       },
     } as unknown as WagerTransactionRepository,
-    untouchable<OutboxRepository>('outbox', calls),
-    { now: () => new Date(NOW) },
-    { next: () => 'correlation-1' },
+    outbox: untouchable<OutboxRepository>('outbox', calls),
+    clock: { now: () => new Date(NOW) },
+    ids: { next: () => 'correlation-1' },
     metrics,
-    { debug: keep('debug'), info: keep('info'), warn: keep('warn'), error: keep('error') },
-    { maxAttempts: 10, batchSize: 3 },
-  );
+    logger: { debug: keep('debug'), info: keep('info'), warn: keep('warn'), error: keep('error') },
+    options: { maxAttempts: 10, batchSize: 3 },
+  });
   return { useCase, lines, metrics, calls };
 }
 
@@ -260,24 +260,24 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
       },
     };
     const metrics = new RecordingMetrics();
-    const useCase = new RetryPendingReferencesUseCase(
-      { run: (work) => work() },
-      {
+    const useCase = new RetryPendingReferencesUseCase({
+      runner: { run: (work) => work() },
+      wallets: {
         lockById: async () => {
           throw new PersistenceError({ code: 'XX000' });
         },
       } as unknown as WalletRepository,
-      {
+      transactions: {
         findDuePendingReferences: async () => due,
         claimPendingReference: async () => true,
       } as unknown as WagerTransactionRepository,
-      untouchable<OutboxRepository>('outbox', []),
-      { now: () => new Date(NOW) },
-      { next: () => 'correlation-1' },
+      outbox: untouchable<OutboxRepository>('outbox', []),
+      clock: { now: () => new Date(NOW) },
+      ids: { next: () => 'correlation-1' },
       metrics,
       logger,
-      { maxAttempts: 10, batchSize: 2 },
-    );
+      options: { maxAttempts: 10, batchSize: 2 },
+    });
 
     const failure = await useCase.runOnce().then(
       () => undefined,
@@ -326,21 +326,21 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     };
     const metrics = new RecordingMetrics();
     const calls: string[] = [];
-    const useCase = new RetryPendingReferencesUseCase(
-      { run: (work) => work() },
-      { lockById: async () => wallet } as unknown as WalletRepository,
-      {
+    const useCase = new RetryPendingReferencesUseCase({
+      runner: { run: (work) => work() },
+      wallets: { lockById: async () => wallet } as unknown as WalletRepository,
+      transactions: {
         findDuePendingReferences: async () => due,
         claimPendingReference: async () => true,
         findById: async (id: string) => rereadOf(id),
       } as unknown as WagerTransactionRepository,
-      untouchable<OutboxRepository>('outbox', calls),
-      { now: () => new Date(NOW) },
-      { next: () => 'correlation-1' },
+      outbox: untouchable<OutboxRepository>('outbox', calls),
+      clock: { now: () => new Date(NOW) },
+      ids: { next: () => 'correlation-1' },
       metrics,
       logger,
-      { maxAttempts: 10, batchSize: 2 },
-    );
+      options: { maxAttempts: 10, batchSize: 2 },
+    });
 
     const report = await useCase.runOnce();
 

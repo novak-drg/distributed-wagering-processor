@@ -88,6 +88,19 @@ function assertCommandFields(command: SubmitWagerTransactionCommand): void {
   }
 }
 
+/** What the apply use case works with: the ports it reads and writes through. */
+export interface ApplyWagerTransactionDependencies {
+  readonly runner: TransactionRunner;
+  readonly wallets: WalletRepository;
+  readonly transactions: WagerTransactionRepository;
+  readonly inbox: InboxRepository;
+  readonly outbox: OutboxRepository;
+  readonly clock: Clock;
+  readonly ids: IdGenerator;
+  readonly metrics: Metrics;
+  readonly logger: ApplicationLogger;
+}
+
 /**
  * Applies a provider transaction to its wallet, from the API or from the queue. One SQL
  * transaction writes the inbox row (queue only), the transaction, the balance, the ledger entry,
@@ -107,20 +120,28 @@ function assertCommandFields(command: SubmitWagerTransactionCommand): void {
  * evaluates again and reaches the same outcome instead of passing as a duplicate.
  */
 export class ApplyWagerTransactionUseCase implements ApplyWagerTransaction {
+  private readonly runner: TransactionRunner;
+  private readonly wallets: WalletRepository;
+  private readonly transactions: WagerTransactionRepository;
+  private readonly inbox: InboxRepository;
+  private readonly outbox: OutboxRepository;
+  private readonly clock: Clock;
+  private readonly ids: IdGenerator;
+  private readonly metrics: Metrics;
+  private readonly logger: ApplicationLogger;
   private readonly settlement: WagerTransactionSettlement;
 
-  constructor(
-    private readonly runner: TransactionRunner,
-    private readonly wallets: WalletRepository,
-    private readonly transactions: WagerTransactionRepository,
-    private readonly inbox: InboxRepository,
-    private readonly outbox: OutboxRepository,
-    private readonly clock: Clock,
-    private readonly ids: IdGenerator,
-    private readonly metrics: Metrics,
-    private readonly logger: ApplicationLogger,
-  ) {
-    this.settlement = new WagerTransactionSettlement(transactions, ids);
+  constructor(dependencies: ApplyWagerTransactionDependencies) {
+    this.runner = dependencies.runner;
+    this.wallets = dependencies.wallets;
+    this.transactions = dependencies.transactions;
+    this.inbox = dependencies.inbox;
+    this.outbox = dependencies.outbox;
+    this.clock = dependencies.clock;
+    this.ids = dependencies.ids;
+    this.metrics = dependencies.metrics;
+    this.logger = dependencies.logger;
+    this.settlement = new WagerTransactionSettlement(this.transactions, this.ids);
   }
 
   async execute(

@@ -74,20 +74,20 @@ export function createWorker(db: TestDatabase, options: WorkerOptions): Worker {
   const transactions = new MikroOrmWagerTransactionRepository(runner);
   const metrics = new InMemoryMetrics();
   const logger = new CapturingLogger();
-  const worker = new RetryPendingReferencesUseCase(
+  const worker = new RetryPendingReferencesUseCase({
     runner,
-    options.wallets?.(wallets) ?? wallets,
-    options.transactions?.(transactions) ?? transactions,
-    new MikroOrmOutboxRepository(runner),
-    options.clock,
-    new ScriptedIdGenerator(),
+    wallets: options.wallets?.(wallets) ?? wallets,
+    transactions: options.transactions?.(transactions) ?? transactions,
+    outbox: new MikroOrmOutboxRepository(runner),
+    clock: options.clock,
+    ids: new ScriptedIdGenerator(),
     metrics,
     logger,
-    {
+    options: {
       maxAttempts: options.maxAttempts ?? TEST_MAX_ATTEMPTS,
       batchSize: options.batchSize ?? 20,
     },
-  );
+  });
   return { worker, metrics, logger };
 }
 

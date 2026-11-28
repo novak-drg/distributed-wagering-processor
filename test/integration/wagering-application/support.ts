@@ -205,17 +205,17 @@ export function createHarness(db: TestDatabase, options: HarnessOptions = {}): H
   const ids = new ScriptedIdGenerator();
   const metrics = new InMemoryMetrics();
   const logger = new CapturingLogger();
-  const useCase = new ApplyWagerTransactionUseCase(
-    db.runner,
-    options.wallets ?? real.wallets,
-    options.transactions ?? real.transactions,
-    options.inbox ?? real.inbox,
-    options.outbox ?? real.outbox,
-    options.clock ?? new SystemClock(),
+  const useCase = new ApplyWagerTransactionUseCase({
+    runner: db.runner,
+    wallets: options.wallets ?? real.wallets,
+    transactions: options.transactions ?? real.transactions,
+    inbox: options.inbox ?? real.inbox,
+    outbox: options.outbox ?? real.outbox,
+    clock: options.clock ?? new SystemClock(),
     ids,
     metrics,
     logger,
-  );
+  });
   const queries = new WagerTransactionQueriesService(db.runner, real.transactions);
   return { useCase, queries, ids, metrics, logger, real };
 }

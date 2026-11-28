@@ -89,6 +89,19 @@ function assertPositiveInteger(value: number, name: string): void {
   }
 }
 
+/** What the retry works with: the ports it reads and writes through, and its limits. */
+export interface RetryPendingReferencesDependencies {
+  readonly runner: TransactionRunner;
+  readonly wallets: WalletRepository;
+  readonly transactions: WagerTransactionRepository;
+  readonly outbox: OutboxRepository;
+  readonly clock: Clock;
+  readonly ids: IdGenerator;
+  readonly metrics: Metrics;
+  readonly logger: ApplicationLogger;
+  readonly options: RetryPendingReferencesOptions;
+}
+
 /**
  * The scheduled retry of PENDING_REFERENCE transactions. Every candidate is settled in a SQL
  * transaction of its own that first claims the waiting row, then locks its wallet and re-reads the
@@ -108,22 +121,31 @@ function assertPositiveInteger(value: number, name: string): void {
  * same rows again at once.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
+  private readonly runner: TransactionRunner;
+  private readonly wallets: WalletRepository;
+  private readonly transactions: WagerTransactionRepository;
+  private readonly outbox: OutboxRepository;
+  private readonly clock: Clock;
+  private readonly ids: IdGenerator;
+  private readonly metrics: Metrics;
+  private readonly logger: ApplicationLogger;
+  private readonly options: RetryPendingReferencesOptions;
   private readonly settlement: WagerTransactionSettlement;
 
-  constructor(
-    private readonly runner: TransactionRunner,
-    private readonly wallets: WalletRepository,
-    private readonly transactions: WagerTransactionRepository,
-    private readonly outbox: OutboxRepository,
-    private readonly clock: Clock,
-    private readonly ids: IdGenerator,
-    private readonly metrics: Metrics,
-    private readonly logger: ApplicationLogger,
-    private readonly options: RetryPendingReferencesOptions,
-  ) {
+  constructor(dependencies: RetryPendingReferencesDependencies) {
+    const { options } = dependencies;
     assertPositiveInteger(options.maxAttempts, 'maxAttempts');
     assertPositiveInteger(options.batchSize, 'batchSize');
-    this.settlement = new WagerTransactionSettlement(transactions, ids);
+    this.runner = dependencies.runner;
+    this.wallets = dependencies.wallets;
+    this.transactions = dependencies.transactions;
+    this.outbox = dependencies.outbox;
+    this.clock = dependencies.clock;
+    this.ids = dependencies.ids;
+    this.metrics = dependencies.metrics;
+    this.logger = dependencies.logger;
+    this.options = options;
+    this.settlement = new WagerTransactionSettlement(this.transactions, this.ids);
   }
 
   async runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport> {
