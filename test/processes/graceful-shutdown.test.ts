@@ -37,7 +37,7 @@ const EXIT_INTERVAL_MS = 25;
 /** The long polls open at the SIGTERM (up to 5 s each), well within the drain (10 s). */
 const POLLS_END_TIMEOUT_MS = 8_000;
 /** The stop_grace_period of the compose services: past it, the container gets a SIGKILL. */
-const STOP_GRACE_PERIOD_MS = 30_000;
+const STOP_GRACE_PERIOD_MS = 45_000;
 /** The 5 s lock timeout of the instances, with room for a slow machine. */
 const RETRY_TIMEOUT_MS = 15_000;
 /** A redelivery after a retry waits for the 1 s backoff of the message in front. */
