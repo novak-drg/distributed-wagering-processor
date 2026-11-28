@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { safeErrorFields } from '../shared/error-fields.ts';
+import { safeErrorFieldsWithoutStack } from '../shared/error-fields.ts';
 
 // Requests an access token for a game provider from Keycloak (client credentials) and prints only
 // the token, so a shell can capture it: TOKEN=$(bun run --silent auth:token -- --client provider-a)
@@ -117,8 +117,7 @@ function failureFields(error: unknown): Record<string, unknown> {
   if (error instanceof UsageError) {
     return { reason: error.message };
   }
-  const { stack: _stack, ...fields } = safeErrorFields(error);
-  return fields;
+  return safeErrorFieldsWithoutStack(error);
 }
 
 async function main(): Promise<void> {

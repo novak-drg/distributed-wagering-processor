@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { safeErrorFields } from './error-fields.ts';
+import { safeErrorFields, safeErrorFieldsWithoutStack } from './error-fields.ts';
 import {
   ConcurrentModificationError,
   InsufficientFundsError,
@@ -265,5 +265,18 @@ describe('safeErrorFields', () => {
     expect(safeErrorFields(SECRET)).toEqual({ errorName: 'string' });
     expect(safeErrorFields(undefined)).toEqual({ errorName: 'undefined' });
     expect(safeErrorFields({ message: SECRET })).toEqual({ errorName: 'object' });
+  });
+});
+
+describe('safeErrorFieldsWithoutStack', () => {
+  it('gives the fields of safeErrorFields except the stack', () => {
+    const error = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+
+    expect(safeErrorFieldsWithoutStack(error)).toEqual({
+      errorName: 'TransientFailureError',
+      code: '55P03',
+      reason: 'LOCK_TIMEOUT',
+    });
+    expect(safeErrorFields(error).stack).toBeDefined();
   });
 });
