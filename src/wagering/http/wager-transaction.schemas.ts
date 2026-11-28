@@ -74,14 +74,22 @@ export function toSubmitWagerTransactionBody(
   return command;
 }
 
+/** The characters the HTTP parser strips from the ends of a header value: a space and a tab. */
+const STRIPPED_AT_THE_ENDS = /^[ \t]|[ \t]$/;
+
 /**
  * An idempotency key: 1 to 255 characters, not blank, storable, without the internal prefix and
- * without whitespace at either end. The HTTP parser strips the spaces around a header value, so a
- * key that keeps them could only come through the queue, as a different key for the same operation;
- * refusing it makes both channels accept exactly the same keys.
+ * without a space or a tab at either end. The HTTP parser strips exactly those from a header value,
+ * so a key that keeps them could only come through the queue, as a different key for the same
+ * operation; refusing it makes both channels accept the same keys. Nothing else is refused at the
+ * ends: the header is read byte by byte, so a key ending in "à" (UTF-8 C3 A0) arrives ending in
+ * U+00A0 and is valid.
  */
 export const idempotencyKeySchema = storableTextSchema(IDEMPOTENCY_KEY_MAX_LENGTH)
-  .refine((key) => isBlank(key) || key.trim() === key, 'must not start or end with whitespace')
+  .refine(
+    (key) => isBlank(key) || !STRIPPED_AT_THE_ENDS.test(key),
+    'must not start or end with a space or a tab',
+  )
   .refine(
     (key) => !key.startsWith(RESERVED_KEY_PREFIX),
     `must not start with "${RESERVED_KEY_PREFIX}"`,
