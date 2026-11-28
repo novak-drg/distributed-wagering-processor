@@ -55,8 +55,9 @@ const QUEUE_DRAINED_INTERVAL_MS = 50;
 const HELD_TIMEOUT_MS = 15_000;
 const HELD_INTERVAL_MS = 5;
 /**
- * Half the 10 s deadline of an SQS call: a held batch is released before that, or its publisher
- * could give it up and send its events again.
+ * How long the other instances get to publish while a batch is held: half the 10 s deadline of an
+ * SQS call, so a slow run fails at that step and the held batch is still released in time, instead
+ * of its publisher giving it up and sending its events again under the check of the whole file.
  */
 const RELEASE_WITHIN_MS = 5_000;
 const PUBLISHED_TIMEOUT_MS = 20_000;
@@ -649,10 +650,8 @@ describe('publishers of separate processes at once', () => {
     await waitForPublished('nothing due before the hold is armed');
     const hold = holdFirstBatch();
     let held: HeldCall | undefined;
-    let heldAt = 0;
     let callerGone = false;
     void hold.held.then((call) => {
-      heldAt = performance.now();
       void call.callerGone.then(() => {
         callerGone = true;
       });
@@ -696,11 +695,9 @@ describe('publishers of separate processes at once', () => {
         ),
       ).toEqual([]);
 
-      // Released before its SQS client could give it up: the holder publishes its batch and commits.
-      expect({ callerGone, inTime: performance.now() - heldAt < RELEASE_WITHIN_MS }).toEqual({
-        callerGone: false,
-        inTime: true,
-      });
+      // Released while its caller still waits, so its SQS client has not given it up: the holder
+      // publishes its batch and commits.
+      expect({ callerGone }).toEqual({ callerGone: false });
       holder.release();
       await waitForPublished('the held batch published', heldIds);
       expect(holder.call.status).toBe(200);
