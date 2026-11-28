@@ -95,6 +95,15 @@ function changes(before: Scrape, after: Scrape): Record<string, number> {
   return differences;
 }
 
+/**
+ * Whether a lock was waited for depends on how fast the machine answers, so the requests that
+ * meet no one holding the wallet leave wallet_lock_waits_total out of what they compare.
+ */
+function withoutLockWaits(difference: Record<string, number>): Record<string, number> {
+  const { wallet_lock_waits_total: _lockWaits, ...rest } = difference;
+  return rest;
+}
+
 /** Refuses every request, as an identity provider would without valid credentials. */
 class RefusingAuthenticator implements Authenticator {
   async authenticate(): Promise<Principal> {
@@ -178,7 +187,7 @@ describe('GET /metrics', () => {
     ): Promise<[ApiResponse, Record<string, number>]> => {
       const before = await scrape(ctx.app.baseUrl);
       const response = await send();
-      return [response, changes(before, await scrape(ctx.app.baseUrl))];
+      return [response, withoutLockWaits(changes(before, await scrape(ctx.app.baseUrl)))];
     };
     const oneRun = {
       wager_transaction_processing_seconds_count: 1,
@@ -249,7 +258,7 @@ describe('GET /metrics', () => {
     expect(all.wallet_lock_wait_seconds_count).toBe(3);
   });
 
-  it('records a lock conflict as a wait above 50 ms', async () => {
+  it('records a lock conflict as a wait above 50 ms and counts it in wallet_lock_waits_total', async () => {
     const wallet = await openWalletViaApi(ctx, '100.00');
     const before = await scrape(ctx.app.baseUrl);
     const holder = await holdWalletLocks(ctx.db.orm, [wallet.id]);
@@ -280,6 +289,7 @@ describe('GET /metrics', () => {
       [seriesName('wager_transactions_total', { status: 'PROCESSED', replay: 'false' })]: 1,
       wager_transaction_processing_seconds_count: 1,
       wallet_lock_wait_seconds_count: 1,
+      wallet_lock_waits_total: 1,
     });
     const fast = (scraped: Scrape) =>
       sampleValue(scraped.families, 'wallet_lock_wait_seconds_bucket', { le: '0.05' });
