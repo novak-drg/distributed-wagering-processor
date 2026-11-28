@@ -225,30 +225,21 @@ describe('reuse of the body schema by other entries', () => {
     ).toEqual([{ field: 'extra', message: 'is not an allowed field' }]);
   });
 
+  const outsideVisibleAscii = 'must contain only visible ASCII characters';
+
   it.each([
     ['256 characters', 'x'.repeat(256), 'must have at most 255 characters'],
     ['blank', '  ', 'must not be blank'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
-    [
-      'a space before it',
-      ' provider-a:transaction-123',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a space after it',
-      'provider-a:transaction-123 ',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a tab before it',
-      '\tprovider-a:transaction-123',
-      'must not start or end with a space or a tab',
-    ],
-    [
-      'a tab after it',
-      'provider-a:transaction-123\t',
-      'must not start or end with a space or a tab',
-    ],
+    ['a space before it', ' provider-a:transaction-123', outsideVisibleAscii],
+    ['a space after it', 'provider-a:transaction-123 ', outsideVisibleAscii],
+    ['a tab before it', '\tprovider-a:transaction-123', outsideVisibleAscii],
+    ['a tab after it', 'provider-a:transaction-123\t', outsideVisibleAscii],
+    ['a line feed after it', 'provider-a:transaction-123\n', outsideVisibleAscii],
+    ['a carriage return after it', 'provider-a:transaction-123\r', outsideVisibleAscii],
+    ['a line feed before it', '\nprovider-a:transaction-123', outsideVisibleAscii],
+    ['a vertical tab after it', 'provider-a:transaction-123\v', outsideVisibleAscii],
+    ['a character outside ASCII', 'provider-a:transação-123', outsideVisibleAscii],
   ])('applies the header rules to the key: refuses %s', (_label, key, message) => {
     expect(
       detailsOf(() => parseWith(withKey, { ...validBody(), idempotencyKey: key }, 'message')),
@@ -259,11 +250,22 @@ describe('reuse of the body schema by other entries', () => {
 describe('idempotencyKeySchema', () => {
   it.each([
     ['provider-a:transaction-123', true],
-    ['a b c', true],
-    ['provider-a:tx-Ã ', true],
+    ['!', true],
+    ['~', true],
+    ['!"#$%&\'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~', true],
+    ['a b c', false],
+    // "provider-a:tx-à" in UTF-8, read byte by byte from a header.
+    ['provider-a:tx-\u00c3\u00a0', false],
+    ['provider-a:tx-\u00e0', false],
+    ['provider-a:\u{1f600}', false],
+    ['\u00a0key\u00a0', false],
     [' provider-a:transaction-123', false],
     ['provider-a:transaction-123 ', false],
     ['\tprovider-a:transaction-123', false],
+    ['provider-a:transaction-123\n', false],
+    ['provider-a:transaction-123\r', false],
+    ['provider-a:transaction-123\v', false],
+    ['provider-a:\u007f', false],
     ['  ', false],
   ])('accepts %p: %p', (key, accepted) => {
     expect(idempotencyKeySchema.safeParse(key).success).toBe(accepted);
@@ -278,15 +280,7 @@ describe('idempotencyKeySchema', () => {
 });
 
 describe('parseIdempotencyKey', () => {
-  it.each([
-    'provider-a:transaction-123',
-    'k',
-    'x'.repeat(255),
-    'a b c',
-    // "provider-a:tx-à" in UTF-8, read byte by byte: it ends in U+00A0, which is part of the key.
-    'provider-a:tx-Ã ',
-    ' key ',
-  ])('accepts %p', (key) => {
+  it.each(['provider-a:transaction-123', 'k', 'x'.repeat(255)])('accepts %p', (key) => {
     expect(parseIdempotencyKey([key])).toBe(key);
   });
 
@@ -300,8 +294,11 @@ describe('parseIdempotencyKey', () => {
     ['a NUL character', 'key\u0000', 'must not contain a NUL character or a lone surrogate'],
     ['a lone surrogate', 'key\uDC00', 'must not contain a NUL character or a lone surrogate'],
     ['the internal prefix', 'internal:opening:abc', 'must not start with "internal:"'],
-    ['a space at an end', ' key', 'must not start or end with a space or a tab'],
-    ['a tab at an end', 'key\t', 'must not start or end with a space or a tab'],
+    ['a space at an end', ' key', 'must contain only visible ASCII characters'],
+    ['a tab at an end', 'key\t', 'must contain only visible ASCII characters'],
+    ['a space inside', 'a b c', 'must contain only visible ASCII characters'],
+    // "provider-a:tx-à" in UTF-8, read byte by byte: it ends in U+00C3 U+00A0.
+    ['a character outside ASCII', 'provider-a:tx-Ã ', 'must contain only visible ASCII characters'],
   ])('refuses %s on the Idempotency-Key field', (_, key, message) => {
     expect(detailsOf(() => parseIdempotencyKey([key]))).toContainEqual({
       field: 'Idempotency-Key',
