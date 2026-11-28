@@ -107,7 +107,7 @@ describe('MikroOrmTransactionRunner', () => {
         await later.insert(InboxMessageRecord, {
           consumerName: 'consumer',
           messageId,
-          payloadHash: 'hash',
+          payloadHash: 'a'.repeat(64),
           receivedAt: new Date(),
           processedAt: null,
         });

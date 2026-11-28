@@ -9,6 +9,7 @@ import { Migration20261127084945_create_system_ledger_entries } from '../../../m
 import { Migration20261127101345_pin_trigger_function_search_path } from '../../../migrations/Migration20261127101345_pin_trigger_function_search_path.ts';
 import { Migration20261127141848_index_settlement_references } from '../../../migrations/Migration20261127141848_index_settlement_references.ts';
 import { Migration20261127190000_add_wager_transaction_correlation_id } from '../../../migrations/Migration20261127190000_add_wager_transaction_correlation_id.ts';
+import { Migration20261128013000_constrain_inbox_payload_hash } from '../../../migrations/Migration20261128013000_constrain_inbox_payload_hash.ts';
 import { InboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/inbox-message.record.ts';
 import { OutboxMessageRecord } from '../../../src/messaging/infrastructure/persistence/outbox-message.record.ts';
 import { WagerTransactionRecord } from '../../../src/wagering/infrastructure/persistence/wager-transaction.record.ts';
@@ -27,6 +28,7 @@ const MIGRATIONS = [
   Migration20261127101345_pin_trigger_function_search_path,
   Migration20261127141848_index_settlement_references,
   Migration20261127190000_add_wager_transaction_correlation_id,
+  Migration20261128013000_constrain_inbox_payload_hash,
 ] as const;
 
 const MIGRATION_NAMES = MIGRATIONS.map((migration) => migration.name);
@@ -286,6 +288,14 @@ const MIGRATION_OBJECTS: Catalog[] = [
     indexes: [],
     constraints: ['wager_transactions.wager_transactions_correlation_id_format'],
   },
+  {
+    tables: [],
+    columns: [],
+    functions: [],
+    triggers: [],
+    indexes: [],
+    constraints: ['inbox_messages.inbox_messages_payload_hash_format'],
+  },
 ];
 
 /** The catalog expected once the first `count` migrations are applied. */
@@ -379,7 +389,7 @@ describe('migrations', () => {
     expect(await db.orm.migrator.getPending()).toHaveLength(MIGRATIONS.length);
   });
 
-  it('up applies the eight migrations in order and creates every table, function, trigger, index and constraint', async () => {
+  it('up applies every migration in order and creates every table, function, trigger, index and constraint', async () => {
     const applied = await db.orm.migrator.up();
 
     expect(applied.map((migration) => migration.name)).toEqual(MIGRATION_NAMES);
@@ -586,7 +596,7 @@ describe('ORM records against the migrated schema', () => {
     await db.orm.em.fork().insert(InboxMessageRecord, {
       consumerName: 'wager-consumer',
       messageId,
-      payloadHash: 'hash',
+      payloadHash: 'a'.repeat(64),
       receivedAt,
       processedAt: null,
     });

@@ -2026,6 +2026,23 @@ describe('inbox_messages', () => {
       );
     },
   );
+
+  it.each([
+    ['uppercase hex', 'A'.repeat(64)],
+    ['63 characters', 'a'.repeat(63)],
+    ['a non-hex character', `${'a'.repeat(63)}g`],
+    ['a newline as the last character', `${'a'.repeat(63)}\n`],
+  ])('inbox_messages_payload_hash_format: refuses %s', async (_label, hash) => {
+    await expectViolation(
+      insertInbox(inbox({ payloadHash: hash })),
+      'inbox_messages_payload_hash_format',
+    );
+  });
+
+  it('inbox_messages_payload_hash_format: accepts 64 lowercase hex characters', async () => {
+    await insertInbox(inbox({ payloadHash: payloadHash() }));
+    await insertInbox(inbox({ payloadHash: '0123456789abcdef'.repeat(4) }));
+  });
 });
 
 describe('outbox_messages', () => {
