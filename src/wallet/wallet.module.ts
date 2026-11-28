@@ -63,14 +63,13 @@ import { WalletPersistenceModule } from './infrastructure/persistence/wallet-per
     },
     {
       provide: RECONCILE_WALLET,
-      inject: [TRANSACTION_RUNNER, WALLET_REPOSITORY, LEDGER_READER, METRICS, APPLICATION_LOGGER],
+      inject: [TRANSACTION_RUNNER, LEDGER_READER, METRICS, APPLICATION_LOGGER],
       useFactory: (
         runner: TransactionRunner,
-        wallets: WalletRepository,
         ledger: LedgerReader,
         metrics: Metrics,
         logger: ApplicationLogger,
-      ) => new ReconcileWalletUseCase(runner, wallets, ledger, metrics, logger),
+      ) => new ReconcileWalletUseCase(runner, ledger, metrics, logger),
     },
   ],
 })

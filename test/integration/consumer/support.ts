@@ -130,7 +130,6 @@ export function createConsumerHarness(
   const handler = new WagerTransactionMessageHandler(useCase, metrics, logger);
   const reconciliation = new ReconcileWalletUseCase(
     runner,
-    wallets,
     new MikroOrmLedgerReader(runner),
     metrics,
     logger,

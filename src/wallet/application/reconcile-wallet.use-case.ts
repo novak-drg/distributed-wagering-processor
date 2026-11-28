@@ -3,7 +3,6 @@ import type { Metrics } from '../../shared/metrics.ts';
 import { MoneySum } from '../../shared/money-sum.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
 import type { LedgerReader } from '../domain/ledger-reader.ts';
-import type { WalletRepository } from '../domain/wallet-repository.ts';
 import type {
   ReconcileWallet,
   ReconcileWalletOutcome,
@@ -18,8 +17,6 @@ import type {
 export class ReconcileWalletUseCase implements ReconcileWallet {
   constructor(
     private readonly runner: TransactionRunner,
-    // The wallet row is read with the ledger, by the ledger reader.
-    _wallets: WalletRepository,
     private readonly ledger: LedgerReader,
     private readonly metrics: Metrics,
     private readonly logger: ApplicationLogger,

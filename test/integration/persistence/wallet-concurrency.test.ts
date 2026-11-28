@@ -453,8 +453,8 @@ async function expectLedgerIntact(
   const balances = await walletBalances(db, walletId);
   expect(balances.stored).toBe(balances.reconstructed);
   expect(balances.stored).toBe(expectedBalance);
-  const summary = await ledger.summarize(walletId, CURRENCY);
-  expect(summary.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(expectedBalance);
+  const summary = (await ledger.balanceAndSummary(walletId))?.summary;
+  expect(summary?.totalCredits.subtract(summary.totalDebits).toJSON().amount).toBe(expectedBalance);
   return entries;
 }
 

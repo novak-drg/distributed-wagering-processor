@@ -44,9 +44,6 @@ const LEDGER_SUMMARY = `SELECT count(*)::integer AS entry_count,
   FROM wallet_ledger_entries e
   LEFT JOIN system_ledger_entries s ON s.wallet_entry_id = e.id`;
 
-const SUMMARY_SQL = `${LEDGER_SUMMARY}
- WHERE e.wallet_id = ?`;
-
 // One statement, so under READ COMMITTED the wallet row and its entries come from the snapshot the
 // statement starts with: a movement commits its balance and its entry together, so it is in both
 // or in neither. Nothing is locked, so movements of the wallet never wait for the sum. The lateral
@@ -93,19 +90,6 @@ export class MikroOrmLedgerReader implements LedgerReader {
       { orderBy: { walletVersion: 'asc' }, limit, disableIdentityMap: true },
     );
     return rows.map(ledgerEntryFromRow);
-  }
-
-  async summarize(walletId: string, currency: string): Promise<LedgerSummary> {
-    if (!isUuid(walletId)) {
-      const zero = MoneySum.zero(currency);
-      return { entryCount: 0, totalCredits: zero, totalDebits: zero, unbalancedEntries: 0 };
-    }
-    const em = this.runner.entityManager();
-    const [row] = await em.execute<SummaryRow[]>(SUMMARY_SQL, [walletId]);
-    if (row === undefined) {
-      throw new Error('the ledger summary query returned no row');
-    }
-    return summaryFromRow(row, currency);
   }
 
   async balanceAndSummary(walletId: string): Promise<BalanceAndSummary | undefined> {

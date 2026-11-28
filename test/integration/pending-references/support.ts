@@ -162,7 +162,6 @@ export async function expectReconciled(db: TestDatabase, walletId: string): Prom
   await expectWalletIntact(db, walletId);
   const reconcile = new ReconcileWalletUseCase(
     db.runner,
-    new MikroOrmWalletRepository(db.runner),
     new MikroOrmLedgerReader(db.runner),
     new InMemoryMetrics(),
     new CapturingLogger(),

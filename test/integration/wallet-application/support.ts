@@ -143,7 +143,7 @@ export function walletApplication(
       logger,
     ),
     queries: new WalletQueriesService(runner, walletPort, ledgerPort),
-    reconcile: new ReconcileWalletUseCase(runner, walletPort, ledgerPort, metrics, logger),
+    reconcile: new ReconcileWalletUseCase(runner, ledgerPort, metrics, logger),
   };
 }
 
