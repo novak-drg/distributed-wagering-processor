@@ -145,11 +145,11 @@ export interface RetryPendingReferencesDependencies {
  *
  * Nothing is written for a wallet locked elsewhere, so its rows stay due and in front. Two things
  * keep them from holding back every other wallet. The read gives the wallets turns, one row each
- * per turn, so no wallet keeps the rows of the others out of a batch. And once a lock wait of a
- * wallet ran out, the next reads of this instance leave its rows out while its row is still locked,
- * for LOCKED_WALLET_WINDOW_MS: the wait is not repeated on every pass. That check of the read never
- * waits, so it adds no wait to the lock order above. Neither decides anything; the claim, the
- * wallet lock and the re-read under it still do.
+ * per turn, within a bounded head of the rows due first, so no wallet keeps the other rows of that
+ * head out of a batch. And once a lock wait of a wallet ran out, the next reads of this instance
+ * leave its rows out while its row is still locked, for LOCKED_WALLET_WINDOW_MS: the wait is not
+ * repeated on every pass. That check of the read never waits, so it adds no wait to the lock order
+ * above. Neither decides anything; the claim, the wallet lock and the re-read under it still do.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly runner: TransactionRunner;
@@ -203,12 +203,12 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       failed: 0,
       skipped: 0,
     };
-    // In sequence, in the order read: each wallet's oldest first, which is the only order a
-    // reference needs, because a reference is always of the same wallet. A transaction resolved
-    // here is committed before the next one, which may reference it, is read. Once one candidate of
-    // a wallet is left unresolved (held by another instance, put off by a transient failure, or not
-    // recorded because its settlement and recovery both failed), the later ones of that wallet wait
-    // for the next pass instead of being decided against it.
+    // In sequence, in the order read: each wallet's rows in the order they are due, which is the
+    // only order a reference needs, because a reference is always of the same wallet. A
+    // transaction resolved here is committed before the next one, which may reference it, is
+    // read. Once one candidate of a wallet is left unresolved (held by another instance, put off
+    // by a transient failure, or not recorded because its settlement and recovery both failed),
+    // the later ones of that wallet wait for the next pass instead of being decided against it.
     const heldWallets = new Set<string>();
     let examined = 0;
     let recorded = 0;

@@ -61,19 +61,34 @@ const UNREVERSED_SETTLEMENTS_SQL = `SELECT COALESCE(bool_or(s.kind = ?), false) 
      SELECT 1 FROM wager_transactions r
       WHERE r.reference_transaction_id = s.id AND r.kind = ? AND r.status = ?)`;
 
-// Ordered by the place of each row among the due rows of its wallet first, so the wallets take
-// turns. The probe takes the lock of each listed wallet that is free, as the worker's wallet lock
-// would (FOR UPDATE), but never waits: the rows of the listed wallets someone else holds are left
-// out. The status and the instant are literals once the parameters are inlined, so the partial
-// index on next_attempt_at serves the read.
+/**
+ * How deep, in batches, the due read looks for the turns of the wallets: 1 000 rows at the worker's
+ * batch of 20, a head small enough to sort in memory. Its cost grows with the limit, not with how
+ * many rows are due. What that gives up: a wallet not left out as locked, with
+ * more due rows in front than this, fills the batches with them until they are resolved or
+ * rescheduled behind the others. The others wait for that wallet to drain; they are not stopped.
+ */
+export const DUE_READ_HEAD_BATCHES = 50;
+
+// The head: the rows due first, read through wager_transactions_due_reference_idx (next_attempt_at,
+// partial on the status; the status and the instant are literals once the parameters are inlined,
+// so the planner can use it), whose scan stops at DUE_READ_HEAD_BATCHES times the limit. Inside the
+// head only, the rows are ordered by their place among the rows of their wallet first, so the
+// wallets take turns. The probe takes the lock of each listed wallet that is free, as the worker's
+// wallet lock would (FOR UPDATE), but never waits: the rows of the listed wallets someone else holds
+// are left out before the head is cut.
 const DUE_PENDING_REFERENCES_SQL = `WITH free AS (
   SELECT id FROM wallets WHERE id = ANY (?::uuid[]) FOR UPDATE SKIP LOCKED
+), head AS (
+  SELECT t.* FROM wager_transactions t
+   WHERE t.status = ? AND t.next_attempt_at <= ?::timestamptz
+     AND (t.wallet_id <> ALL (?::uuid[]) OR t.wallet_id IN (SELECT id FROM free))
+   ORDER BY t.next_attempt_at, t.id
+   LIMIT ?
 )
-SELECT t.* FROM wager_transactions t
- WHERE t.status = ? AND t.next_attempt_at <= ?::timestamptz
-   AND (t.wallet_id <> ALL (?::uuid[]) OR t.wallet_id IN (SELECT id FROM free))
- ORDER BY row_number() OVER (PARTITION BY t.wallet_id ORDER BY t.next_attempt_at, t.id),
-          t.next_attempt_at, t.id
+SELECT * FROM head
+ ORDER BY row_number() OVER (PARTITION BY wallet_id ORDER BY next_attempt_at, id),
+          next_attempt_at, id
  LIMIT ?`;
 
 // FOR NO KEY UPDATE, not FOR UPDATE: the FOR KEY SHARE of a foreign key check does not wait for it.
@@ -224,7 +239,14 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     const em = this.runner.entityManager();
     const rows = await em.execute<EntityDictionary<WagerTransactionRow>[]>(
       DUE_PENDING_REFERENCES_SQL,
-      [skipped, WagerTransactionStatus.PendingReference, now.toISOString(), skipped, limit],
+      [
+        skipped,
+        WagerTransactionStatus.PendingReference,
+        now.toISOString(),
+        skipped,
+        limit * DUE_READ_HEAD_BATCHES,
+        limit,
+      ],
     );
     return rows.map((row) =>
       wagerTransactionFromRow(em.map(WagerTransactionRecord, row, { disableIdentityMap: true })),

@@ -29,10 +29,11 @@ export interface WagerTransactionRepository {
   /** Which kinds of PROCESSED WIN or LOSS point at this BET with no PROCESSED ROLLBACK undoing them. */
   findUnreversedSettlements(betTransactionId: string): Promise<UnreversedSettlements>;
   /**
-   * PENDING_REFERENCE rows whose nextAttemptAt is due. The wallets take turns: the oldest due row
-   * of every wallet comes before the second one of any, then the second ones, and so on, each turn
-   * oldest first. So a wallet's rows come oldest first, and one wallet with many due rows cannot
-   * keep the rows of the others out of the limit. No lock on the rows read; the probe of
+   * PENDING_REFERENCE rows whose nextAttemptAt is due, from a head of the ones due first that is a
+   * fixed number of times the limit. Within the head the wallets take turns: the row due first of
+   * every wallet comes before the second one of any, then the second ones, and so on, each turn in
+   * the order they are due. So a wallet's rows come in that order, and one wallet with many due rows
+   * cannot keep the other rows of the head out of the limit. No lock on the rows read; the probe of
    * `skipWhileLocked` locks the free ones of those wallets until the current transaction ends, or
    * for the statement outside one.
    */
