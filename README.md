@@ -116,7 +116,7 @@ curl -s -w ' HTTP %{http_code}\n' -X POST http://localhost:3001/wagering/transac
 # {"transactionId":"...","status":"PROCESSED","balance":{"amount":"975.00","currency":"BRL"},"idempotentReplay":true} HTTP 200
 ```
 
-`docker compose logs app app-2 app-3` mostra de qual instância veio cada linha (prefixos `app-1`, `app-2-1` e `app-3-1`). Um `docker compose up` sem o profile não derruba as réplicas; `docker compose --profile replicas down` derruba o projeto inteiro (banco e filas também; os volumes ficam). A correção com várias instâncias, inclusive com um processo morto por `SIGKILL` depois do commit e antes do ack, é provada por `bun run test:processes` (ver [Testes](#testes)).
+`docker compose logs app app-2 app-3` mostra de qual instância veio cada linha (prefixos `app-1`, `app-2-1` e `app-3-1`). Um `docker compose up` sem o profile não derruba as réplicas; `docker compose --profile replicas down` derruba as três instâncias, o banco e as filas (os volumes ficam; os serviços dos profiles `auth` e `observability`, se estiverem de pé, também). A correção com várias instâncias, inclusive com um processo morto por `SIGKILL` depois do commit e antes do ack, é provada por `bun run test:processes` (ver [Testes](#testes)).
 
 ## A fila
 
@@ -159,7 +159,7 @@ curl -s http://localhost:3000/wallets/$WALLET_ID
 
 Uma transação, um débito; as duas cópias a mais recebem ack como `DUPLICATE_DELIVERY`. As linhas podem vir de qualquer instância de pé, e a ordem pode variar.
 
-**Uma reversão antes da aposta.** Um `REFUND` de uma aposta que ainda não chegou fica `PENDING_REFERENCE`; quando a aposta chega, o worker de referências o aplica na tentativa seguinte (o intervalo dobra a cada tentativa, a partir de 1 s):
+**Uma reversão antes da aposta.** Um `REFUND` de uma aposta que ainda não chegou fica `PENDING_REFERENCE` (pela API, a resposta é `202`); quando a aposta chega, o worker de referências o aplica na tentativa seguinte (o intervalo dobra a cada tentativa, a partir de 1 s, até o teto de 5 min):
 
 ```bash
 docker compose exec app bun run --silent sqs:send-example -- --wallet "$WALLET_ID" --player "player-$RUN" --kind REFUND --external "refund-$RUN" --reference "late-$RUN"
@@ -185,7 +185,7 @@ docker compose exec app bun run --silent dlq:redrive -- --limit 10
 # {"moved":1,"reasons":{"WALLET_NOT_FOUND":1}}
 ```
 
-O redrive devolve à fila de transações no máximo `--limit` mensagens (padrão 10), nunca mais do que a DLQ tinha no começo, sem escolher por motivo. Esta volta para a DLQ, porque a carteira continua sem existir; o caso que o redrive resolve é o `RETRIES_EXHAUSTED` depois de corrigida a causa, e a inbox garante um efeito só. A saída é uma linha de JSON sem corpo, key, valor nem jogador; uma falha escreve também uma linha de erro no stderr. Códigos de saída: `0` (terminou), `1` (falhou) e `2` (argumento ou configuração inválidos: aí sai só a linha de erro, com `"errorName":"UsageError"`, sem a linha de resumo). Mais em ["Devolver mensagens da DLQ"](docs/architecture/messaging.md#devolver-mensagens-da-dlq-dlqredrive).
+O redrive devolve à fila de transações no máximo `--limit` mensagens (padrão 10), nunca mais do que a DLQ tinha no começo, sem escolher por motivo. Esta volta para a DLQ, porque a carteira continua sem existir; o caso que o redrive resolve é o `RETRIES_EXHAUSTED` depois de corrigida a causa, e a inbox garante um efeito só. A saída é uma linha de JSON sem corpo, key, valor nem jogador; uma falha escreve também uma linha de erro no stderr. Códigos de saída: `0` (terminou), `1` (falhou) e `2` (argumento ou configuração inválidos: aí sai só a linha de erro, com `"errorName":"UsageError"` ou `"ConfigError"`, sem a linha de resumo). Mais em ["Devolver mensagens da DLQ"](docs/architecture/messaging.md#devolver-mensagens-da-dlq-dlqredrive).
 
 ## Reversões
 
@@ -259,12 +259,12 @@ bun run test:integration  # integração
 bun run test:processes    # várias instâncias em processos separados
 ```
 
-| Suíte                      | O que exige                    | Contagem (resumo do Bun)                                                     | Duração aproximada             |
-| -------------------------- | ------------------------------ | ---------------------------------------------------------------------------- | ------------------------------ |
-| `bun run test`             | nada                           | 2785 testes em 116 arquivos                                                  | 9 s                            |
-| `bun run test:integration` | PostgreSQL e SQS do Compose    | 1385 testes em 105 arquivos                                                  | 3 min                          |
-| `bun run test:processes`   | PostgreSQL e SQS do Compose    | Linux: 22 testes, 21 passam e 1 é pulado; Windows: 24, 18 passam e 6 pulados | 70 s no Linux, 50 s no Windows |
-| `bun run test:keycloak`    | e o Keycloak do profile `auth` | 13 testes em 1 arquivo                                                       | 2 s                            |
+| Suíte                      | O que exige                    | Contagem (resumo do Bun)                                                     | Duração aproximada |
+| -------------------------- | ------------------------------ | ---------------------------------------------------------------------------- | ------------------ |
+| `bun run test`             | nada                           | 2785 testes em 116 arquivos                                                  | 9 s                |
+| `bun run test:integration` | PostgreSQL e SQS do Compose    | 1386 testes em 106 arquivos                                                  | 3 min              |
+| `bun run test:processes`   | PostgreSQL e SQS do Compose    | Linux: 22 testes, 21 passam e 1 é pulado; Windows: 24, 18 passam e 6 pulados | 50 s no Windows    |
+| `bun run test:keycloak`    | e o Keycloak do profile `auth` | 13 testes em 1 arquivo                                                       | 2 s                |
 
 Os testes de integração e de processos criam bancos (`wagering_test_...`) e filas (`it-...`) próprios e os apagam no fim: o banco `wagering` e as filas do projeto não mudam. Ao apagar um banco de teste, a suíte confere que o saldo de cada carteira dele bate com o ledger (a invariante final da seção 13); só os poucos testes que forjam uma divergência de propósito declaram a dispensa. Os de processos sobem a aplicação real em processos separados, três ao mesmo tempo, matam processos com `SIGKILL` em pontos escolhidos e conferem que cada carteira termina igual ao ledger. O `SIGTERM` gracioso só é testado no Linux (o CI): no Windows o Bun encerra o processo filho na hora, e esses testes aparecem como pulados. As suítes de integração, de processos e do Keycloak conferem no fim cada linha de log escrita (`log sweep: N lines checked, M leaks`): um jogador, uma key, um valor ou um saldo num log reprova a suíte.
 
@@ -355,7 +355,7 @@ curl -s -i http://localhost:3000/wallets/$WALLET_ID -H "authorization: Bearer $T
 docker compose --profile auth start keycloak
 ```
 
-O `until` espera a aplicação voltar: o readiness responde `200` com o Keycloak fora, porque não depende dele. O mesmo `GET` volta a `200` alguns segundos depois que o Keycloak sobe. Um token vencido, de outra audiência ou de outro emissor recebe `401` mesmo com o Keycloak fora. Regras do token e limitações (sem revogação, Keycloak em modo de desenvolvimento, segredos fixos): [`docs/architecture/authentication.md`](docs/architecture/authentication.md). `bun run auth:down` (`docker compose --profile auth down`) derruba o Keycloak e também o banco, as filas e a `app`; um `docker compose up -d --build --wait` sem o script volta a `app` ao modo anônimo.
+O `until` espera a aplicação voltar: o readiness responde `200` com o Keycloak fora, porque não depende dele. O mesmo `GET` volta a `200` alguns segundos depois que o Keycloak sobe. Um token vencido, de outra audiência ou de outro emissor recebe `401` mesmo com o Keycloak fora. Regras do token e limitações (sem revogação, Keycloak em modo de desenvolvimento, segredos fixos): [`docs/architecture/authentication.md`](docs/architecture/authentication.md). `bun run auth:down` (`docker compose --profile auth down`) derruba o Keycloak e também o banco, as filas e a `app` (as réplicas e o profile `observability`, se estiverem de pé, ficam); um `docker compose up -d --build --wait` sem o script volta a `app` ao modo anônimo.
 
 ### Observabilidade: Grafana, Prometheus e Tempo (profile `observability`)
 
@@ -375,11 +375,11 @@ O `observability:up` roda `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:431
 | Prometheus   | `http://localhost:9090` | consultas às métricas                                      |
 | Coletor OTLP | `http://localhost:4318` | recebe traces (OTLP/HTTP), útil para `bun run dev` no host |
 
-O Grafana abre sem login, como visualizador (`admin` / `admin` para editar). Para ver um trace, mande uma aposta ou uma mensagem (como nos passos acima) e, no Explore do Grafana, escolha o datasource Tempo. Pelo `traceId` de uma linha de log (por exemplo `wager transaction handled`) o trace aparece em segundos; a busca por TraceQL só o encontra cerca de 30 s depois. O trace de uma mensagem começa em `SendMessage wager-transactions.fifo` (a ferramenta), passa por `process wager-transactions.fifo` (o consumidor, em qualquer instância) e `db transaction` e termina em `DeleteMessage`; a publicação dos eventos é outro trace, `SendMessageBatch wager-events.fifo`.
+O Grafana abre sem login, como visualizador (`admin` / `admin` para editar). Para ver um trace, mande uma aposta ou uma mensagem (como nos passos acima) e, no Explore do Grafana, escolha o datasource Tempo. Pelo `traceId` de uma linha de log (por exemplo `wager transaction handled`) o trace aparece em segundos; a busca por TraceQL só o encontra cerca de 30 s depois. O trace de uma mensagem começa em `SendMessage wager-transactions.fifo` (a ferramenta), passa por `process wager-transactions.fifo` (o consumidor, em qualquer instância) e `db transaction` e termina em `DeleteMessage wager-transactions.fifo`; a publicação dos eventos é outro trace, `SendMessageBatch wager-events.fifo`.
 
 Com a autenticação ligada junto: `AUTH_MODE=oidc OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile auth --profile observability --profile replicas up -d --build --wait` e `bun run --silent observability:check -- --token "$(bun run --silent auth:token -- --client provider-a)"` (o `--silent` evita que o Bun imprima o token). O check aposta pelo provedor do token (a claim `provider_id`), e `--provider <id>` escolhe outro; sem token, com a autenticação ligada, ele para com `opening a wallet answered 401`.
 
-`bun run observability:down` derruba o projeto inteiro. Para tirar o rastreamento sem derrubar nada, `docker compose --profile replicas up -d --build --wait` recria as três instâncias sem ele; só `docker compose up` recria só a `app`, e as réplicas continuam como estavam. O que cada span leva, o que nunca leva e as limitações: ["Rastreamento (OpenTelemetry)"](docs/architecture/observability.md#rastreamento-opentelemetry).
+`bun run observability:down` derruba o profile `observability`, as três instâncias, o banco e as filas; o Keycloak, se estiver de pé, fica (ver [Derrubar tudo](#derrubar-tudo)). Para tirar o rastreamento sem derrubar nada, `docker compose --profile replicas up -d --build --wait` recria as três instâncias sem ele; só `docker compose up` recria só a `app`, e as réplicas continuam como estavam. O que cada span leva, o que nunca leva e as limitações: ["Rastreamento (OpenTelemetry)"](docs/architecture/observability.md#rastreamento-opentelemetry).
 
 ### Teste de carga
 
