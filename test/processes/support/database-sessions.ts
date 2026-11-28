@@ -62,6 +62,22 @@ export async function waitForWaitersFrom(
   }
 }
 
+/** Sessions of `instance` (by application_name) blocked by `holderPid` right now, read once. */
+export async function sessionsBlockedBy(
+  db: TestDatabase,
+  holderPid: number,
+  instance: string,
+): Promise<number> {
+  const [row] = await db.sql<{ blocked: number }>(
+    `SELECT count(*)::integer AS blocked
+       FROM pg_stat_activity
+      WHERE datname = current_database() AND application_name = ?
+        AND ?::integer = ANY(pg_blocking_pids(pid))`,
+    [instance, holderPid],
+  );
+  return row?.blocked ?? 0;
+}
+
 /** Polls until no session of these instances is left in the database. */
 export async function waitForSessionsGone(
   db: TestDatabase,
