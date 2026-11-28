@@ -103,6 +103,68 @@ function build(
   return { useCase, calls, metrics };
 }
 
+interface Pass {
+  useCase: RetryPendingReferencesUseCase;
+  /** `level:message:transactionId:step:reason` of every log line, in order. */
+  lines: string[];
+  metrics: RecordingMetrics;
+  /** The port calls of the pass, in order: `lock`, `reread:<id>`, `update:<id>`. */
+  calls: string[];
+}
+
+/**
+ * A pass over two due REFUNDs of one wallet whose references never arrived. The wallet lock fails
+ * with `lockFailures`, one per call, then succeeds.
+ */
+function buildPass(lockFailures: unknown[]): Pass {
+  const { wallet } = Wallet.open({
+    id: '0192f291-27dd-7d3f-8071-5f8685deef37',
+    playerId: 'player-1',
+    initialBalance: Money.zero('BRL'),
+    at: NOW,
+  });
+  const lines: string[] = [];
+  const keep =
+    (level: string) =>
+    (fields: LogFields, message: string): void => {
+      const { transactionId, step, reason } = fields;
+      lines.push(`${level}:${message}:${String(transactionId)}:${String(step)}:${String(reason)}`);
+    };
+  const calls: string[] = [];
+  const metrics = new RecordingMetrics();
+  const useCase = new RetryPendingReferencesUseCase(
+    { run: (work) => work() },
+    {
+      lockById: async () => {
+        calls.push('lock');
+        const failure = lockFailures.shift();
+        if (failure !== undefined) {
+          throw failure;
+        }
+        return wallet;
+      },
+    } as unknown as WalletRepository,
+    {
+      findDuePendingReferences: async () => [waiting('tx-1'), waiting('tx-2')],
+      findById: async (id: string) => {
+        calls.push(`reread:${id}`);
+        return waiting(id);
+      },
+      findByProviderAndExternalId: async () => undefined,
+      update: async (tx: WagerTransaction) => {
+        calls.push(`update:${tx.id}`);
+      },
+    } as unknown as WagerTransactionRepository,
+    untouchable<OutboxRepository>('outbox', calls),
+    { now: () => new Date(NOW) },
+    { next: () => 'correlation-1' },
+    metrics,
+    { debug: keep('debug'), info: keep('info'), warn: keep('warn'), error: keep('error') },
+    { maxAttempts: 10, batchSize: 2 },
+  );
+  return { useCase, lines, metrics, calls };
+}
+
 describe('RetryPendingReferencesUseCase options', () => {
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
     'refuses maxAttempts %p with RangeError',
@@ -275,6 +337,78 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     expect(metrics.recorded).toEqual([]);
     expect(calls).toEqual([]);
   });
+
+  it.each(['LOCK_TIMEOUT', 'DEADLOCK', 'SERIALIZATION_FAILURE'] as const)(
+    'leaves a transaction whose run meets %s due, unchanged, and goes on with the next one',
+    async (reason) => {
+      const failure = new TransientFailureError(reason, 'SQLSTATE');
+      const { useCase, lines, metrics, calls } = buildPass([failure]);
+
+      const report = await useCase.runOnce();
+
+      expect(report).toEqual({
+        examined: 2,
+        processed: 0,
+        rejected: 0,
+        rescheduled: 1,
+        failed: 0,
+        skipped: 0,
+      });
+      // One run for the first one: no recovery, nothing written, no attempt counted.
+      expect(calls).toEqual(['lock', 'lock', 'reread:tx-2', 'update:tx-2']);
+      expect(lines).toEqual([
+        `warn:pending reference resolution deferred:tx-1:SETTLE:${reason}`,
+        'info:pending reference handled:tx-2:undefined:undefined',
+      ]);
+      expect(metrics.recorded).toEqual([
+        { name: 'transient_failures_total', labels: { reason } },
+        { name: 'pending_reference_retries_total', labels: undefined },
+      ]);
+    },
+  );
+
+  it('leaves a transaction whose recovery meets a lock timeout due and goes on with the next one', async () => {
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    const { useCase, lines, metrics, calls } = buildPass([
+      new PersistenceError({ code: 'XX000' }),
+      lockTimeout,
+    ]);
+
+    const report = await useCase.runOnce();
+
+    expect(report).toMatchObject({ examined: 2, rescheduled: 1 });
+    expect(calls).toEqual(['lock', 'lock', 'lock', 'reread:tx-2', 'update:tx-2']);
+    expect(lines).toEqual([
+      'error:pending reference resolution failed:tx-1:SETTLE:undefined',
+      'warn:pending reference resolution deferred:tx-1:RECOVER:LOCK_TIMEOUT',
+      'info:pending reference handled:tx-2:undefined:undefined',
+    ]);
+    expect(metrics.recorded[0]).toEqual({
+      name: 'transient_failures_total',
+      labels: { reason: 'LOCK_TIMEOUT' },
+    });
+  });
+
+  it.each([
+    'CONNECTION',
+    'POOL_EXHAUSTED',
+    'DATABASE_UNAVAILABLE',
+    'TOO_MANY_CONNECTIONS',
+    'STATEMENT_TIMEOUT',
+    'IDLE_IN_TRANSACTION_TIMEOUT',
+  ] as const)(
+    'stops the pass at %s with the same error, before the next transaction',
+    async (reason) => {
+      const failure = new TransientFailureError(reason, 'CODE');
+      const { useCase, lines, metrics, calls } = buildPass([failure]);
+
+      await expect(useCase.runOnce()).rejects.toBe(failure);
+
+      expect(calls).toEqual(['lock']);
+      expect(lines).toEqual([]);
+      expect(metrics.recorded).toEqual([{ name: 'transient_failures_total', labels: { reason } }]);
+    },
+  );
 
   it('throws any other failure of the read as it is, without counting it', async () => {
     const failure = new PersistenceError({ code: '42P01' });

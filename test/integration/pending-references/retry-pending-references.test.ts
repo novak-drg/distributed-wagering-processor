@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import type { MikroORM } from '@mikro-orm/postgresql';
-import { TransientFailureError } from '../../../src/shared/errors.ts';
+import type { RetryPendingReferencesReport } from '../../../src/wagering/application/retry-pending-references.contract.ts';
 import { FailureCode } from '../../../src/wagering/domain/failure-code.ts';
 import type { WagerTransaction } from '../../../src/wagering/domain/wager-transaction.ts';
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
@@ -438,7 +438,7 @@ describe('one pass', () => {
   );
 
   it(
-    'stops at a transient failure, with nothing written and no attempt counted',
+    'goes past a transaction whose wallet stays locked: the others are settled, it stays due with no attempt counted',
     async () => {
       const clock = new FixedClock(T0);
       const arrivals = createHarness(db, { clock });
@@ -448,48 +448,74 @@ describe('one pass', () => {
         runner: runnerOver(db.orm, 200),
       });
       const locked = await newWallet(db, '100.00');
-      const free = await newWallet(db, '100.00');
+      const free = [await newWallet(db, '100.00'), await newWallet(db, '100.00')];
+      // Due first, so a pass meets the locked wallet before the others.
       const blocked = await arrive(
         arrivals,
         reversal(locked, WagerTransactionKind.Refund, 'ext-bet-5a'),
       );
-      clock.set(at(T0, 10));
-      const behind = await arrive(
-        arrivals,
-        reversal(free, WagerTransactionKind.Refund, 'ext-bet-5b'),
-      );
-      clock.set(at(T0, 20));
-      await arrive(arrivals, bet(locked, 'ext-bet-5a'));
-      await arrive(arrivals, bet(free, 'ext-bet-5b'));
-
-      clock.set(at(T0, 1_010));
-      const holder = await holdWalletLock(observer, locked.id);
-      let failure: unknown;
-      try {
-        failure = await worker.runOnce().then(
-          () => undefined,
-          (error: unknown) => error,
+      const behind: WagerTransaction[] = [];
+      for (const [index, wallet] of free.entries()) {
+        clock.set(at(T0, 10 * (index + 1)));
+        behind.push(
+          await arrive(
+            arrivals,
+            reversal(wallet, WagerTransactionKind.Refund, `ext-bet-5${index}`),
+          ),
         );
+      }
+      clock.set(at(T0, 50));
+      await arrive(arrivals, bet(locked, 'ext-bet-5a'));
+      for (const [index, wallet] of free.entries()) {
+        await arrive(arrivals, bet(wallet, `ext-bet-5${index}`));
+      }
+
+      clock.set(at(T0, 1_020));
+      const holder = await holdWalletLock(observer, locked.id);
+      let pass: RetryPendingReferencesReport;
+      try {
+        pass = await worker.runOnce();
       } finally {
         await holder.release();
       }
 
-      expect(failure).toBeInstanceOf(TransientFailureError);
-      expect((failure as TransientFailureError).reason).toBe('LOCK_TIMEOUT');
-      expect(counter(metrics, 'transient_failures_total', { reason: 'LOCK_TIMEOUT' })).toBe(1);
-      // The pass stopped at the first one: the one behind it, on a free wallet, was not touched.
-      for (const waiting of [blocked, behind]) {
-        expect(await storedTransaction(db, waiting.id)).toMatchObject({
-          status: 'PENDING_REFERENCE',
-          attempts: 0,
-          nextAttemptAt: at(T0, waiting === blocked ? 1_000 : 1_010).toISOString(),
-        });
+      expect(pass).toEqual(report({ examined: 3, processed: 2 }));
+      expect(await storedTransaction(db, blocked.id)).toMatchObject({
+        status: 'PENDING_REFERENCE',
+        attempts: 0,
+        nextAttemptAt: at(T0, 1_000).toISOString(),
+      });
+      expect(await eventsOf(db, blocked.id)).toHaveLength(1);
+      for (const waiting of behind) {
+        expect(await storedTransaction(db, waiting.id)).toMatchObject({ status: 'PROCESSED' });
       }
-      expect(logger.lines).toEqual([]);
+      expect(counter(metrics, 'transient_failures_total', { reason: 'LOCK_TIMEOUT' })).toBe(1);
+      const deferred = linesOf(logger, 'pending reference resolution deferred');
+      expect(deferred).toEqual([
+        {
+          level: 'warn',
+          message: 'pending reference resolution deferred',
+          fields: expect.objectContaining({
+            transactionId: blocked.id,
+            walletId: locked.id,
+            providerId: blocked.providerId,
+            step: 'SETTLE',
+            errorName: 'TransientFailureError',
+            reason: 'LOCK_TIMEOUT',
+            code: '55P03',
+          }),
+        },
+      ]);
+      expect(
+        linesOf(logger, 'pending reference handled').map((line) => line.fields.transactionId),
+      ).toEqual(behind.map((waiting) => waiting.id));
+      expectNothingSensitive(logger, [locked.playerId, '25.00', '100.00']);
 
-      expect(await worker.runOnce()).toEqual(report({ examined: 2, processed: 2 }));
-      await expectReconciled(db, locked.id);
-      await expectReconciled(db, free.id);
+      // Once the wallet is free, the next pass settles it.
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+      for (const wallet of [locked, ...free]) {
+        await expectReconciled(db, wallet.id);
+      }
     },
     TIMEOUT_MS,
   );

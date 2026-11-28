@@ -10,8 +10,9 @@ export interface RetryPendingReferencesReport {
 export interface RetryPendingReferences {
   /**
    * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
-   * failure, and PendingReferencesStalledError when not one of the due transactions could be
-   * recorded.
+   * failure of the database itself (not on a lock timeout, deadlock or serialization failure of one
+   * transaction, which waits for the next pass), and PendingReferencesStalledError when not one of
+   * the due transactions could be recorded.
    */
   runOnce(): Promise<RetryPendingReferencesReport>;
 }

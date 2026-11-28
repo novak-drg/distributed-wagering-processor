@@ -3,7 +3,7 @@ import type { OutboxRepository } from '../../messaging/domain/outbox-repository.
 import type { ApplicationLogger, LogFields } from '../../shared/application-logger.ts';
 import type { Clock } from '../../shared/clock.ts';
 import { safeErrorFields } from '../../shared/error-fields.ts';
-import { TransientFailureError } from '../../shared/errors.ts';
+import { TransientFailureError, type TransientFailureReason } from '../../shared/errors.ts';
 import type { IdGenerator } from '../../shared/id-generator.ts';
 import type { Metrics } from '../../shared/metrics.ts';
 import type { TransactionRunner } from '../../shared/transaction-runner.ts';
@@ -40,6 +40,17 @@ const COUNTED_AS: Readonly<Record<Outcome, keyof OutcomeCounts>> = {
 /** Which run of a resolution failed: the settlement, or the recovery that follows its failure. */
 type Step = 'SETTLE' | 'RECOVER';
 
+/**
+ * Transient failures that belong to one candidate, its row or its wallet: the pass leaves it due
+ * and goes on with the next one. Every other reason says the database itself is out of reach or
+ * overloaded, and stops the pass.
+ */
+const CANDIDATE_FAILURES: ReadonlySet<TransientFailureReason> = new Set([
+  'LOCK_TIMEOUT',
+  'DEADLOCK',
+  'SERIALIZATION_FAILURE',
+]);
+
 interface Resolution {
   readonly outcome: Outcome;
   /** The transaction as re-read under the wallet lock, with what this run changed. */
@@ -58,11 +69,13 @@ function assertPositiveInteger(value: number, name: string): void {
  * as the apply use case does: instances running at the same time queue on the lock, and the one
  * that comes second finds the transaction decided or no longer due and skips it.
  *
- * A transient failure stops the pass with nothing written; the transaction is still due on the
- * next pass and no attempt is counted. Any other failure is recovered in a new run under the same
- * lock: the transaction waits one more backoff step, or at the retry limit becomes FAILED. A pass
- * in which neither could record any of its due transactions throws PendingReferencesStalledError,
- * so the loop backs off instead of reading the same rows again at once.
+ * A transient failure writes nothing and counts no attempt: the transaction is still due on the
+ * next pass. One tied to the candidate (a lock wait past lock_timeout, a deadlock, a serialization
+ * failure) leaves it for the next pass and the pass goes on; any other stops the pass. Any other
+ * failure is recovered in a new run under the same lock: the transaction waits one more backoff
+ * step, or at the retry limit becomes FAILED. A pass in which neither could record any of its due
+ * transactions throws PendingReferencesStalledError, so the loop backs off instead of reading the
+ * same rows again at once.
  */
 export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   private readonly settlement: WagerTransactionSettlement;
@@ -128,12 +141,16 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     try {
       resolution = await this.runner.run(() => this.settle(candidate, correlationId));
     } catch (error) {
-      this.throwIfTransient(error);
+      if (this.isTransient(candidate, correlationId, 'SETTLE', error)) {
+        return undefined;
+      }
       this.logFailure(candidate, correlationId, 'SETTLE', error);
       try {
         resolution = await this.runner.run(() => this.recover(candidate));
       } catch (recoveryError) {
-        this.throwIfTransient(recoveryError);
+        if (this.isTransient(candidate, correlationId, 'RECOVER', recoveryError)) {
+          return undefined;
+        }
         // The transaction is unchanged and still due: the next pass evaluates it again.
         this.logFailure(candidate, correlationId, 'RECOVER', recoveryError);
         return undefined;
@@ -227,6 +244,28 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
       this.metrics.increment('transient_failures_total', { reason: error.reason });
       throw error;
     }
+  }
+
+  /**
+   * False for a failure that is not transient. A transient failure of the candidate is counted and
+   * logged, and true leaves the candidate due for the next pass; any other one is rethrown.
+   */
+  private isTransient(
+    candidate: WagerTransaction,
+    correlationId: string,
+    step: Step,
+    error: unknown,
+  ): boolean {
+    if (!(error instanceof TransientFailureError) || !CANDIDATE_FAILURES.has(error.reason)) {
+      this.throwIfTransient(error);
+      return false;
+    }
+    this.metrics.increment('transient_failures_total', { reason: error.reason });
+    this.logger.warn(
+      { ...this.identity(candidate, correlationId), step, ...safeErrorFields(error) },
+      'pending reference resolution deferred',
+    );
+    return true;
   }
 
   /** One log line and the metrics of a committed resolution. No playerId, amount or balance. */
