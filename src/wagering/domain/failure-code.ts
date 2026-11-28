@@ -24,8 +24,10 @@ export enum FailureCode {
    */
   BalanceLimitExceeded = 'BALANCE_LIMIT_EXCEEDED',
   /**
-   * Within the reference retry limit, the referenced transaction either never arrived or never
-   * reached a final status (it was itself still waiting for its own reference).
+   * At the reference retry limit, the referenced transaction never arrived: nothing is stored under
+   * that reference. A referenced transaction that is stored but still waiting for its own reference
+   * is waited for past the limit instead, so the transaction that references it never gets this
+   * code.
    * Provider: send the missing referenced transaction, then submit a new transaction.
    */
   ReferenceNotFound = 'REFERENCE_NOT_FOUND',
