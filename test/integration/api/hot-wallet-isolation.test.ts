@@ -31,6 +31,12 @@ import {
 // at once; the other requests on that wallet wait in line in the process, without a connection,
 // and the other wallets keep the rest of the pool. The test holds the hot wallet's row from a
 // session of its own and reads PostgreSQL's view of who waits for it; nothing sleeps.
+//
+// Each describe runs its own application on a database of its own. In the first, the line waits
+// as long as the test itself: the requests in line joined it when the lock was taken, and on a
+// slow machine the hold and the drain behind it, two runs at a time, need not fit in a deadline.
+// The second keeps the line's production deadline (the runner's default lock timeout, 5 s), the
+// behavior it proves.
 
 const POOL = 10;
 /** A fifth of the pool. */
@@ -39,17 +45,24 @@ const HOT_REQUESTS = 40;
 const COLD_WALLETS = 4;
 const COLD_BETS_PER_WALLET = 3;
 /**
- * The runs holding a slot wait this long for the row lock, longer than the line's own deadline
- * (the production lock_timeout, 5 s): a request that times out within the test timed out in line.
+ * The runs holding a slot wait this long for the row lock, longer than the line's production
+ * deadline (5 s): in the second describe, a request that times out within the test timed out in
+ * line.
  */
 const LOCK_TIMEOUT_MS = 20_000;
 const TIMEOUT_MS = 60_000;
 const CONTENTIONS = 'wallet_lock_contentions_total';
 
-let ctx: ApiContext;
-let observer: MikroORM;
+interface World {
+  ctx: ApiContext;
+  observer: MikroORM;
+}
 
-beforeAll(async () => {
+/**
+ * The application on a pool of POOL connections and a database of its own, and an observer
+ * session on that database. Without `walletWaitTimeoutMs` the line keeps the production deadline.
+ */
+async function startWorld(walletWaitTimeoutMs?: number): Promise<World> {
   const db = await createTestDatabase();
   const logs = new LogCapture();
   const app = await startApp(
@@ -61,9 +74,10 @@ beforeAll(async () => {
         statementTimeoutMs: 30_000,
         idleInTransactionTimeoutMs: 60_000,
       },
+      ...(walletWaitTimeoutMs === undefined ? {} : { walletWaitTimeoutMs }),
     },
   );
-  ctx = {
+  const ctx: ApiContext = {
     db,
     app,
     api: new ApiClient(app.baseUrl),
@@ -78,30 +92,44 @@ beforeAll(async () => {
       }
     },
   };
-  observer = await createObserver(ctx.db);
-});
+  try {
+    return { ctx, observer: await createObserver(db) };
+  } catch (error) {
+    await ctx.close();
+    throw error;
+  }
+}
 
-afterAll(async () => {
-  await observer?.close(true);
-  await ctx?.close();
-});
-
-/** Sessions of this database waiting for a lock right now: only the application's ever do. */
-async function lockWaitersNow(): Promise<number> {
+/**
+ * Sessions waiting right now for the lock `holder` holds, blocked by it directly or queued behind
+ * another such session (pg_blocking_pids): the runs at the hot wallet's row, the only lock the
+ * holder took. Other lock waits are left out: the cold runs write the same tables at once and may
+ * wait a moment for one another to extend one (wait_event 'extend'), which is not a wait for the
+ * hot wallet. MATERIALIZED reads each session's blockers once for both steps of the walk.
+ */
+async function lockWaitersBehind(observer: MikroORM, holder: number): Promise<number> {
   const [row] = await observer.em.fork().execute<{ waiting: number }[]>(
-    `SELECT count(*)::integer AS waiting FROM pg_stat_activity
-      WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+    `WITH RECURSIVE waiting AS MATERIALIZED (
+       SELECT pid, pg_blocking_pids(pid) AS blockers FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'
+     ), behind (pid) AS (
+       SELECT pid FROM waiting WHERE ?::integer = ANY(blockers)
+       UNION
+       SELECT waiting.pid FROM waiting JOIN behind ON behind.pid = ANY(waiting.blockers)
+     )
+     SELECT count(*)::integer AS waiting FROM behind`,
+    [holder],
   );
   return row?.waiting ?? -1;
 }
 
-/** Reads lockWaitersNow() back to back until stopped, and keeps the most it saw. */
-function sampleLockWaiters(): { stop(): Promise<number> } {
+/** Reads lockWaitersBehind() back to back until stopped, and keeps the most it saw. */
+function sampleLockWaiters(observer: MikroORM, holder: number): { stop(): Promise<number> } {
   let stopped = false;
   let most = 0;
   const sampling = (async () => {
     while (!stopped) {
-      most = Math.max(most, await lockWaitersNow());
+      most = Math.max(most, await lockWaitersBehind(observer, holder));
     }
   })();
   return {
@@ -114,7 +142,10 @@ function sampleLockWaiters(): { stop(): Promise<number> } {
 }
 
 /** Submits every request at once and tracks how many have answered. */
-function submitAll(submissions: readonly Submission[]): {
+function submitAll(
+  ctx: ApiContext,
+  submissions: readonly Submission[],
+): {
   responses: Promise<ApiResponse[]>;
   answered(): number;
 } {
@@ -129,11 +160,24 @@ function submitAll(submissions: readonly Submission[]): {
   return { responses, answered: () => answered };
 }
 
-function waitsForTheWallet(): { count: number; sum: number } {
+function waitsForTheWallet(ctx: ApiContext): { count: number; sum: number } {
   return ctx.app.metrics.snapshot().histograms.wallet_lock_wait_seconds ?? { count: 0, sum: 0 };
 }
 
 describe('one wallet whose requests outnumber its slots', () => {
+  let ctx: ApiContext;
+  let observer: MikroORM;
+
+  beforeAll(async () => {
+    // The line outwaits the test: let go, the 40 runs apply two at a time however long that takes.
+    ({ ctx, observer } = await startWorld(TIMEOUT_MS));
+  });
+
+  afterAll(async () => {
+    await observer?.close(true);
+    await ctx?.close();
+  });
+
   it(
     'leaves the pool to the other wallets while 40 requests wait for it, and applies all 40 once its lock is let go',
     async () => {
@@ -149,8 +193,9 @@ describe('one wallet whose requests outnumber its slots', () => {
       const contentionsBefore = counter(ctx, CONTENTIONS);
 
       const holder = await holdWalletLocks(ctx.db.orm, [hot.id]);
-      const sampler = sampleLockWaiters();
+      const sampler = sampleLockWaiters(observer, holder.pid);
       const hotRequests = submitAll(
+        ctx,
         Array.from({ length: HOT_REQUESTS }, () => bet(ctx, hot, '1.00')),
       );
       let coldResponses: ApiResponse[];
@@ -172,8 +217,8 @@ describe('one wallet whose requests outnumber its slots', () => {
           { timeoutMs: 20_000, intervalMs: 5 },
         );
 
-        // One client per cold wallet, all at once: none of them waits for another's lock, so every
-        // lock waiter the sampler sees waits for the hot wallet.
+        // One client per cold wallet, all at once: none of them waits for a wallet lock, so the
+        // sessions behind the holder stay the SLOTS runs at the hot wallet's row.
         const perWallet = await Promise.all(
           colds.map(async (cold) => {
             const answered: ApiResponse[] = [];
@@ -240,6 +285,20 @@ describe('one wallet whose requests outnumber its slots', () => {
     },
     TIMEOUT_MS,
   );
+});
+
+describe("one wallet whose requests outnumber its slots, with the line's production deadline", () => {
+  let ctx: ApiContext;
+  let observer: MikroORM;
+
+  beforeAll(async () => {
+    ({ ctx, observer } = await startWorld());
+  });
+
+  afterAll(async () => {
+    await observer?.close(true);
+    await ctx?.close();
+  });
 
   it(
     'answers 503 with Retry-After to the requests still in line when the lock outlives the wait, and applies each once when resent',
@@ -251,15 +310,17 @@ describe('one wallet whose requests outnumber its slots', () => {
       const lockTimeoutsBefore = counter(ctx, 'transient_failures_total', {
         reason: 'LOCK_TIMEOUT',
       });
-      const waitsBefore = waitsForTheWallet();
+      const waitsBefore = waitsForTheWallet(ctx);
 
       const holder = await holdWalletLocks(ctx.db.orm, [wallet.id]);
-      const requests = submitAll(submissions);
+      const requests = submitAll(ctx, submissions);
       let joinedLine: number;
       try {
         await waitForLockWaiters(observer, holder.pid, { waiting: SLOTS, blockedByHolder: 1 });
-        // The requests in line give up after the production lock_timeout; the SLOTS runs at the
-        // row lock still wait, for LOCK_TIMEOUT_MS.
+        // The requests in line give up after the production deadline; the SLOTS runs at the row
+        // lock still wait, for LOCK_TIMEOUT_MS. The lock is let go as soon as the line answered,
+        // and the poll gives up before LOCK_TIMEOUT_MS, so a slow line fails here, not as a run at
+        // the row timing out too.
         await pollUntil(
           'the requests in line answered',
           async () => (requests.answered() === submissions.length - SLOTS ? true : undefined),
@@ -286,7 +347,7 @@ describe('one wallet whose requests outnumber its slots', () => {
         counter(ctx, 'transient_failures_total', { reason: 'LOCK_TIMEOUT' }) - lockTimeoutsBefore,
       ).toBe(failed.length);
       // Each wait in line was observed with the other waits for the wallet, at its deadline.
-      expect(waitsForTheWallet().sum - waitsBefore.sum).toBeGreaterThan(failed.length * 4.5);
+      expect(waitsForTheWallet(ctx).sum - waitsBefore.sum).toBeGreaterThan(failed.length * 4.5);
       const lines = ctx.logs
         .withMessage('request failed with a server error')
         .filter((record) => record.reason === 'LOCK_TIMEOUT');
@@ -295,7 +356,13 @@ describe('one wallet whose requests outnumber its slots', () => {
         expect(line).toMatchObject({ errorName: 'TransientFailureError', code: '55P03' });
       }
 
-      const resent = await Promise.all(failed.map((submission) => submit(ctx, submission)));
+      // One at a time: each finds a slot free, so the line's deadline, proven above, plays no part
+      // in the resend however long each run takes.
+      const resent: ApiResponse[] = [];
+      for (const submission of failed) {
+        resent.push(await submit(ctx, submission));
+      }
+      // All at once: a decided request answers before the line (or in a free slot), never in it.
       const again = await Promise.all(failed.map((submission) => submit(ctx, submission)));
 
       expect(resent.map((response) => [response.status, response.body.idempotentReplay])).toEqual(
