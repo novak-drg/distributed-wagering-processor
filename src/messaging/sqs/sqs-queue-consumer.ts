@@ -35,15 +35,29 @@ import { errorTypeOf, TRACE_CONTEXT_ATTRIBUTE_NAMES, traceContextOf } from './sq
 /** Looked up on every use, so a registration made after this module loaded is the one used. */
 const tracer = (): Tracer => trace.getTracer('wagering.sqs');
 
+/**
+ * A dependency every message needs, such as the database. A retry for one of its reasons says it
+ * is down for every message, not that this message failed.
+ */
+export interface QueueDependency {
+  /** Whether a RETRY with this reason means the dependency is down. */
+  readonly isDown: (reason: string) => boolean;
+  /** Resolves when the dependency answers; rejects while it is down. */
+  readonly probe: () => Promise<unknown>;
+}
+
 export interface SqsQueueConsumerOptions {
   readonly queueName: string;
   readonly deadLetterQueueName: string;
   /** Receives after which a message that still asks for a retry goes to the dead-letter queue. */
   readonly maxReceiveCount: number;
   readonly waitTimeSeconds: number;
-  readonly maxMessages: number;
+  /** Receive loops; each takes one message per receive and handles it before the next. */
+  readonly receivers: number;
   readonly drainTimeoutMs: number;
   readonly maxFailureDelayMs: number;
+  /** While it is down, no loop receives; without one, every retry counts as the message's own. */
+  readonly dependency?: QueueDependency;
 }
 
 /** Worker name in the log lines. */
@@ -73,8 +87,13 @@ export function retryVisibilitySeconds(receiveCount: number): number {
 
 type QueueOperation = 'DeleteMessage' | 'ChangeMessageVisibility' | 'SendMessage';
 
-/** What the group does after one message. */
-type Next = 'CONTINUE' | 'STOP_GROUP';
+/** Receiving held while the dependency is down. */
+interface Outage {
+  readonly resumed: Promise<void>;
+  readonly resume: () => void;
+  /** Whether a loop already started probing the dependency. */
+  probing: boolean;
+}
 
 interface Received {
   readonly message: QueueMessage;
@@ -172,22 +191,30 @@ function assertInteger(value: number, min: number, max: number, name: string): v
  * Receives from one queue, hands each message to the handler inside its correlation context and
  * applies the disposition: delete, visibility backoff, or dead-letter queue then delete.
  *
- * The groups of a batch run in parallel and the messages of a group in order; the next receive
- * waits for the whole batch. After a RETRY, or a dead letter that could not be sent (which backs
- * off like a retry), the rest of the group is released (visibility 0) so the group comes back in
- * its original order.
+ * `receivers` loops run side by side, each receiving one message and handling it before its next
+ * receive. A FIFO queue hands out no other message of a group while one is in flight or backing
+ * off, so each group stays in order across the loops, the message behind a retry is not received
+ * until the retry is done, and the receive count of a message counts its own handlings (plus the
+ * releases of a stop and the deliveries a crash left). A message that waits holds its loop only.
+ *
+ * A retry for a reason the dependency calls down holds every receive until a probe of the
+ * dependency answers, so an outage does not use up the attempts of the messages still queued.
  */
 export class SqsQueueConsumer {
-  /** The running loop, until it has really ended. */
+  /** The running loops, until they have really ended. */
   private running: Promise<void> | undefined;
   private stopping = false;
   /** The stop in progress, shared by every caller of stop(). */
   private stopped: Promise<void> | undefined;
-  /** Ends the current failure pause early. */
-  private wake: (() => void) | undefined;
+  /** End the pauses in progress early. */
+  private readonly wakers = new Set<() => void>();
+  /** Set while the dependency is down and no loop receives. */
+  private outage: Outage | undefined;
   /** Aborts every delete, visibility change and send still running when stop() runs out of time. */
   private calls = new AbortController();
   private readonly handling = new Set<Handling>();
+  /** The receives in progress, which a release during stop() waits for. */
+  private readonly receiving = new Set<Promise<unknown>>();
   /** Messages given back without being handled once stop() was called. */
   private released = 0;
   /** Messages still being handled at the drain deadline. */
@@ -201,7 +228,7 @@ export class SqsQueueConsumer {
     private readonly logger: ApplicationLogger,
     private readonly options: SqsQueueConsumerOptions,
   ) {
-    assertInteger(options.maxMessages, 1, 10, 'maxMessages');
+    assertInteger(options.receivers, 1, 10, 'receivers');
     assertInteger(options.waitTimeSeconds, 0, 20, 'waitTimeSeconds');
     assertInteger(options.maxReceiveCount, 1, Number.MAX_SAFE_INTEGER, 'maxReceiveCount');
     for (const value of [options.drainTimeoutMs, options.maxFailureDelayMs]) {
@@ -220,17 +247,18 @@ export class SqsQueueConsumer {
     this.calls = new AbortController();
     this.released = 0;
     this.unfinished = 0;
-    this.running = this.loop().finally(() => {
+    this.running = this.loops().finally(() => {
       this.running = undefined;
       this.stopped = undefined;
     });
   }
 
   /**
-   * Stops receiving, lets messages being handled finish until drainTimeoutMs, releases the rest.
-   * A receive in progress is not aborted: what it brings is released without being handled. The
-   * releases the drain timeout starts get a short grace; then every queue call still running is
-   * aborted, so a hanging SQS cannot hold stop() past drainTimeoutMs plus that grace.
+   * Stops every loop (and a hold on receiving), lets messages being handled finish until
+   * drainTimeoutMs, releases the rest. A receive in progress is not aborted: what it brings is
+   * released without being handled. The releases the drain timeout starts get a short grace; then
+   * every queue call still running is aborted, so a hanging SQS cannot hold stop() past
+   * drainTimeoutMs plus that grace.
    */
   stop(): Promise<void> {
     if (this.stopped !== undefined) {
@@ -241,13 +269,18 @@ export class SqsQueueConsumer {
       return Promise.resolve();
     }
     this.stopping = true;
-    this.wake?.();
+    for (const wake of this.wakers) {
+      wake();
+    }
+    const outage = this.outage;
+    this.outage = undefined;
+    outage?.resume();
     this.stopped = this.drain(running);
     return this.stopped;
   }
 
   private async drain(running: Promise<void>): Promise<void> {
-    // True only when the loop, releases included, ended before the drain timeout.
+    // True only when the loops, releases included, ended before the drain timeout.
     let finishedInTime = true;
     const deadline = setTimeout(() => {
       finishedInTime = false;
@@ -277,9 +310,17 @@ export class SqsQueueConsumer {
     );
   }
 
+  private async loops(): Promise<void> {
+    await Promise.all(Array.from({ length: this.options.receivers }, () => this.loop()));
+  }
+
   private async loop(): Promise<void> {
     let failures = 0;
     while (!this.stopping) {
+      if (this.outage !== undefined) {
+        await this.waitForDependency(this.outage);
+        continue;
+      }
       try {
         await this.pass();
         failures = 0;
@@ -303,40 +344,98 @@ export class SqsQueueConsumer {
     }
   }
 
-  /** One receive and its batch; what arrives once stop() was called is released unhandled. */
-  private async pass(): Promise<void> {
-    const batch = await this.receive();
-    if (this.stopping) {
-      await this.releaseUnhandled(batch);
-      return;
+  /**
+   * Started by the first loop that finds receiving held, from its own context: probes the
+   * dependency with backoff until it answers, then lets every loop receive again.
+   */
+  private async waitForDependency(outage: Outage): Promise<void> {
+    const { dependency } = this.options;
+    if (!outage.probing && dependency !== undefined) {
+      outage.probing = true;
+      void this.probeUntilUp(dependency, outage);
     }
-    const groups = new Map<string, Received[]>();
-    for (const received of batch) {
-      const group = groups.get(received.groupId);
-      if (group === undefined) {
-        groups.set(received.groupId, [received]);
-      } else {
-        group.push(received);
-      }
+    await outage.resumed;
+  }
+
+  private async probeUntilUp(dependency: QueueDependency, outage: Outage): Promise<void> {
+    const pausedAt = performance.now();
+    let failedProbes = 0;
+    while (this.outage === outage && !(await this.answers(dependency))) {
+      failedProbes += 1;
+      await this.pause(
+        Math.min(exponentialBackoffMs(failedProbes), this.options.maxFailureDelayMs),
+      );
     }
-    // Every group settles before the next receive, even when one of them failed.
-    const results = await Promise.allSettled(
-      [...groups.values()].map((group) => this.handleGroup(group)),
-    );
-    const failure = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    if (failure !== undefined) {
-      throw failure.reason;
+    // stop() clears the outage it ends.
+    if (this.outage === outage) {
+      this.outage = undefined;
+      this.logger.info(
+        {
+          worker: WORKER,
+          queue: this.options.queueName,
+          failedProbes,
+          pausedMs: performance.now() - pausedAt,
+        },
+        'queue receiving resumed',
+      );
+    }
+    outage.resume();
+  }
+
+  private async answers(dependency: QueueDependency): Promise<boolean> {
+    try {
+      await dependency.probe();
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  private async receive(): Promise<Received[]> {
+  /** Holds every receive after a retry whose reason says the dependency is down. */
+  private holdReceivingIfDown(disposition: Disposition): void {
+    const { dependency } = this.options;
+    if (
+      disposition.action !== 'RETRY' ||
+      dependency === undefined ||
+      !dependency.isDown(disposition.reason) ||
+      this.stopping ||
+      this.outage !== undefined
+    ) {
+      return;
+    }
+    let resume: () => void = () => {};
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    this.outage = { resumed, resume, probing: false };
+    this.logger.warn(
+      { worker: WORKER, queue: this.options.queueName, reason: disposition.reason },
+      'queue receiving paused',
+    );
+  }
+
+  /** One receive of one message; what arrives once stop() was called is released unhandled. */
+  private async pass(): Promise<void> {
+    const receiving = this.receive();
+    this.receiving.add(receiving);
+    const received = await receiving.finally(() => this.receiving.delete(receiving));
+    if (received === undefined) {
+      return;
+    }
+    if (this.stopping) {
+      this.released += 1;
+      await this.giveBack(received);
+      return;
+    }
+    await this.handleOne(received);
+  }
+
+  private async receive(): Promise<Received | undefined> {
     const queueUrl = await this.queues.urlOf(this.options.queueName);
     const { Messages } = await this.client.send(
       new ReceiveMessageCommand({
         QueueUrl: queueUrl,
-        MaxNumberOfMessages: this.options.maxMessages,
+        MaxNumberOfMessages: 1,
         WaitTimeSeconds: this.options.waitTimeSeconds,
         MessageSystemAttributeNames: ['ApproximateReceiveCount', 'MessageGroupId'],
         MessageAttributeNames: ['correlationId', ...TRACE_CONTEXT_ATTRIBUTE_NAMES],
@@ -347,27 +446,12 @@ export class SqsQueueConsumer {
         ),
       },
     );
-    return (Messages ?? []).flatMap((message) => {
-      const received = receivedFrom(message);
-      return received === undefined ? [] : [received];
-    });
-  }
-
-  private async handleGroup(group: readonly Received[]): Promise<void> {
-    for (const [index, received] of group.entries()) {
-      if (this.stopping) {
-        await this.releaseUnhandled(group.slice(index));
-        return;
-      }
-      if ((await this.handleOne(received)) === 'STOP_GROUP') {
-        await this.releaseUnhandled(group.slice(index + 1));
-        return;
-      }
-    }
+    const [message] = Messages ?? [];
+    return message === undefined ? undefined : receivedFrom(message);
   }
 
   /** Handles one message, unless the drain deadline gives it up first: then it is released. */
-  private async handleOne(received: Received): Promise<Next> {
+  private async handleOne(received: Received): Promise<void> {
     let giveUp: () => void = () => {};
     const givenUp = new Promise<'GIVEN_UP'>((resolve) => {
       giveUp = () => resolve('GIVEN_UP');
@@ -384,17 +468,13 @@ export class SqsQueueConsumer {
     this.handling.add(handling);
     try {
       const work = this.process(handling);
-      const first = await Promise.race([work, handling.givenUp]);
-      if (first !== 'GIVEN_UP') {
-        return first;
+      if ((await Promise.race([work, handling.givenUp])) !== 'GIVEN_UP') {
+        return;
       }
       // The handler goes on in the background; its disposition is not applied.
       work.catch(() => {});
       this.unfinished += 1;
-      await runWithCorrelationId(received.message.correlationId, () =>
-        this.changeVisibility(received, 0),
-      );
-      return 'STOP_GROUP';
+      await this.giveBack(received);
     } finally {
       this.handling.delete(handling);
     }
@@ -404,7 +484,7 @@ export class SqsQueueConsumer {
    * Handles one message inside a CONSUMER span that continues the producer's trace, or starts one
    * when the message carries no valid context.
    */
-  private process(handling: Handling): Promise<Next> {
+  private process(handling: Handling): Promise<void> {
     const { message, traceContext } = handling.received;
     return tracer().startActiveSpan(
       `process ${this.options.queueName}`,
@@ -433,18 +513,20 @@ export class SqsQueueConsumer {
     );
   }
 
-  private processInSpan(handling: Handling, span: Span): Promise<Next> {
+  private processInSpan(handling: Handling, span: Span): Promise<void> {
     const { message } = handling.received;
     return runWithCorrelationId(message.correlationId, async () => {
       const startedAt = performance.now();
-      const decided = this.withinLimit(await this.decide(message), message.receiveCount);
+      const answered = await this.decide(message);
+      this.holdReceivingIfDown(answered);
+      const decided = this.withinLimit(answered, message.receiveCount);
       recordDisposition(span, decided);
       if (handling.abandoned) {
-        return 'STOP_GROUP';
+        return;
       }
       const settled = await this.apply(handling, decided);
       if (handling.abandoned) {
-        return 'STOP_GROUP';
+        return;
       }
       // A dead letter that could not be sent stayed on the queue with a backoff: a retry.
       const disposition = settled ? decided : deadLetterSendFailed(decided);
@@ -456,7 +538,6 @@ export class SqsQueueConsumer {
         disposition: disposition.action,
       });
       this.logHandled(message, disposition, durationMs);
-      return disposition.action === 'RETRY' ? 'STOP_GROUP' : 'CONTINUE';
     });
   }
 
@@ -591,17 +672,15 @@ export class SqsQueueConsumer {
     }
   }
 
-  /** Gives messages back at once (visibility 0), each in its own correlation context. */
-  private async releaseUnhandled(messages: readonly Received[]): Promise<void> {
-    if (this.stopping) {
-      this.released += messages.length;
-    }
-    await Promise.all(
-      messages.map((received) =>
-        runWithCorrelationId(received.message.correlationId, () =>
-          this.changeVisibility(received, 0),
-        ),
-      ),
+  /**
+   * Gives a message back during stop() (visibility 0), in its correlation context. The receives
+   * still in progress end first: another loop would receive the message again, and every such
+   * receive counts against its limit.
+   */
+  private async giveBack(received: Received): Promise<void> {
+    await Promise.allSettled([...this.receiving]);
+    await runWithCorrelationId(received.message.correlationId, () =>
+      this.changeVisibility(received, 0),
     );
   }
 
@@ -644,17 +723,17 @@ export class SqsQueueConsumer {
 
   /** Waits `ms`, or until stop(). A zero pause still yields, so I/O and timers get a turn. */
   private pause(ms: number): Promise<void> {
-    if (ms === 0) {
+    if (ms === 0 || this.stopping) {
       return new Promise((resolve) => setImmediate(resolve));
     }
     return new Promise((resolve) => {
       const done = (): void => {
         clearTimeout(timer);
-        this.wake = undefined;
+        this.wakers.delete(done);
         resolve();
       };
       const timer = setTimeout(done, ms);
-      this.wake = done;
+      this.wakers.add(done);
     });
   }
 }

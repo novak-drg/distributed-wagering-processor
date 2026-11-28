@@ -21,8 +21,9 @@ import {
 
 // Section 10: on SIGTERM the consumer finishes the messages in progress or gives their visibility
 // back. Here stop() is called while the first message of a group waits for a wallet lock the test
-// holds: the drain timeout passes, the three messages are released, and once the lock is free
-// another consumer applies each of them exactly once.
+// holds: the drain timeout passes and that message is released (the two behind it were never
+// received: the group waits for it), and once the lock is free another consumer applies each of
+// them exactly once.
 
 setDefaultTimeout(60_000);
 
@@ -74,7 +75,7 @@ describe('stopping the consumer', () => {
           worker: 'queue-consumer',
           queue: queues.names.queue,
           finishedInTime: false,
-          released: 2,
+          released: 0,
           unfinished: 1,
         },
       ]);
@@ -122,6 +123,14 @@ describe('stopping the consumer', () => {
       expect(
         harness.logger.withMessage('queue message handled').map((line) => line.fields.reason),
       ).toEqual(['DUPLICATE_DELIVERY', 'PROCESSED', 'PROCESSED']);
+      // The first message was received once by the stopped consumer and given back once: the
+      // other loops still polling never received it. The two behind it are handled on their first
+      // receive.
+      expect(
+        harness.logger
+          .withMessage('queue message handled')
+          .map((line) => [line.fields.messageId, line.fields.receiveCount]),
+      ).toEqual(messages.map((message, index) => [message.messageId, index === 0 ? 2 : 1]));
       expect(await queues.counts('dlq')).toEqual({ visible: 0, notVisible: 0 });
       await expectInvariant(db, harness, wallet.id);
     } finally {

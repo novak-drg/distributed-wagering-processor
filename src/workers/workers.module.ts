@@ -31,6 +31,7 @@ import {
 } from '../wagering/application/retry-pending-references.contract.ts';
 import { WagerTransactionMessageHandler } from '../wagering/messaging/wager-transaction-message.handler.ts';
 import { WageringModule } from '../wagering/wagering.module.ts';
+import { databaseDependency } from './database-dependency.ts';
 import {
   DEFAULT_WORKERS_OPTIONS,
   WORKERS_OPTIONS,
@@ -105,6 +106,7 @@ export class WorkersOptionsModule {}
         SQS_CLIENT,
         QueueUrls,
         APPLY_WAGER_TRANSACTION,
+        TRANSACTION_RUNNER,
         METRICS,
         APPLICATION_LOGGER,
         APP_CONFIG,
@@ -114,6 +116,7 @@ export class WorkersOptionsModule {}
         client: SQSClient,
         queueUrls: QueueUrls,
         apply: ApplyWagerTransaction,
+        runner: TransactionRunner,
         metrics: Metrics,
         logger: ApplicationLogger,
         config: AppConfig,
@@ -131,9 +134,10 @@ export class WorkersOptionsModule {}
             // The redrive policy of the queue sits at twice this limit (redriveMaxReceiveCount).
             maxReceiveCount: config.sqs.maxReceiveCount,
             waitTimeSeconds: options.consumer.waitTimeSeconds,
-            maxMessages: options.consumer.maxMessages,
+            receivers: options.consumer.receivers,
             drainTimeoutMs: options.consumer.drainTimeoutMs,
             maxFailureDelayMs: options.maxFailureDelayMs,
+            dependency: databaseDependency(runner),
           },
         ),
     },

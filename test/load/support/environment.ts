@@ -49,7 +49,7 @@ export interface EnvironmentRecord {
     readonly poolAcquireTimeoutMs: number;
     readonly transactionRunner: TransactionRunnerOptions;
     readonly outboxPublisher: { readonly batchSize: number; readonly idleDelayMs: number };
-    readonly consumer: { readonly maxMessages: number; readonly waitTimeSeconds: number };
+    readonly consumer: { readonly receivers: number; readonly waitTimeSeconds: number };
     readonly instanceLogLevel: string;
     readonly sqsMaxReceiveCount: number;
   };
@@ -192,7 +192,7 @@ export async function collectEnvironment(
         batchSize: outboxPublisher.batchSize,
         idleDelayMs: outboxPublisher.idleDelayMs,
       },
-      consumer: { maxMessages: consumer.maxMessages, waitTimeSeconds: consumer.waitTimeSeconds },
+      consumer: { receivers: consumer.receivers, waitTimeSeconds: consumer.waitTimeSeconds },
       instanceLogLevel: options.logLevel,
       sqsMaxReceiveCount: options.sqsMaxReceiveCount,
     },

@@ -26,10 +26,11 @@ const SQS_REDRIVE_MAX_RECEIVE_COUNT = 1000;
 /**
  * maxReceiveCount of the wager queue's RedrivePolicy, from the consumer's own limit. The consumer
  * dead-letters with a reason at its limit; the broker's redrive is only the net for a message that
- * brings the process down, so it sits above the receives a message gathers before its evaluation.
+ * brings the process down, so it sits above the consumer's limit and never moves a message the
+ * consumer would still evaluate.
  */
 export function redriveMaxReceiveCount(consumerLimit: number): number {
-  // Twice: each retry in a FIFO group releases, and so receives again, the messages behind it.
+  // Twice: receives that are not evaluations count too, such as the releases of a stop.
   return Math.min(2 * consumerLimit, SQS_REDRIVE_MAX_RECEIVE_COUNT);
 }
 

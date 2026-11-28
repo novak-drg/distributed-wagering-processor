@@ -23,7 +23,7 @@ import {
 // A message that must go to the dead-letter queue while the dead-letter send keeps failing: the
 // consumer reaches SQS through a proxy that fails every SendMessage. The message backs off as a
 // retry instead of coming back at once, the message behind it in its group waits without being
-// evaluated, and once the send works again the first goes to the DLQ with its reason and the
+// received, and once the send works again the first goes to the DLQ with its reason and the
 // second is applied. Progress is followed through the proxy, the logs and the queues.
 
 setDefaultTimeout(60_000);
@@ -106,7 +106,7 @@ describe('a dead letter that cannot be sent', () => {
           .map((handling) => handling.receiveCount)
           .slice(0, 2),
       ).toEqual([1, 2]);
-      // The message behind it was released untouched each time, never evaluated.
+      // The message behind it was never handed out while the first was in flight or backing off.
       expect(handlingsOf(healthyId)).toEqual([]);
       expect(await transactionsOf(db, wallet.id)).toEqual([]);
       const failures = harness.logger.withMessage('queue call failed');

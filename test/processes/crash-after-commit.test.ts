@@ -171,9 +171,13 @@ function messageIdOf(held: HeldCall): unknown {
   return body === undefined ? undefined : (JSON.parse(body) as { messageId?: unknown }).messageId;
 }
 
-/** Receives of this proxy's instance that the broker has not answered yet. */
-function receivesOpen(proxy: SqsProxy): number {
-  return proxy.waitingOnBroker().filter((call) => call.action === 'ReceiveMessage').length;
+/**
+ * The held message came back on its second receive, or its third: the other loops of the killed
+ * instance may still be in a long poll at the broker, and one of them may take it once more before
+ * it reaches a live instance.
+ */
+function expectRedelivered(record: LogRecord): void {
+  expect([2, 3]).toContain(Number(record.receiveCount));
 }
 
 function handledLines(instance: Instance, messageId: string): LogRecord[] {
@@ -223,7 +227,7 @@ function handledElsewhere(
   );
 }
 
-/** One SendMessageBatch for all of them, each in a group of its own, so one receive can take several. */
+/** One SendMessageBatch, each message in a group of its own, so several loops take them at once. */
 async function sendTogether(messages: readonly WagerMessage[], wallet: WalletRef): Promise<void> {
   const { Successful, Failed } = await env.queues.client.send(
     new SendMessageBatchCommand({
@@ -275,9 +279,6 @@ describe('a worker killed after the commit and before the ack', () => {
       expect(messageIdOf(taken.held)).toBe(message.messageId);
       // A delete goes out only once the use case committed: the message is applied, and stays so.
       await expectCommitted(message);
-      // Until the held delete answers, the holder's consumer does not receive again, so nothing of
-      // the queue can reach the dying process.
-      expect(receivesOpen(taken.held.proxy)).toBe(0);
       await killAtOnce(holder, taken);
 
       // The line of a message is written once its delete answered: never, for the dead process.
@@ -287,10 +288,10 @@ describe('a worker killed after the commit and before the ack', () => {
       expect(again.record).toMatchObject({
         brokerMessageId,
         messageId: message.messageId,
-        receiveCount: 2,
         disposition: 'ACK',
         reason: 'DUPLICATE_DELIVERY',
       });
+      expectRedelivered(again.record);
       await expectCommitted(message);
       const view = await env.api(again.instance.name).get(`/wallets/${wallet.id}`);
       expect({ status: view.status, balance: view.body.balance }).toEqual({
@@ -312,7 +313,7 @@ describe('a worker killed after the commit and before the ack', () => {
     }
   });
 
-  it('with ten messages in flight, applies each one once, whatever the dead instance left of its batch', async () => {
+  it('with ten messages in flight, applies each one once, whatever the dead instance left of those it held', async () => {
     const [first] = await startMissing();
     if (first === undefined) {
       throw new Error('no instance started');
@@ -332,19 +333,15 @@ describe('a worker killed after the commit and before the ack', () => {
         throw new Error('the held delete is not of one of the ten messages');
       }
       await expectCommitted(heldMessage);
-      expect(receivesOpen(taken.held.proxy)).toBe(0);
-      // The rest of the holder's batch may be applied and acked, applied and not acked, in the
+      // What the holder's other loops took may be applied and acked, applied and not acked, in the
       // middle of its transaction or waiting for the wallet lock: it dies in whatever state.
       await killAtOnce(holder, taken);
 
       expect(handledLines(holder, heldMessage.messageId)).toEqual([]);
       await env.waitForCallsOfDeadInstances();
       const again = await handledElsewhere(heldMessage.messageId, holder);
-      expect(again.record).toMatchObject({
-        receiveCount: 2,
-        disposition: 'ACK',
-        reason: 'DUPLICATE_DELIVERY',
-      });
+      expect(again.record).toMatchObject({ disposition: 'ACK', reason: 'DUPLICATE_DELIVERY' });
+      expectRedelivered(again.record);
       await expectFinalConsistency(env, {
         appliedMessageIds: messages.map((message) => message.messageId),
         transactions: messages.map((message) => ({

@@ -41,7 +41,7 @@ const environment: EnvironmentRecord = {
       idleInTransactionTimeoutMs: 30000,
     },
     outboxPublisher: { batchSize: 10, idleDelayMs: 500 },
-    consumer: { maxMessages: 10, waitTimeSeconds: 5 },
+    consumer: { receivers: 10, waitTimeSeconds: 5 },
     instanceLogLevel: 'info',
     sqsMaxReceiveCount: 10,
   },

@@ -332,7 +332,7 @@ function environmentSection(environment: EnvironmentRecord): string[] {
     ],
     [
       'Consumidor da fila',
-      `${config.consumer.maxMessages} mensagens por recebimento; espera longa de ${config.consumer.waitTimeSeconds} s`,
+      `${config.consumer.receivers} laços de recebimento, uma mensagem por recebimento; espera longa de ${config.consumer.waitTimeSeconds} s`,
     ],
     ['Nível de log das instâncias', config.instanceLogLevel],
     ['Tentativas de entrega antes da DLQ', String(config.sqsMaxReceiveCount)],

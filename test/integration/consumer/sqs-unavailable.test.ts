@@ -66,6 +66,8 @@ describe('a consumer whose SQS stops answering and comes back', () => {
       logger,
       {
         ...TEST_CONSUMER_OPTIONS,
+        // Each loop counts its own failures in a row: one loop, so the lines read as one count.
+        receivers: 1,
         queueName: queues.names.queue,
         deadLetterQueueName: queues.names.dlq,
         maxReceiveCount: Number(queues.env.SQS_MAX_RECEIVE_COUNT),
