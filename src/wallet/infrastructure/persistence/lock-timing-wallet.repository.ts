@@ -5,8 +5,10 @@ import type { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../domain/wallet-repository.ts';
 
 /**
- * A lockById that took this long was not answered at once: a SELECT ... FOR UPDATE by primary key
- * with no one holding the row answers in under 1 ms, so the rest waited for another transaction.
+ * A lockById that took this long was most likely not answered at once: a SELECT ... FOR UPDATE by
+ * primary key with no one holding the row usually answers in under 1 ms, so most of the rest waited
+ * for another transaction. Under load an unblocked call can pass it too, which makes the count a
+ * trend rather than an exact count of conflicts.
  * It is also an upper bound of the latency histograms (LATENCY_BUCKETS_SECONDS, 0.005 s), so the
  * count can be read against what wallet_lock_wait_seconds shows above that bucket.
  */
@@ -14,7 +16,7 @@ export const LOCK_WAIT_THRESHOLD_MS = 5;
 
 /**
  * The wallet repository, with the time of every lockById recorded in wallet_lock_wait_seconds and
- * the ones that waited for the row counted in wallet_lock_waits_total.
+ * the ones of 5 ms or more counted in wallet_lock_waits_total.
  */
 export class LockTimingWalletRepository implements WalletRepository {
   constructor(

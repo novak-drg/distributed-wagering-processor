@@ -80,7 +80,7 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     labels: [],
   },
   wallet_lock_waits_total: {
-    help: `Wallet row locks (SELECT ... FOR UPDATE) that took 5 ms or more to be answered, a failed one (a lock timeout) included: another transaction, in this or in another instance, held the row. ${PER_INSTANCE}`,
+    help: `Wallet row locks (SELECT ... FOR UPDATE) that took 5 ms or more to be answered, a failed one (a lock timeout) included: mostly a wait behind another transaction, in this or in another instance; under load a call nobody blocked can pass 5 ms too, so it is a trend, not an exact count of conflicts. ${PER_INSTANCE}`,
     labels: [],
   },
 };
