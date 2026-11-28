@@ -2,7 +2,13 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
 import { loadConfig } from './config/env.schema.ts';
-import { createLogger, flushLogs } from './observability/logging/logger.ts';
+import { installEscapedErrorHandlers } from './observability/logging/escaped-error.ts';
+import {
+  type AppLogger,
+  createLogger,
+  drainLogs,
+  flushLogs,
+} from './observability/logging/logger.ts';
 import { NestLogger } from './observability/logging/nest-logger.ts';
 import { logStartupFailure } from './observability/logging/startup-failure.ts';
 import { startTracing } from './observability/tracing/tracing.ts';
@@ -12,9 +18,22 @@ import { startTracing } from './observability/tracing/tracing.ts';
 // synchronously, as it exits; the last shutdown hook first waits for the write in flight.
 process.once('exit', flushLogs);
 
+let logger: AppLogger | undefined;
+
+// An error nothing caught leaves through the safe fields, not in the runtime's own format, which
+// may carry the text of a driver error. Before the logger exists (no valid configuration yet) the
+// line is the one of a failed start.
+installEscapedErrorHandlers(process, {
+  logger: () => logger,
+  fallback: logStartupFailure,
+  flush: flushLogs,
+  drain: drainLogs,
+  exit: (code) => process.exit(code),
+});
+
 async function bootstrap(): Promise<void> {
   const config = loadConfig(process.env);
-  const logger = createLogger(config);
+  logger = createLogger(config);
   await startTracing(config, logger);
 
   const app = await NestFactory.create(AppModule.forRoot(config), {
