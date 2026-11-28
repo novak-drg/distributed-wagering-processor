@@ -126,7 +126,7 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     this.settlement = new WagerTransactionSettlement(transactions, ids);
   }
 
-  async runOnce(): Promise<RetryPendingReferencesReport> {
+  async runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport> {
     let due: WagerTransaction[];
     try {
       due = await this.runner.run(() =>
@@ -153,6 +153,10 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     let examined = 0;
     let recorded = 0;
     for (const candidate of due) {
+      // On shutdown: one candidate can wait up to lock_timeout, a whole batch far longer.
+      if (stopRequested?.aborted === true) {
+        break;
+      }
       if (heldWallets.has(candidate.walletId)) {
         continue;
       }
@@ -166,7 +170,7 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
         recorded += 1;
       }
     }
-    if (examined > 0 && recorded === 0) {
+    if (examined > 0 && recorded === 0 && stopRequested?.aborted !== true) {
       // Every candidate is still due and would be read again at once: the loop backs off instead.
       throw new PendingReferencesStalledError();
     }

@@ -16,9 +16,10 @@ export interface RetryPendingReferences {
    * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
    * failure of the database itself (not on a lock timeout, deadlock or serialization failure of one
    * transaction, which waits for the next pass), and PendingReferencesStalledError when not one of
-   * the due transactions could be recorded.
+   * the due transactions could be recorded. Once `stopRequested` is aborted, it evaluates no other
+   * candidate and returns what it did so far.
    */
-  runOnce(): Promise<RetryPendingReferencesReport>;
+  runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport>;
 }
 
 /**

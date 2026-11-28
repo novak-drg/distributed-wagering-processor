@@ -197,6 +197,34 @@ describe('PollingLoop', () => {
     ]);
   });
 
+  it('aborts the signal the pass in progress was given, and gives the next run of the loop a new one', async () => {
+    const release = deferred<PassResult>();
+    const signals: AbortSignal[] = [];
+    const loop = new PollingLoop(
+      (stopRequested) => {
+        signals.push(stopRequested);
+        return signals.length === 1 ? release.promise : Promise.resolve('IDLE');
+      },
+      options({ idleDelayMs: 0 }),
+      new CapturingLogger(),
+    );
+
+    loop.start();
+    await turns(1);
+    expect(signals[0]?.aborted).toBe(false);
+    const stopping = loop.stop(5_000);
+    expect(signals[0]?.aborted).toBe(true);
+    release.resolve('IDLE');
+    expect(await stopping).toBe(true);
+
+    loop.start();
+    for (let attempt = 0; attempt < 100 && signals.length === 1; attempt += 1) {
+      await turns(1);
+    }
+    expect(signals[1]?.aborted).toBe(false);
+    expect(await loop.stop(5_000)).toBe(true);
+  });
+
   it('answers false when the pass outlives the timeout, and can start again once it ended', async () => {
     const logger = new CapturingLogger();
     const release = deferred<PassResult>();

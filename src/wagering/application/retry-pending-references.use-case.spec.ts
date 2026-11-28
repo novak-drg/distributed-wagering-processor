@@ -479,6 +479,30 @@ describe('RetryPendingReferencesUseCase.runOnce', () => {
     });
   });
 
+  it('evaluates no other candidate once the stop is requested, and does not count as stalled', async () => {
+    const stop = new AbortController();
+    const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
+    // The stop arrives while the first candidate is in progress.
+    const { useCase, calls } = buildPass([lockTimeout], [], (id) => {
+      if (id === 'tx-1') {
+        stop.abort();
+      }
+      return true;
+    });
+
+    const report = await useCase.runOnce(stop.signal);
+
+    expect(report).toEqual({
+      examined: 1,
+      processed: 0,
+      rejected: 0,
+      rescheduled: 0,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(calls).toEqual(['claim:tx-1', 'lock:A']);
+  });
+
   it('throws PendingReferencesStalledError when every candidate it evaluated was put off', async () => {
     const lockTimeout = new TransientFailureError('LOCK_TIMEOUT', '55P03');
     const { useCase, calls } = buildPass([lockTimeout, lockTimeout]);

@@ -59,13 +59,15 @@ export function outboxPublisherPass(
 
 /**
  * A pass of the reference worker: BUSY when it examined a full batch. A pass that recorded none of
- * its due transactions throws instead, so it is never BUSY and the loop backs off.
+ * its due transactions throws instead, so it is never BUSY and the loop backs off. A stop of the
+ * loop reaches the pass, which then ends after the candidate in progress.
  */
 export function pendingReferencesPass(
   worker: RetryPendingReferences,
   batchSize: number,
-): () => Promise<PassResult> {
-  return async () => ((await worker.runOnce()).examined >= batchSize ? 'BUSY' : 'IDLE');
+): (stopRequested?: AbortSignal) => Promise<PassResult> {
+  return async (stopRequested) =>
+    (await worker.runOnce(stopRequested)).examined >= batchSize ? 'BUSY' : 'IDLE';
 }
 
 /** A polling loop as a worker whose stop waits at most `stopTimeoutMs` for the pass in progress. */

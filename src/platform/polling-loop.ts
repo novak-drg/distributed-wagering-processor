@@ -18,13 +18,15 @@ export class PollingLoop {
   /** The running loop, until it has really ended (a pass left running by stop() included). */
   private running: Promise<void> | undefined;
   private stopping = false;
+  /** Aborted by stop(), so the pass in progress can end between its steps. */
+  private stopRequest = new AbortController();
   /** The stop in progress, shared by every caller of stop() until the loop ends. */
   private stopped: Promise<boolean> | undefined;
   /** Ends the current pause early. */
   private wake: (() => void) | undefined;
 
   constructor(
-    private readonly pass: () => Promise<PassResult>,
+    private readonly pass: (stopRequested: AbortSignal) => Promise<PassResult>,
     private readonly options: PollingLoopOptions,
     private readonly logger: ApplicationLogger,
   ) {
@@ -41,6 +43,7 @@ export class PollingLoop {
       return;
     }
     this.stopping = false;
+    this.stopRequest = new AbortController();
     this.running = this.loop().finally(() => {
       this.running = undefined;
       this.stopped = undefined;
@@ -48,8 +51,8 @@ export class PollingLoop {
   }
 
   /**
-   * Starts no new pass and cuts a pause short. Resolves true when the pass in progress finished
-   * within timeoutMs, false when it was left running.
+   * Starts no new pass, cuts a pause short and aborts the signal the pass in progress was given.
+   * Resolves true when that pass finished within timeoutMs, false when it was left running.
    */
   stop(timeoutMs: number): Promise<boolean> {
     if (this.stopped !== undefined) {
@@ -60,6 +63,7 @@ export class PollingLoop {
       return Promise.resolve(true);
     }
     this.stopping = true;
+    this.stopRequest.abort();
     this.wake?.();
     this.stopped = this.waitForEnd(running, timeoutMs);
     return this.stopped;
@@ -70,7 +74,7 @@ export class PollingLoop {
     while (!this.stopping) {
       let delayMs: number;
       try {
-        const result = await this.pass();
+        const result = await this.pass(this.stopRequest.signal);
         failures = 0;
         delayMs = result === 'BUSY' ? 0 : this.options.idleDelayMs;
       } catch (error) {
