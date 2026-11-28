@@ -79,6 +79,10 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     help: `Requests that had to wait for their wallet: they waited in this instance's line for it, every slot of the wallet being taken. ${PER_INSTANCE}`,
     labels: [],
   },
+  wallet_lock_waits_total: {
+    help: `Wallet row locks (SELECT ... FOR UPDATE) that took 5 ms or more to be answered, a failed one (a lock timeout) included: another transaction, in this or in another instance, held the row. ${PER_INSTANCE}`,
+    labels: [],
+  },
 };
 
 export const HISTOGRAMS: Readonly<Record<HistogramName, HistogramDefinition>> = {

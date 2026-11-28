@@ -231,7 +231,7 @@ describe('HealthService failure log', () => {
 
     for (const line of lines()) {
       expect(Object.keys(line).sort()).toEqual(
-        ['dependency', 'errorName', 'level', 'msg', 'service', 'time'].sort(),
+        ['dependency', 'errorName', 'hostname', 'level', 'msg', 'pid', 'service', 'time'].sort(),
       );
     }
   });

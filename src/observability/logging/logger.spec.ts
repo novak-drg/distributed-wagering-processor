@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import fs from 'node:fs';
+import { hostname } from 'node:os';
 import { trace } from '@opentelemetry/api';
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';
 import pino from 'pino';
@@ -80,6 +81,24 @@ describe('createLogger', () => {
     handle = undefined;
   });
 
+  it('says in every line which instance wrote it: the service, the hostname and the pid', () => {
+    for (const tracing of [undefined, ON]) {
+      const { lines, logger } = capture(tracing);
+
+      logger.info('first');
+      logger.warn({ step: 2 }, 'second');
+
+      expect(lines).toHaveLength(2);
+      for (const line of lines) {
+        expect(line).toMatchObject({
+          service: 'test-service',
+          hostname: hostname(),
+          pid: process.pid,
+        });
+      }
+    }
+  });
+
   it('adds the trace and span ids of the active span when tracing is on', () => {
     const { lines, logger } = capture(ON);
 
@@ -92,6 +111,8 @@ describe('createLogger', () => {
         level: 'info',
         time: expect.any(String),
         service: 'test-service',
+        hostname: expect.any(String),
+        pid: expect.any(Number),
         correlationId: 'corr-1',
         traceId: ids.traceId,
         spanId: ids.spanId,
@@ -121,6 +142,8 @@ describe('createLogger', () => {
           level: 'info',
           time: expect.any(String),
           service: 'test-service',
+          hostname: expect.any(String),
+          pid: expect.any(Number),
           correlationId: 'corr-1',
           step: 1,
           msg: 'inside',

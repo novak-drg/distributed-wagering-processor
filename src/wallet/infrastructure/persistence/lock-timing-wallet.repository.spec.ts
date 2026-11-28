@@ -7,7 +7,10 @@ import { SystemLedgerEntry } from '../../domain/system-ledger-entry.ts';
 import { Wallet } from '../../domain/wallet.ts';
 import { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../domain/wallet-repository.ts';
-import { LockTimingWalletRepository } from './lock-timing-wallet.repository.ts';
+import {
+  LOCK_WAIT_THRESHOLD_MS,
+  LockTimingWalletRepository,
+} from './lock-timing-wallet.repository.ts';
 
 interface Observation {
   readonly name: HistogramName;
@@ -217,5 +220,60 @@ describe('LockTimingWalletRepository', () => {
     expect(metrics.observations).toHaveLength(1);
     expect(metrics.observations[0]?.name).toBe('wallet_lock_wait_seconds');
     expect(metrics.observations[0]?.value).toBeGreaterThanOrEqual(0);
+  });
+
+  describe('wallet_lock_waits_total', () => {
+    /** Runs lockById with the clock moved by `elapsedMs` between the call and the answer. */
+    async function lockTaking(elapsedMs: number, outcome: 'answer' | 'failure') {
+      const { inner, metrics, repository } = build();
+      const failure = new Error('canceling statement due to lock timeout');
+      let settle: () => void = () => {};
+      inner.lock = () =>
+        new Promise((resolve, reject) => {
+          settle = () => (outcome === 'answer' ? resolve(undefined) : reject(failure));
+        });
+      const now = spyOn(performance, 'now')
+        .mockReturnValueOnce(2_000)
+        .mockReturnValueOnce(2_000 + elapsedMs);
+      try {
+        const pending = repository.lockById(WALLET_ID);
+        expect(metrics.increments).toEqual([]);
+        settle();
+        await (outcome === 'answer' ? pending : expect(pending).rejects.toBe(failure));
+      } finally {
+        now.mockRestore();
+      }
+      return metrics;
+    }
+
+    it('keeps the threshold at 5 ms, an upper bound of the latency histograms', () => {
+      expect(LOCK_WAIT_THRESHOLD_MS).toBe(5);
+    });
+
+    it('does not count a lock answered below the threshold', async () => {
+      const metrics = await lockTaking(LOCK_WAIT_THRESHOLD_MS - 0.5, 'answer');
+
+      expect(metrics.increments).toEqual([]);
+      expect(metrics.observations).toHaveLength(1);
+    });
+
+    it('counts a lock answered at the threshold and above it, once each', async () => {
+      for (const elapsedMs of [LOCK_WAIT_THRESHOLD_MS, 60]) {
+        const metrics = await lockTaking(elapsedMs, 'answer');
+
+        expect(metrics.increments).toEqual(['wallet_lock_waits_total']);
+        expect(metrics.observations).toHaveLength(1);
+      }
+    });
+
+    it('counts a lock that failed after waiting, and not one that failed at once', async () => {
+      const waited = await lockTaking(5_000, 'failure');
+      expect(waited.increments).toEqual(['wallet_lock_waits_total']);
+      expect(waited.observations).toHaveLength(1);
+
+      const atOnce = await lockTaking(1, 'failure');
+      expect(atOnce.increments).toEqual([]);
+      expect(atOnce.observations).toHaveLength(1);
+    });
   });
 });

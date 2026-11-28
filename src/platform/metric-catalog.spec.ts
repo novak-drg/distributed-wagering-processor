@@ -16,7 +16,7 @@ const histograms = Object.entries(HISTOGRAMS);
 const definitions: [string, MetricDefinition][] = [...counters, ...histograms];
 
 describe('the metric catalog', () => {
-  it('has the thirteen counters and the four histograms the application records', () => {
+  it('has the fourteen counters and the four histograms the application records', () => {
     expect(counters.map(([name]) => name)).toEqual([
       'wager_transactions_total',
       'idempotency_conflicts_total',
@@ -31,6 +31,7 @@ describe('the metric catalog', () => {
       'pending_reference_retries_total',
       'pending_references_resolved_total',
       'wallet_lock_contentions_total',
+      'wallet_lock_waits_total',
     ]);
     expect(histograms.map(([name]) => name)).toEqual([
       'wager_transaction_processing_seconds',
@@ -84,6 +85,10 @@ describe('the metric catalog', () => {
     ];
 
     expect(new Set(written).size).toBe(written.length);
+  });
+
+  it('keeps 5 ms among the latency buckets, the limit from which a wallet lock counts as a wait', () => {
+    expect(LATENCY_BUCKETS_SECONDS.map(Number)).toContain(0.005);
   });
 
   it('spans 1 ms to 10 s for latencies and 10 ms to 5 min for the outbox lag', () => {

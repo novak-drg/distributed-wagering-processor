@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { isSpanContextValid, trace } from '@opentelemetry/api';
 import pino, { type DestinationStream, type Logger } from 'pino';
 import type { AppConfig } from '../../config/env.schema.ts';
@@ -84,7 +85,8 @@ export function createLogger(
   return pino(
     {
       level: config.logLevel,
-      base: { service: config.serviceName },
+      // hostname is the container id in a container, so a line says which instance wrote it.
+      base: { service: config.serviceName, hostname: hostname(), pid: process.pid },
       timestamp: pino.stdTimeFunctions.isoTime,
       formatters: {
         // Emit the level as a label ("info") instead of pino's numeric default (30).

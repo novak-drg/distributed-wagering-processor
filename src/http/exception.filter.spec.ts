@@ -488,6 +488,8 @@ describe('ApiExceptionFilter in a running application', () => {
         level: 'info',
         time: expect.any(String),
         service: 'probe',
+        hostname: expect.any(String),
+        pid: expect.any(Number),
         correlationId: body.correlationId,
         statusCode: status,
         code: body.code,

@@ -4,7 +4,18 @@ import type { Wallet } from '../../domain/wallet.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet-ledger-entry.ts';
 import type { WalletRepository } from '../../domain/wallet-repository.ts';
 
-/** The wallet repository, with the time of every lockById recorded in wallet_lock_wait_seconds. */
+/**
+ * A lockById that took this long was not answered at once: a SELECT ... FOR UPDATE by primary key
+ * with no one holding the row answers in under 1 ms, so the rest waited for another transaction.
+ * It is also an upper bound of the latency histograms (LATENCY_BUCKETS_SECONDS, 0.005 s), so the
+ * count can be read against what wallet_lock_wait_seconds shows above that bucket.
+ */
+export const LOCK_WAIT_THRESHOLD_MS = 5;
+
+/**
+ * The wallet repository, with the time of every lockById recorded in wallet_lock_wait_seconds and
+ * the ones that waited for the row counted in wallet_lock_waits_total.
+ */
 export class LockTimingWalletRepository implements WalletRepository {
   constructor(
     private readonly inner: WalletRepository,
@@ -23,13 +34,17 @@ export class LockTimingWalletRepository implements WalletRepository {
     return this.inner.findById(id);
   }
 
-  /** Observed also when the lock fails, so a lock timeout shows up near its 5 s. */
+  /** Measured also when the lock fails, so a lock timeout shows up near its 5 s. */
   async lockById(id: string): Promise<Wallet | undefined> {
     const startedAt = performance.now();
     try {
       return await this.inner.lockById(id);
     } finally {
-      this.metrics.observe('wallet_lock_wait_seconds', (performance.now() - startedAt) / 1000);
+      const elapsedMs = performance.now() - startedAt;
+      this.metrics.observe('wallet_lock_wait_seconds', elapsedMs / 1000);
+      if (elapsedMs >= LOCK_WAIT_THRESHOLD_MS) {
+        this.metrics.increment('wallet_lock_waits_total');
+      }
     }
   }
 
