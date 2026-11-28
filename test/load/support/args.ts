@@ -1,8 +1,14 @@
 import { parseArgs } from 'node:util';
 
-export type ScenarioName = 'distinct' | 'hot' | 'mixed' | 'queue';
+export type ScenarioName = 'distinct' | 'hot' | 'hot-cold' | 'mixed' | 'queue';
 
-export const SCENARIO_NAMES: readonly ScenarioName[] = ['distinct', 'hot', 'mixed', 'queue'];
+export const SCENARIO_NAMES: readonly ScenarioName[] = [
+  'distinct',
+  'hot',
+  'hot-cold',
+  'mixed',
+  'queue',
+];
 
 /** Concurrent requests one generator process keeps without churning connections. */
 export const MAX_CONCURRENCY = 64;
@@ -46,7 +52,8 @@ export const QUICK_OPTIONS = {
 } as const satisfies Partial<LoadOptions>;
 
 export const USAGE = `bun run test:load -- [options]
-  --scenarios distinct,hot,mixed,queue   scenarios to run (default: all four)
+  --scenarios distinct,hot,hot-cold,mixed,queue
+                                         scenarios to run (default: all five)
   --instances 1,3                        instance groups (default: 1,3; each 1 to 3)
   --concurrency <n>                      clients of every HTTP block (default: the plan's; 1 to 64)
   --duration <seconds>                   measured window of one repetition (default: 8)
@@ -239,7 +246,7 @@ export type PlanConcurrency = (
 /**
  * Every block of the run, in order: per instance group, per scenario, one block per number of
  * clients. With --concurrency, every HTTP block uses that number, so the plan's 1-client block
- * (there to measure a request without a queue) is left out.
+ * (there to measure a request without a queue) and the hot-cold baseline are left out.
  */
 export function planBlocks(options: LoadOptions, planConcurrency: PlanConcurrency): PlannedBlock[] {
   const blocks: PlannedBlock[] = [];

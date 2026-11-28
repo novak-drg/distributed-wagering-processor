@@ -50,6 +50,7 @@ const EMULATOR_BOUND = 'inclui o limite do emulador';
 const SCENARIO_LABELS: Readonly<Record<ScenarioName, string>> = {
   distinct: 'carteiras distintas (distinct)',
   hot: 'carteira quente (hot)',
+  'hot-cold': 'carteiras frias ao lado de uma quente (hot-cold)',
   mixed: 'mistura com replays, conflitos e reversão (mixed)',
   queue: 'entrada pela fila (queue)',
 };
@@ -143,6 +144,23 @@ function errorRateCell(rep: RepetitionReport): string {
   }
   return rep.latency?.count === 0 ? NO_SAMPLE : NOT_MEASURED;
 }
+
+/** Clients on the hot wallet of a hot-cold block; undefined for a block without them. */
+function hotClientsOf(block: BlockReport): number | undefined {
+  return block.repetitions.find((rep) => rep.hot !== undefined)?.hot?.concurrency;
+}
+
+/** Clients on cold wallets of a hot-cold block: all of them in the baseline. */
+const coldClientsOf = (block: BlockReport): number =>
+  (block.concurrency ?? 0) - (hotClientsOf(block) ?? 0);
+
+/** 503 answers over every repetition of a block; in hot-cold, to the cold wallets' clients. */
+const requests503 = (block: BlockReport): number =>
+  block.repetitions.reduce((sum, rep) => sum + (rep.byStatus['503'] ?? 0), 0);
+
+/** 503 answers to the hot wallet's clients over every repetition of a block. */
+const hot503 = (block: BlockReport): number =>
+  block.repetitions.reduce((sum, rep) => sum + (rep.hot?.byStatus['503'] ?? 0), 0);
 
 /** Whether the repetition's window had enough events for the emulator to bound their lag. */
 const emulatorBound = (rep: RepetitionReport): boolean =>
@@ -377,6 +395,12 @@ function methodology(report: LoadReport): string[] {
       '- **Taxa de erro:** pedidos iniciados na janela com status fora dos esperados do cenário ÷ pedidos iniciados na janela. Na carteira quente o 503 (falha transitória, que o provedor deve reenviar) conta na taxa de erro; em todos os blocos ele aparece também separado.',
     );
   }
+  const contended = report.blocks.find((block) => block.hot !== undefined);
+  if (contended !== undefined) {
+    lines.push(
+      `- **Hot-cold:** os primeiros ${coldClientsOf(contended)} clientes de um bloco usam carteiras só suas, como no \`distinct\` (nunca dois pedidos em voo na mesma carteira); os demais mandam todos os pedidos a uma só carteira, nas mesmas instâncias e na mesma janela (dois laços fechados que abrem e fecham juntos). Todo pedido é um \`BET 1.00\` novo. O bloco sem carteira quente, quando o plano o inclui, é a linha de base das frias: os mesmos clientes nas mesmas instâncias, logo antes. As frias e a quente aparecem separadas; no resumo, a linha "frias" de um bloco é a das carteiras frias e a linha "quente" a da carteira quente, e a taxa de erro de cada uma conta só os pedidos dela. As métricas do servidor (falhas transitórias por motivo, espera de trava, outbox) são por instância e somam as duas.`,
+    );
+  }
   if (options.scenarios.includes('mixed')) {
     lines.push(
       '- **Mixed:** a vazão é de operações por segundo (um reembolso disputado são dois pedidos HTTP e conta como uma operação); a tabela do bloco mostra também os pedidos HTTP por segundo. As respostas por status são uma por operação (num par disputado, a que não é 200).',
@@ -449,16 +473,41 @@ const generatorBusy = (block: BlockReport): boolean =>
   );
 
 function summarySection(report: LoadReport): string[] {
-  const rows = report.blocks.map((block, index) => {
+  const rows = report.blocks.flatMap((block, index) => {
     const empty = block.repetitions.length === 0 ? NOT_MEASURED : NO_SAMPLE;
     const single = block.repetitions.length === 1;
     const isQueue = block.scenario === 'queue';
-    const total503 = block.repetitions.reduce((sum, rep) => sum + (rep.byStatus['503'] ?? 0), 0);
-    return [
+    const total503 = requests503(block);
+    const { hot } = block;
+    const hotClients = hotClientsOf(block);
+    // The hot wallet's clients of the block, below its cold wallets' row, which keeps the
+    // numbers of the whole block.
+    const hotRow =
+      hot === undefined || hotClients === undefined
+        ? []
+        : [
+            [
+              String(index + 1),
+              `${block.scenario}: quente`,
+              String(block.instances),
+              String(hotClients),
+              repetitionsCell(block),
+              spreadCell(hot.throughput, 0, empty, single),
+              spreadCell(hot.p50, 2, empty, single),
+              spreadCell(hot.p95, 2, empty, single),
+              spreadCell(hot.p99, 2, empty, single),
+              spreadCell(scaled(hot.errorRate, 100), 2, empty, single),
+              String(hot503(block)),
+              ...Array.from({ length: 5 }, () => NOT_APPLICABLE),
+            ],
+          ];
+    const row = [
       String(index + 1),
-      block.scenario,
+      hot === undefined ? block.scenario : `${block.scenario}: frias`,
       String(block.instances),
-      block.concurrency === undefined ? NOT_APPLICABLE : String(block.concurrency),
+      block.concurrency === undefined
+        ? NOT_APPLICABLE
+        : String(hot === undefined ? block.concurrency : coldClientsOf(block)),
       repetitionsCell(block),
       spreadCell(block.throughput, 0, empty, single),
       spreadCell(block.p50, 2, empty, single),
@@ -477,7 +526,9 @@ function summarySection(report: LoadReport): string[] {
       ),
       block.failure !== undefined ? `${FAIL} falha` : checkMark(blockOk(block)),
     ];
+    return [row, ...hotRow];
   });
+  const contended = report.blocks.some((block) => block.hot !== undefined);
   const busy = report.blocks
     .map((block, index) => (generatorBusy(block) ? String(index + 1) : undefined))
     .filter((block): block is string => block !== undefined);
@@ -509,6 +560,12 @@ function summarySection(report: LoadReport): string[] {
     ),
     'Na fila, a vazão é de mensagens por segundo e não há latência de pedido nem 503: o tempo até aplicar fica na seção do bloco. As latências de blocos saturados incluem a fila dos clientes (laço fechado, seção 3).',
     '',
+    ...(contended
+      ? [
+          'No `hot-cold`, um bloco com carteira quente tem duas linhas: "frias" com os clientes das carteiras frias e "quente" com os da carteira quente, cada uma com os próprios pedidos e 503. `LOCK_TIMEOUT`, deadlocks, outbox e corretude são do bloco inteiro e ficam na linha "frias".',
+          '',
+        ]
+      : []),
     ...(busy.length === 0
       ? []
       : [
@@ -741,6 +798,152 @@ function conflictsTables(block: BlockReport, blocks: readonly BlockReport[]): st
           '',
         ]
       : []),
+    ...(block.hot !== undefined
+      ? [
+          'Neste bloco as falhas transitórias por motivo e a espera de trava somam as carteiras frias e a quente: as métricas são por instância, não por carteira. Uma carteira fria nunca tem dois pedidos em voo, então um 503 de uma fria não vem de espera pela trava dela: vem do pool (`POOL_EXHAUSTED`) ou do banco. A espera por uma conexão do pool não aparece em nenhuma métrica: está só na latência do cliente.',
+          '',
+        ]
+      : []),
+  ];
+}
+
+/** The hot-cold block without a hot wallet on as many instances: the cold wallets' baseline. */
+function coldBaselineOf(
+  block: BlockReport,
+  blocks: readonly BlockReport[],
+): { readonly index: number; readonly baseline: BlockReport } | undefined {
+  const index = blocks.findIndex(
+    (candidate) =>
+      candidate.scenario === 'hot-cold' &&
+      candidate.instances === block.instances &&
+      candidate.hot === undefined &&
+      candidate.repetitions.length > 0,
+  );
+  const baseline = blocks[index];
+  return baseline === undefined ? undefined : { index, baseline };
+}
+
+type RequestSpreads = Pick<BlockReport, 'throughput' | 'p50' | 'p95' | 'p99' | 'errorRate'>;
+
+/** Medians and ranges of a population of clients, for the hot-cold comparison. */
+function populationRow(
+  label: string,
+  blockNumber: number,
+  clients: number,
+  spreads: RequestSpreads,
+  count503: number,
+  single: boolean,
+): string[] {
+  return [
+    label,
+    String(blockNumber),
+    String(clients),
+    spreadCell(spreads.throughput, 0, NO_SAMPLE, single),
+    spreadCell(spreads.p50, 2, NO_SAMPLE, single),
+    spreadCell(spreads.p95, 2, NO_SAMPLE, single),
+    spreadCell(spreads.p99, 2, NO_SAMPLE, single),
+    spreadCell(scaled(spreads.errorRate, 100), 2, NO_SAMPLE, single),
+    String(count503),
+  ];
+}
+
+/**
+ * A hot-cold block with a hot wallet: its cold wallets next to their baseline and to the hot
+ * wallet, then the hot wallet's clients repetition by repetition.
+ */
+function hotColdTables(
+  block: BlockReport,
+  index: number,
+  blocks: readonly BlockReport[],
+): string[] {
+  const { hot } = block;
+  const hotClients = hotClientsOf(block);
+  if (hot === undefined || hotClients === undefined) {
+    return [];
+  }
+  const single = block.repetitions.length === 1;
+  const found = coldBaselineOf(block, blocks);
+  const rows = [
+    ...(found === undefined
+      ? []
+      : [
+          populationRow(
+            'frias, sem a carteira quente (linha de base)',
+            found.index + 1,
+            coldClientsOf(found.baseline),
+            found.baseline,
+            requests503(found.baseline),
+            found.baseline.repetitions.length === 1,
+          ),
+        ]),
+    populationRow(
+      'frias, com a carteira quente',
+      index + 1,
+      coldClientsOf(block),
+      block,
+      requests503(block),
+      single,
+    ),
+    populationRow('carteira quente', index + 1, hotClients, hot, hot503(block), single),
+  ];
+  const perRepetition = table(
+    [
+      'Repetição',
+      'Vazão (req/s)',
+      'p50 (ms)',
+      'p95 (ms)',
+      'p99 (ms)',
+      'Máximo (ms)',
+      'Iniciados na janela (amostras)',
+      'Concluídos na janela',
+      'Em voo no fim',
+      'Taxa de erro',
+      'Respostas por status HTTP',
+      'Erros por código',
+    ],
+    block.repetitions.map((rep) => {
+      const clients = rep.hot;
+      if (clients === undefined) {
+        return [String(rep.repetition), ...Array.from({ length: 11 }, () => NOT_MEASURED)];
+      }
+      return [
+        String(rep.repetition),
+        fixed(clients.throughputPerSecond, 0),
+        latencyCell(clients.latency, 'p50'),
+        latencyCell(clients.latency, 'p95'),
+        latencyCell(clients.latency, 'p99'),
+        latencyCell(clients.latency, 'max'),
+        isNumber(clients.latency?.count) ? String(clients.latency.count) : NOT_MEASURED,
+        fixed(clients.completedInWindow, 0),
+        fixed(clients.inFlightAtEnd, 0),
+        isNumber(clients.errorRate) ? percent(clients.errorRate) : NO_SAMPLE,
+        countsText(clients.byStatus, 'nenhuma resposta'),
+        countsText(clients.byCode, 'nenhum'),
+      ];
+    }),
+  );
+  return [
+    '#### Carteiras frias com e sem a carteira quente',
+    '',
+    `Mediana das repetições e, entre parênteses, o mínimo e o máximo.${found === undefined ? ' Sem linha de base: nenhum bloco `hot-cold` sem carteira quente com o mesmo número de instâncias nesta execução.' : ' A linha de base são os mesmos clientes das frias, nas mesmas instâncias, sem a carteira quente.'} Num laço fechado a vazão das frias é o número de clientes delas ÷ a latência: ela cai porque cada pedido demora mais.`,
+    '',
+    ...table(
+      [
+        'Clientes',
+        'Bloco',
+        'Número de clientes',
+        'Vazão (req/s)',
+        'p50 (ms)',
+        'p95 (ms)',
+        'p99 (ms)',
+        'Taxa de erro (%)',
+        '503 (total)',
+      ],
+      rows,
+    ),
+    `#### Clientes da carteira quente (${hotClients})`,
+    '',
+    ...perRepetition,
   ];
 }
 
@@ -991,12 +1194,14 @@ function blockSection(block: BlockReport, index: number, blocks: readonly BlockR
     return lines;
   }
   const isQueue = block.scenario === 'queue';
-  lines.push('#### Repetições', '', ...repetitionsTable(block));
+  const cold = block.hot === undefined ? '' : ' (clientes das carteiras frias)';
+  lines.push(`#### Repetições${cold}`, '', ...repetitionsTable(block));
   if (!isQueue) {
     lines.push(...throughputSeriesLines(block));
-    lines.push('#### Erros por status e código', '', ...errorsTable(block));
+    lines.push(`#### Erros por status e código${cold}`, '', ...errorsTable(block));
   }
   lines.push(
+    ...hotColdTables(block, index, blocks),
     ...cpuTable(block),
     ...conflictsTables(block, blocks),
     ...outboxTables(block),

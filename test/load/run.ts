@@ -119,6 +119,22 @@ function describeFailure(error: unknown): string {
 
 const milliseconds = (value: number): string => (Number.isFinite(value) ? value.toFixed(2) : '-');
 
+type RequestSpreads = Pick<BlockReport, 'throughput' | 'p50' | 'p99' | 'errorRate'>;
+
+const median = (spread: { median: number }, digits: number): string =>
+  Number.isFinite(spread.median) ? spread.median.toFixed(digits) : '-';
+
+/** Median throughput, p50, p99 and error rate of a block's requests. */
+function requestsText(spreads: RequestSpreads, unit: string): string {
+  const share = Number.isFinite(spreads.errorRate.median)
+    ? `${(spreads.errorRate.median * 100).toFixed(2)}%`
+    : '-';
+  return (
+    `${median(spreads.throughput, 0)} ${unit}, p50 ${milliseconds(spreads.p50.median)} ms, ` +
+    `p99 ${milliseconds(spreads.p99.median)} ms, errors ${share}`
+  );
+}
+
 /** One console line per block: messages per second and the share not applied for the queue. */
 function blockLine(block: BlockReport): string {
   const clients = block.concurrency === undefined ? '' : `, ${block.concurrency} clients`;
@@ -127,21 +143,18 @@ function blockLine(block: BlockReport): string {
   if (block.repetitions.length === 0) {
     return `${head}: did not run${failure}`;
   }
-  const throughput = Number.isFinite(block.throughput.median)
-    ? block.throughput.median.toFixed(0)
-    : '-';
-  const share = Number.isFinite(block.errorRate.median)
-    ? `${(block.errorRate.median * 100).toFixed(2)}%`
-    : '-';
   const checks = `checks ${blockPassed(block) ? 'passed' : 'FAILED'}${failure}`;
   if (block.scenario === 'queue') {
-    return `${head}: ${throughput} msg/s, not applied ${share}, ${checks}`;
+    const share = Number.isFinite(block.errorRate.median)
+      ? `${(block.errorRate.median * 100).toFixed(2)}%`
+      : '-';
+    return `${head}: ${median(block.throughput, 0)} msg/s, not applied ${share}, ${checks}`;
+  }
+  if (block.hot !== undefined) {
+    return `${head}: cold wallets ${requestsText(block, 'req/s')}; hot wallet ${requestsText(block.hot, 'req/s')}, ${checks}`;
   }
   const unit = block.scenario === 'mixed' ? 'operations/s' : 'req/s';
-  return (
-    `${head}: ${throughput} ${unit}, p50 ${milliseconds(block.p50.median)} ms, ` +
-    `p99 ${milliseconds(block.p99.median)} ms, errors ${share}, ${checks}`
-  );
+  return `${head}: ${requestsText(block, unit)}, ${checks}`;
 }
 
 /** How many repetitions the instance group running now has started. */
