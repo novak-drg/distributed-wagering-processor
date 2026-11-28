@@ -4,7 +4,7 @@ Este arquivo cobre a autenticação opcional da API: os dois modos escolhidos po
 
 ## Autenticação
 
-A seção 2 do enunciado não prescreve mecanismo e não dá pontos à autenticação, mas, se ela for implementada, espera que se integre um provedor de identidade externo, sem tabela própria de usuários nem hash de senha. É o que existe: o Keycloak (OIDC) emite os tokens, e a aplicação só os verifica. Há dois modos, escolhidos por `AUTH_MODE`, uma variável **obrigatória e sem valor padrão**, para que uma API sem autenticação tenha de ser pedida de forma explícita:
+A seção 2 do enunciado deixa a autenticação a cargo de quem implementa e não prescreve mecanismo, mas, se ela for implementada, espera que se integre um provedor de identidade externo, sem tabela própria de usuários nem hash de senha. É o que existe: o Keycloak (OIDC) emite os tokens, e a aplicação só os verifica. Há dois modos, escolhidos por `AUTH_MODE`, uma variável **obrigatória e sem valor padrão**, para que uma API sem autenticação tenha de ser pedida de forma explícita:
 
 | `AUTH_MODE` | O que faz                                                                                                                     | Quando usar                                                                      |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
@@ -65,7 +65,13 @@ Um token é aceito só se passar por todas estas conferências, com a biblioteca
 
 ### Quem pode movimentar uma carteira: por desenho
 
-**A carteira é do jogador, não de um provedor, e qualquer provedor autenticado pode movimentá-la.** Um jogador pode jogar jogos de provedores diferentes, então uma carteira (um `playerId` numa moeda) é compartilhada, e o que o desenho restringe é **em nome de quem** o provedor envia: o `providerId` da transação tem de ser o dele, a `Idempotency-Key` tem de estar no espaço de keys dele, e ele só lê as transações dele. O que a transação toca é conferido pelo domínio: o `playerId` tem de ser o dono da carteira (`PLAYER_MISMATCH` se não for) e a moeda tem de ser a dela. Consequências, ditas sem rodeio: um provedor autenticado pode abrir carteira, ler uma carteira e o ledger dela e pedir a reconciliação de qualquer carteira, e pode enviar `BET`, `WIN` e `REFUND` para uma carteira de um jogador que outro provedor atende, desde que acerte o `playerId` e o `walletId`. A restrição que o desenho adota, a de que o provedor só envie em nome próprio, é cumprida; a de que um provedor só mexa nas carteiras de "seus" jogadores não existe no modelo. Os endpoints que não são de um provedor (abrir carteira, ler carteira, ledger e reconciliação) pediriam um papel de operador, e esse recorte de papéis não está decidido.
+**A carteira é do jogador, não de um provedor, e qualquer provedor autenticado pode movimentá-la.** Um jogador pode jogar jogos de provedores diferentes, então uma carteira (um `playerId` numa moeda) é compartilhada, e o que o desenho restringe é **em nome de quem** o provedor envia: o `providerId` da transação tem de ser o dele, a `Idempotency-Key` tem de estar no espaço de keys dele, e ele só lê as transações dele.
+
+O que a transação toca é conferido pelo domínio: o `playerId` tem de ser o dono da carteira (`PLAYER_MISMATCH` se não for) e a moeda tem de ser a dela.
+
+Consequências, ditas sem rodeio: um provedor autenticado pode abrir carteira, ler uma carteira e o ledger dela e pedir a reconciliação de qualquer carteira, e pode enviar transações (`BET`, `WIN`, `LOSS`, `REFUND` e `ROLLBACK`) para uma carteira de um jogador que outro provedor atende, desde que acerte o `playerId` e o `walletId`.
+
+A restrição que o desenho adota, a de que o provedor só envie em nome próprio, é cumprida; a de que um provedor só mexa nas carteiras de "seus" jogadores não existe no modelo. Os endpoints que não são de um provedor (abrir carteira, ler carteira, ledger e reconciliação) pediriam um papel de operador, e esse recorte de papéis não está decidido.
 
 ### Testes
 

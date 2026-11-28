@@ -55,7 +55,7 @@ Da seção 2 do relatório de referência (execução `096b033c`, commit `1cf6ca
 | Aplicação                    | processos do Bun no host, não containers; `LOG_LEVEL` `info`                                |
 | Pool e tempos da transação   | 20 conexões por instância (espera máxima 5 s); `lock_timeout` 5 s, `statement_timeout` 15 s |
 | Publisher da outbox          | lote de 10 eventos, pausa ociosa de 500 ms                                                  |
-| Consumidor da fila           | 10 mensagens por recebimento, espera longa de 5 s                                           |
+| Consumidor da fila           | 10 laços de recebimento, uma mensagem por recebimento; espera longa de 5 s                  |
 | Ida e volta ao banco         | 0,61 ms (mediana de `SELECT 1` a partir do gerador)                                         |
 | Containers rodando no início | 6 (a contagem inclui o PostgreSQL e o MiniStack do teste)                                   |
 
