@@ -235,19 +235,18 @@ describe('GET /metrics', () => {
       ...oneRun,
     });
 
-    // A reconciliation locks the wallet but is not the apply use case.
+    // A reconciliation is not the apply use case, and reads without the wallet lock.
     const [reconciliation, reconciliationChanges] = await step(() =>
       ctx.api.post(`/wallets/${wallet.id}/reconciliation`),
     );
     expect([reconciliation.status, reconciliation.body.consistent]).toEqual([200, true]);
     expect(reconciliationChanges).toEqual({
       [seriesName('wallet_reconciliations_total', { consistent: 'true' })]: 1,
-      wallet_lock_wait_seconds_count: 1,
     });
 
     const all = changes(start, await scrape(ctx.app.baseUrl));
     expect(all.wager_transaction_processing_seconds_count).toBe(5);
-    expect(all.wallet_lock_wait_seconds_count).toBe(4);
+    expect(all.wallet_lock_wait_seconds_count).toBe(3);
   });
 
   it('records a lock conflict as a wait above 50 ms', async () => {

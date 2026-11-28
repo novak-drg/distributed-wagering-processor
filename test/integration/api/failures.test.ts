@@ -99,7 +99,7 @@ describe('a wallet lock held past lock_timeout', () => {
     expect(await storedTransactions(ctx, wallet.id)).toHaveLength(1);
   });
 
-  it('answers a reconciliation, which locks the wallet, with 503', async () => {
+  it('answers a reconciliation, which takes no wallet lock, with 200', async () => {
     const wallet = await openWalletViaApi(ctx, '100.00');
     const holder = await holdWalletLocks(ctx.db.orm, [wallet.id]);
     let response: ApiResponse;
@@ -109,8 +109,8 @@ describe('a wallet lock held past lock_timeout', () => {
       await holder.release();
     }
 
-    expectTemporarilyUnavailable(response);
-    expect((await ctx.api.post(`/wallets/${wallet.id}/reconciliation`)).status).toBe(200);
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ consistent: true, checkedEntries: 1 });
   });
 });
 
