@@ -128,9 +128,14 @@ describe('an event of a transaction that has not committed yet', () => {
     const applying = harness.useCase.execute(command(wallet), {
       correlationId: `corr-${newId()}`,
     });
-    // Rejects with the run's own error, instead of waiting for the timeout, if it fails before
-    // reaching the hold.
-    const inside = await Promise.race([held.promise, applying.then(() => held.promise)]);
+    // Fails at once, instead of waiting for the timeout, if the run ends before reaching the hold:
+    // with its own error, or with this one when it returns without writing to the outbox.
+    const inside = await Promise.race([
+      held.promise,
+      applying.then((): never => {
+        throw new Error('the run finished without reaching the outbox insert');
+      }),
+    ]);
 
     try {
       // (a) A pass of the publisher while the transaction is open claims and publishes nothing.
@@ -157,6 +162,8 @@ describe('an event of a transaction that has not committed yet', () => {
       });
     } finally {
       release.resolve();
+      // The run commits before the test goes on or fails, so nothing is still writing at teardown.
+      await applying.catch(() => {});
     }
 
     const outcome = await applying;
