@@ -13,11 +13,12 @@ export interface RetryPendingReferencesReport {
 
 export interface RetryPendingReferences {
   /**
-   * One pass over the due PENDING_REFERENCE transactions, oldest first. Throws on a transient
-   * failure of the database itself (not on a lock timeout, deadlock or serialization failure of one
-   * transaction, which waits for the next pass), and PendingReferencesStalledError when not one of
-   * the due transactions could be recorded. Once `stopRequested` is aborted, it evaluates no other
-   * candidate and returns what it did so far.
+   * One pass over the due PENDING_REFERENCE transactions, the wallets taking turns: the oldest due
+   * transaction of each wallet first, and within a wallet from the oldest to the newest. Throws on
+   * a transient failure of the database itself (not on a lock timeout, deadlock or serialization
+   * failure of one transaction, which waits for the next pass), and PendingReferencesStalledError
+   * when not one of the due transactions could be recorded. Once `stopRequested` is aborted, it
+   * evaluates no other candidate and returns what it did so far.
    */
   runOnce(stopRequested?: AbortSignal): Promise<RetryPendingReferencesReport>;
 }

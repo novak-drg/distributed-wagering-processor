@@ -64,7 +64,7 @@ export const COUNTERS: Readonly<Record<CounterName, MetricDefinition>> = {
     labels: ['event_type'],
   },
   outbox_publish_retries_total: {
-    help: `Outbox events whose publication failed and was rescheduled, by reason. ${PER_INSTANCE}`,
+    help: `Outbox events whose publication failed and will be tried again, by reason. ${PER_INSTANCE}`,
     labels: ['reason'],
   },
   pending_reference_retries_total: {

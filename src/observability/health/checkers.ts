@@ -33,8 +33,8 @@ export function healthPoolOptions(connection: ConnectionConfig, timeoutMs: numbe
 
 /**
  * PostgreSQL answers `select 1` on a connection of the check's own, so requests holding every
- * connection of their pool (all waiting for one wallet's lock, say) do not read as a database that
- * is down. A connection that failed a check is closed, not reused.
+ * connection of their pool (waiting for the locks of a few busy wallets, say) do not read as a
+ * database that is down. A connection that failed a check is closed, not reused.
  */
 export class PostgresChecker implements DependencyChecker, OnApplicationShutdown {
   private readonly pool: Pool;

@@ -26,8 +26,9 @@ const optionalHttpUrlVar = z
   );
 
 /**
- * Connections per instance when DATABASE_POOL_MAX is absent. Three instances hold 63 with the
- * connection of the metrics gauges, below PostgreSQL's default max_connections of 100.
+ * Connections per instance when DATABASE_POOL_MAX is absent. With the connection of the metrics
+ * gauges and the one of the readiness check, an instance holds 22 and three instances 66, below
+ * PostgreSQL's default max_connections of 100.
  */
 export const DEFAULT_DATABASE_POOL_MAX = 20;
 
