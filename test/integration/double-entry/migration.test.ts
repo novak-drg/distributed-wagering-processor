@@ -118,8 +118,7 @@ async function counterpartRows(db: TestDatabase): Promise<Record<string, unknown
 
 /** A database with every migration before the house ledger, and nothing else. */
 async function databaseBeforeHouseLedger(): Promise<TestDatabase> {
-  // Migrations go down and up here, so the tables of the ledger check may not exist at drop.
-  const db = await createTestDatabase({ migrate: false, walletsDivergeOnPurpose: true });
+  const db = await createTestDatabase({ migrate: false });
   try {
     await db.orm.migrator.up({ to: PREVIOUS });
   } catch (error) {
