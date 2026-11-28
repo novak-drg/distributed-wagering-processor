@@ -6,6 +6,7 @@ import { computePayloadHash } from '../../../src/wagering/application/payload-ha
 import { WagerTransactionKind } from '../../../src/wagering/domain/wager-transaction-kind.ts';
 import { insertTransaction, newId } from '../support/fixtures.ts';
 import { markSensitiveAmount, markSensitiveText } from '../support/log-hygiene.ts';
+import { expectWalletIntact } from '../wagering-application/support.ts';
 import {
   type ApiContext,
   bet,
@@ -294,7 +295,6 @@ describe('POST /wagering/transactions: results', () => {
     it.each([
       ['REFUND', 'WIN', '40.00', '115.00'],
       ['REFUND', 'LOSS', '25.00', '75.00'],
-      ['ROLLBACK', 'WIN', '40.00', '115.00'],
     ])(
       'rejects a %s after a %s with 422 REFERENCE_ALREADY_SETTLED, moving nothing',
       async (kind, settledBy, amount, balance) => {
@@ -382,6 +382,54 @@ describe('POST /wagering/transactions: results', () => {
           consistent: true,
           storedBalance: money('100.00'),
         });
+      },
+    );
+
+    // A provider cancels a paid round with one ROLLBACK per movement; each one reverts what it names.
+    it.each([
+      ['the WIN first', 'WIN', '75.00', ['DEBIT', '50.00'], ['CREDIT', '25.00']],
+      ['the BET first', 'BET', '150.00', ['CREDIT', '25.00'], ['DEBIT', '50.00']],
+    ] as const)(
+      'cancels a paid round with the ROLLBACKs of its WIN and its BET, %s',
+      async (_label, first, halfway, firstEntry, secondEntry) => {
+        const wallet = await openWalletViaApi(ctx, '100.00');
+        const { placed, settled } = await settledBet(wallet, {
+          kind: 'WIN',
+          money: money('50.00'),
+        });
+        secretAmounts(ctx, '75.00', '125.00', '150.00');
+        const win = await ctx.api.get(`/wagering/transactions/${String(settled.transactionId)}`);
+        const ofWin = bet(ctx, wallet, '50.00', {
+          kind: 'ROLLBACK',
+          referenceExternalTransactionId: win.body.externalTransactionId,
+        });
+        const ofBet = reversalOf(wallet, 'ROLLBACK', placed);
+        const order = first === 'WIN' ? [ofWin, ofBet] : [ofBet, ofWin];
+
+        const answers = [];
+        for (const rollback of order) {
+          answers.push(await submit(ctx, rollback));
+        }
+
+        expect(
+          answers.map((answer) => [answer.status, answer.body.status, answer.body.balance]),
+        ).toEqual([
+          [200, 'PROCESSED', money(halfway)],
+          [200, 'PROCESSED', money('100.00')],
+        ]);
+        // The opening, the BET, the WIN and the two reversals.
+        expect(await ledgerOf(wallet.id)).toEqual([
+          ['CREDIT', '100.00'],
+          ['DEBIT', '25.00'],
+          ['CREDIT', '50.00'],
+          [...firstEntry],
+          [...secondEntry],
+        ]);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: money('100.00'),
+          version: 5,
+        });
+        await expectWalletIntact(ctx.db, wallet.id);
       },
     );
 

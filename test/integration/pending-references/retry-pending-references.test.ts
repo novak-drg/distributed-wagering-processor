@@ -385,15 +385,13 @@ describe('a transaction waiting for its reference', () => {
     TIMEOUT_MS,
   );
 
-  it.each([
-    [WagerTransactionKind.Refund, 'ext-bet-4'],
-    [WagerTransactionKind.Rollback, 'ext-bet-6'],
-  ] as const)(
-    'rejects a %s whose BET a WIN settled meanwhile as REFERENCE_ALREADY_SETTLED',
-    async (kind, betId) => {
+  it(
+    'rejects a REFUND whose BET a WIN settled meanwhile as REFERENCE_ALREADY_SETTLED',
+    async () => {
+      const betId = 'ext-bet-4';
       const { clock, arrivals, worker, metrics } = scenario();
       const wallet = await newWallet(db, '100.00');
-      const waiting = await arrive(arrivals, reversal(wallet, kind, betId));
+      const waiting = await arrive(arrivals, reversal(wallet, WagerTransactionKind.Refund, betId));
       expect(waiting.status).toBe(WagerTransactionStatus.PendingReference);
       clock.set(at(T0, 200));
       const placed = await arrive(arrivals, bet(wallet, betId));
@@ -437,6 +435,63 @@ describe('a transaction waiting for its reference', () => {
         [win.id, 'CREDIT'],
       ]);
       expect(counter(metrics, 'pending_references_resolved_total', { status: 'REJECTED' })).toBe(1);
+      await expectReconciled(db, wallet.id);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    'processes a ROLLBACK whose BET a WIN settled meanwhile: it reverts the BET it names',
+    async () => {
+      const betId = 'ext-bet-6';
+      const { clock, arrivals, worker, metrics } = scenario();
+      const wallet = await newWallet(db, '100.00');
+      const waiting = await arrive(
+        arrivals,
+        reversal(wallet, WagerTransactionKind.Rollback, betId),
+      );
+      expect(waiting.status).toBe(WagerTransactionStatus.PendingReference);
+      clock.set(at(T0, 200));
+      const placed = await arrive(arrivals, bet(wallet, betId));
+      const win = await arrive(
+        arrivals,
+        command(wallet, {
+          kind: WagerTransactionKind.Win,
+          referenceExternalTransactionId: betId,
+          money: brl('40.00'),
+        }),
+      );
+      expect(win.status).toBe(WagerTransactionStatus.Processed);
+
+      clock.set(at(T0, 1_000));
+      expect(await worker.runOnce()).toEqual(report({ examined: 1, processed: 1 }));
+
+      expect(await storedTransaction(db, waiting.id)).toMatchObject({
+        status: 'PROCESSED',
+        failureCode: null,
+        referenceTransactionId: placed.id,
+        observedBalance: '140.00',
+        attempts: 0,
+        nextAttemptAt: null,
+        processedAt: at(T0, 1_000).toISOString(),
+      });
+      const events = await eventsOf(db, waiting.id);
+      expect(events.map((event) => event.eventType)).toEqual([
+        'WagerTransactionPendingReference',
+        'WagerTransactionProcessed',
+        'WalletBalanceChanged',
+      ]);
+      expect(
+        (await ledgerOf(db, wallet.id)).map((entry) => [entry.transactionId, entry.direction]),
+      ).toEqual([
+        [expect.any(String), 'CREDIT'],
+        [placed.id, 'DEBIT'],
+        [win.id, 'CREDIT'],
+        [waiting.id, 'CREDIT'],
+      ]);
+      expect(counter(metrics, 'pending_references_resolved_total', { status: 'PROCESSED' })).toBe(
+        1,
+      );
       await expectReconciled(db, wallet.id);
     },
     TIMEOUT_MS,

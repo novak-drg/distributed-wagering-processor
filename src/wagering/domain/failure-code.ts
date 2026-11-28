@@ -62,11 +62,11 @@ export enum FailureCode {
    */
   ReferenceAlreadyReversed = 'REFERENCE_ALREADY_REVERSED',
   /**
-   * The stake back on top of a settlement that still stands would pay the round twice: a REFUND
-   * of a BET that a processed WIN or LOSS settled, or a ROLLBACK of a BET that a processed WIN
-   * paid, when no processed ROLLBACK undid that settlement.
-   * Provider: give up; to correct a WIN, send its ROLLBACK first, then a new ROLLBACK or REFUND of
-   * the BET; after a LOSS, a ROLLBACK of the BET is the correction.
+   * A REFUND of a BET that a processed WIN or LOSS settled, when no processed ROLLBACK undid that
+   * settlement: a REFUND is an outcome of the round and does not follow another one.
+   * Provider: give up on this REFUND. To cancel the round, send a ROLLBACK of the BET (and one of
+   * the WIN), accepted whatever the settlements. A new REFUND is accepted only once a ROLLBACK
+   * undid the WIN; a LOSS cannot be rolled back.
    */
   ReferenceAlreadySettled = 'REFERENCE_ALREADY_SETTLED',
   /**

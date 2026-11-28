@@ -359,45 +359,131 @@ function outcome(response: ApiResponse): string {
   return `${response.status} ${String(response.body.status)} ${String(response.body.failureCode)}`;
 }
 
-describe.each(['REFUND', 'ROLLBACK'])(
-  'a WIN and a %s of the same BET at the same time',
-  (reversal) => {
-    it(
-      `either settle or reverse the round, never both, on each of ${SAME_BET_ROUNDS} new wallets`,
-      async () => {
-        secretAmounts(ctx, '75.00', '115.00');
-        for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
-          const { wallet, over } = await placedBet();
+describe('a WIN and a REFUND of the same BET at the same time', () => {
+  it(
+    `either settle or refund the round, never both, on each of ${SAME_BET_ROUNDS} new wallets`,
+    async () => {
+      secretAmounts(ctx, '75.00', '115.00');
+      for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
+        const { wallet, over } = await placedBet();
 
-          const [win, reversed] = await raceOnLocks(
-            [wallet],
-            [over('WIN', '40.00'), over(reversal, '25.00')],
-            { waiting: 2, blockedByHolder: 1 },
-          );
+        const [win, reversed] = await raceOnLocks(
+          [wallet],
+          [over('WIN', '40.00'), over('REFUND', '25.00')],
+          { waiting: 2, blockedByHolder: 1 },
+        );
 
-          const pair = [outcome(win as ApiResponse), outcome(reversed as ApiResponse)];
-          const winFirst = ['200 PROCESSED undefined', '422 REJECTED REFERENCE_ALREADY_SETTLED'];
-          const reversalFirst = [
-            '422 REJECTED REFERENCE_ALREADY_REVERSED',
-            '200 PROCESSED undefined',
-          ];
-          expect([winFirst, reversalFirst]).toContainEqual(pair);
-          const balance = pair[0] === winFirst[0] ? money('115.00') : money('100.00');
-          expect([win?.body.balance, reversed?.body.balance]).toEqual([balance, balance]);
+        const pair = [outcome(win as ApiResponse), outcome(reversed as ApiResponse)];
+        const winFirst = ['200 PROCESSED undefined', '422 REJECTED REFERENCE_ALREADY_SETTLED'];
+        const reversalFirst = [
+          '422 REJECTED REFERENCE_ALREADY_REVERSED',
+          '200 PROCESSED undefined',
+        ];
+        expect([winFirst, reversalFirst]).toContainEqual(pair);
+        const balance = pair[0] === winFirst[0] ? money('115.00') : money('100.00');
+        expect([win?.body.balance, reversed?.body.balance]).toEqual([balance, balance]);
 
-          // The opening and exactly one of the two credits.
-          expect(await creditCount(wallet.id)).toBe(2);
-          expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
-            balance,
-            version: 3,
-          });
-          await expectWalletIntact(ctx.db, wallet.id);
-        }
-      },
-      TIMEOUT_MS,
-    );
-  },
-);
+        // The opening and exactly one of the two credits.
+        expect(await creditCount(wallet.id)).toBe(2);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance,
+          version: 3,
+        });
+        await expectWalletIntact(ctx.db, wallet.id);
+      }
+    },
+    TIMEOUT_MS,
+  );
+});
+
+describe('a WIN and a ROLLBACK of the same BET at the same time', () => {
+  it(
+    `apply both, or the ROLLBACK first closes the round to the WIN, on each of ${SAME_BET_ROUNDS} new wallets`,
+    async () => {
+      secretAmounts(ctx, '75.00', '115.00', '140.00');
+      for (let round = 0; round < SAME_BET_ROUNDS; round += 1) {
+        const { wallet, over } = await placedBet();
+
+        const [win, reversed] = await raceOnLocks(
+          [wallet],
+          [over('WIN', '40.00'), over('ROLLBACK', '25.00')],
+          { waiting: 2, blockedByHolder: 1 },
+        );
+
+        const pair = [outcome(win as ApiResponse), outcome(reversed as ApiResponse)];
+        // The ROLLBACK reverts the BET whatever the WIN did; the WIN has a ROLLBACK of its own.
+        const winFirst = ['200 PROCESSED undefined', '200 PROCESSED undefined'];
+        const reversalFirst = [
+          '422 REJECTED REFERENCE_ALREADY_REVERSED',
+          '200 PROCESSED undefined',
+        ];
+        expect([winFirst, reversalFirst]).toContainEqual(pair);
+        const both = pair[0] === winFirst[0];
+        const balances = both
+          ? [money('115.00'), money('140.00')]
+          : [money('100.00'), money('100.00')];
+        expect([win?.body.balance, reversed?.body.balance]).toEqual(balances);
+
+        // The opening and the credits that applied.
+        expect(await creditCount(wallet.id)).toBe(both ? 3 : 2);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: balances[1],
+          version: both ? 4 : 3,
+        });
+        await expectWalletIntact(ctx.db, wallet.id);
+      }
+    },
+    TIMEOUT_MS,
+  );
+});
+
+/** New wallets on which a paid round is cancelled by both of its ROLLBACKs at once. */
+const CANCELLED_ROUNDS = 10;
+
+describe('the ROLLBACK of a WIN and the ROLLBACK of its BET at the same time', () => {
+  it(
+    `cancel the paid round back to the balance before the BET, on each of ${CANCELLED_ROUNDS} new wallets`,
+    async () => {
+      secretAmounts(ctx, '75.00', '125.00', '150.00');
+      for (let round = 0; round < CANCELLED_ROUNDS; round += 1) {
+        const { wallet, over } = await placedBet();
+        const win = over('WIN', '50.00');
+        expect((await submit(ctx, win)).status).toBe(200);
+        const ofWin = bet(ctx, wallet, '50.00', {
+          kind: 'ROLLBACK',
+          referenceExternalTransactionId: win.body.externalTransactionId,
+        });
+
+        const ofBet = over('ROLLBACK', '25.00');
+        // The lock queue tends to serve them in the order they were sent, so the order alternates.
+        const sent = round % 2 === 0 ? [ofWin, ofBet] : [ofBet, ofWin];
+
+        const responses = await raceOnLocks([wallet], sent, { waiting: 2, blockedByHolder: 1 });
+
+        expect(responses.map(outcome)).toEqual([
+          '200 PROCESSED undefined',
+          '200 PROCESSED undefined',
+        ]);
+        // 75.00 after the ROLLBACK of the WIN first, 150.00 after the ROLLBACK of the BET first.
+        const balances: unknown[] = [ofWin, ofBet].map(
+          (submission) => responses[sent.indexOf(submission)]?.body.balance,
+        );
+        const winFirst: unknown[] = [money('75.00'), money('100.00')];
+        const betFirst: unknown[] = [money('100.00'), money('150.00')];
+        expect([winFirst, betFirst]).toContainEqual(balances);
+        // The opening, the WIN and the stake back; the BET and the WIN taken back.
+        expect(await creditCount(wallet.id)).toBe(3);
+        expect(await debitCount(ctx, wallet.id)).toBe(2);
+        expect((await ctx.api.get(`/wallets/${wallet.id}`)).body).toMatchObject({
+          balance: money('100.00'),
+          version: 5,
+        });
+        await expectWalletIntact(ctx.db, wallet.id);
+      }
+    },
+    TIMEOUT_MS,
+  );
+});
 
 describe('a REFUND and a ROLLBACK of the same BET at the same time', () => {
   it(

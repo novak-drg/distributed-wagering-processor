@@ -700,7 +700,6 @@ describe('reference policy rejections keep the balance and record the code', () 
     it.each([
       [WagerTransactionKind.Refund, WagerTransactionKind.Win],
       [WagerTransactionKind.Refund, WagerTransactionKind.Loss],
-      [WagerTransactionKind.Rollback, WagerTransactionKind.Win],
     ])('a %s of a bet a %s already settled', async (kind, settledBy) => {
       const wallet = await newWallet(db, '100.00');
       const { bet } = await settledBet(wallet, settledBy);
@@ -728,6 +727,18 @@ describe('reference policy rejections keep the balance and record the code', () 
         await expectWalletIntact(db, wallet.id);
       },
     );
+
+    it('a ROLLBACK of a bet a WIN settled is processed: the WIN has a ROLLBACK of its own', async () => {
+      const wallet = await newWallet(db, '100.00');
+      const { bet } = await settledBet(wallet, WagerTransactionKind.Win);
+
+      const rollback = await apply(reversalOf(wallet, WagerTransactionKind.Rollback, bet));
+
+      expect(rollback.status).toBe(WagerTransactionStatus.Processed);
+      expect(rollback.referenceTransactionId).toBe(bet.id);
+      expect(await walletState(db, wallet.id)).toEqual({ balance: '125.00', version: 4 });
+      await expectWalletIntact(db, wallet.id);
+    });
 
     it('a ROLLBACK of a bet a LOSS settled is processed: the LOSS moved nothing', async () => {
       const wallet = await newWallet(db, '100.00');
