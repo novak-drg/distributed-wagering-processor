@@ -25,6 +25,9 @@ import { createProcessEnv, type ProcessEnv } from './support/process-env.ts';
 // (b) after the broker accepted it and before the publisher learns it, so it never commits.
 //
 // The wallets are opened by SQL, which writes no outbox row: the first batch is the bet's events.
+// With three publishers running, two that claim at the same moment may split the bet's two rows
+// between them (SKIP LOCKED): the batch held then has part of the events, and the other part is
+// published and confirmed by another instance. Both are legitimate, and (b) checks either.
 
 setDefaultTimeout(120_000);
 
@@ -220,9 +223,13 @@ async function eventsOfBet(transactionId: string, walletId: string): Promise<Out
 
 /**
  * The commit is in the database: the transaction PROCESSED with its debit, the balance equal to
- * the ledger, and the bet's events in the outbox, none of them published yet.
+ * the ledger, and the bet's events in the outbox, none of them published yet but `published`.
  */
-async function expectCommitted(transactionId: string, walletId: string): Promise<OutboxRow[]> {
+async function expectCommitted(
+  transactionId: string,
+  walletId: string,
+  published: readonly string[] = [],
+): Promise<OutboxRow[]> {
   const transactions = await env.db.sql<{ status: string; debits: number }>(
     `SELECT t.status,
             (SELECT count(*)::integer FROM wallet_ledger_entries e
@@ -238,13 +245,13 @@ async function expectCommitted(transactionId: string, walletId: string): Promise
     stored,
     reconstructed,
     events: rows.map((row) => row.eventType).sort(),
-    published: rows.filter((row) => row.publishedAt !== null).map((row) => row.id),
+    published: sorted(rows.filter((row) => row.publishedAt !== null).map((row) => row.id)),
   }).toEqual({
     transactions: [{ status: 'PROCESSED', debits: 1 }],
     stored: '90.00',
     reconstructed: '90.00',
     events: BET_EVENTS,
-    published: [],
+    published: sorted(published),
   });
   return rows;
 }
@@ -276,9 +283,15 @@ async function expectNothingToPublish(): Promise<void> {
 }
 
 /** Step 4: every one of the rows marked published by some instance. */
-async function waitForPublished(ids: readonly string[]): Promise<void> {
+async function waitForPublished(
+  ids: readonly string[],
+  description = 'every event of the bet published',
+): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
   await pollUntil(
-    'every event of the bet published',
+    description,
     async () => {
       const [row] = await env.db.sql<{ pending: number }>(
         `SELECT count(*)::integer AS pending FROM outbox_messages
@@ -412,29 +425,35 @@ describe('commit, the publisher dies, another instance takes over, the event is 
       const taken = await takenWithin(hold, 'the answer to the batch of the bet held');
       const holder = running(taken.held.instance);
       const sent = entriesOf(taken.held.call).map((entry) => entry.id);
-      // Published: the broker accepted every entry, and they are on the queue.
+      // Published: the broker accepted every entry of the held batch.
       expect(taken.held.call.status).toBe(200);
       expect(sorted(acceptedOf(taken.held.call).map((entry) => entry.id))).toEqual(sorted(sent));
-      // Not confirmed: the holder keeps its claim open, so the rows are still pending.
-      const rows = await expectCommitted(id, wallet.id);
-      const ids = rows.map((row) => row.id);
-      expect(sorted(sent)).toEqual(sorted(ids));
+      // The held batch is the bet's events, or part of them when another publisher claimed the
+      // rest at the same moment; that rest goes out and is confirmed meanwhile.
+      const ids = (await eventsOfBet(id, wallet.id)).map((row) => row.id);
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.filter((eventId) => !ids.includes(eventId))).toEqual([]);
+      const rest = ids.filter((eventId) => !sent.includes(eventId));
+      await waitForPublished(rest, 'the events outside the held batch published');
+      // Not confirmed: the holder keeps its claim open, so the rows it holds are still pending.
+      const rows = await expectCommitted(id, wallet.id, rest);
       expect(await env.queues.counts('events')).toEqual({ visible: ids.length, notVisible: 0 });
       // The open claim keeps every other publisher out: its rows are locked, so a claim skips them.
-      expect(await unlockedRows(ids)).toEqual([]);
+      expect(await unlockedRows(sent)).toEqual([]);
       await killAtOnce(holder, taken);
 
       // Steps 3 and 4: PostgreSQL rolled the dead claim back and unlocked its rows (the publisher
       // that takes them over may lock them again for a moment); another instance claims them.
       await pollUntil(
         'every row of the dead claim unlocked',
-        async () => ((await unlockedRows(ids)).length === ids.length ? true : undefined),
+        async () => ((await unlockedRows(sent)).length === sent.length ? true : undefined),
         { timeoutMs: PUBLISHED_TIMEOUT_MS, intervalMs: PUBLISHED_INTERVAL_MS },
       );
       await waitForPublished(ids);
 
-      // Step 5: the duplicate happened. The same ids went out again through another instance's
-      // proxy and were accepted, and the queue still holds one message per event.
+      // Step 5: the duplicate happened. The ids of the held batch went out again through another
+      // instance's proxy and were accepted (and the rest went out there once), and the queue
+      // still holds one message per event.
       const resent = INSTANCES.filter((name) => name !== holder.name).flatMap((name) =>
         batchesOf(proxyOf(name)),
       );
