@@ -222,33 +222,36 @@ describe('the house ledger migrated over a database that already holds entries',
     // The application writes every column of the schema it ships with, so it runs with every
     // migration applied; the file then goes back to the house ledger as the last one.
     await db.orm.migrator.up();
-    const opened = await walletApplication(db).open.execute(
-      { playerId: `player-${newId()}`, initialBalance: brl('100.00') },
-      { correlationId: 'correlation-open' },
-    );
-    if (opened.type !== 'OPENED') {
-      throw new Error(`expected OPENED, got ${opened.type}`);
-    }
-    const wallet: WalletRef = { id: opened.wallet.id, playerId: opened.wallet.playerId };
-    const harness = createHarness(db);
-    const play = (kind: WagerTransactionKind, reference?: WagerTransaction) =>
-      arrive(
-        harness,
-        command(wallet, {
-          kind,
-          money: brl('10.00'),
-          referenceExternalTransactionId: reference?.externalTransactionId,
-        }),
+    try {
+      const opened = await walletApplication(db).open.execute(
+        { playerId: `player-${newId()}`, initialBalance: brl('100.00') },
+        { correlationId: 'correlation-open' },
       );
-    const { Bet, Win, Loss, Refund, Rollback } = WagerTransactionKind;
-    const settledBet = await play(Bet);
-    await play(Rollback, await play(Win, settledBet));
-    await play(Rollback, await play(Refund, await play(Bet)));
-    await play(Rollback, await play(Bet));
-    await play(Loss);
+      if (opened.type !== 'OPENED') {
+        throw new Error(`expected OPENED, got ${opened.type}`);
+      }
+      const wallet: WalletRef = { id: opened.wallet.id, playerId: opened.wallet.playerId };
+      const harness = createHarness(db);
+      const play = (kind: WagerTransactionKind, reference?: WagerTransaction) =>
+        arrive(
+          harness,
+          command(wallet, {
+            kind,
+            money: brl('10.00'),
+            referenceExternalTransactionId: reference?.externalTransactionId,
+          }),
+        );
+      const { Bet, Win, Loss, Refund, Rollback } = WagerTransactionKind;
+      const settledBet = await play(Bet);
+      await play(Rollback, await play(Win, settledBet));
+      await play(Rollback, await play(Refund, await play(Bet)));
+      await play(Rollback, await play(Bet));
+      await play(Loss);
 
-    expect(await compactBookOf(db, wallet.id)).toEqual(await compactBookOf(db, reais.id));
-    await db.orm.migrator.down({ to: HOUSE_LEDGER });
+      expect(await compactBookOf(db, wallet.id)).toEqual(await compactBookOf(db, reais.id));
+    } finally {
+      await db.orm.migrator.down({ to: HOUSE_LEDGER });
+    }
     expect((await executedMigrations(db)).at(-1)).toBe(HOUSE_LEDGER);
   });
 

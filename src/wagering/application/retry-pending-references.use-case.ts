@@ -188,14 +188,14 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
     try {
       resolution = await this.runner.run(() => this.settle(candidate, correlationId));
     } catch (error) {
-      if (this.isTransient(candidate, correlationId, 'SETTLE', error)) {
+      if (this.deferOrRethrowTransient(candidate, correlationId, 'SETTLE', error)) {
         return DEFERRED;
       }
       this.logFailure(candidate, correlationId, 'SETTLE', error);
       try {
         resolution = await this.runner.run(() => this.recover(candidate));
       } catch (recoveryError) {
-        if (this.isTransient(candidate, correlationId, 'RECOVER', recoveryError)) {
+        if (this.deferOrRethrowTransient(candidate, correlationId, 'RECOVER', recoveryError)) {
           return DEFERRED;
         }
         // The transaction is unchanged and still due: the next pass evaluates it again.
@@ -306,10 +306,10 @@ export class RetryPendingReferencesUseCase implements RetryPendingReferences {
   }
 
   /**
-   * False for a failure that is not transient. A transient failure of the candidate is counted and
-   * logged, and true leaves the candidate due for the next pass; any other one is rethrown.
+   * A transient failure of the candidate is counted and logged, and true defers it to the next
+   * pass; any other transient failure is counted and rethrown; false for one that is not transient.
    */
-  private isTransient(
+  private deferOrRethrowTransient(
     candidate: WagerTransaction,
     correlationId: string,
     step: Step,
