@@ -3,6 +3,7 @@ import { MikroORM } from '@mikro-orm/postgresql';
 import type { AppConfig } from '../../../src/config/env.schema.ts';
 import { buildMikroOrmOptions } from '../../../src/database/mikro-orm.config.ts';
 import { MikroOrmTransactionRunner } from '../../../src/database/mikro-orm-transaction-runner.ts';
+import { balanceEqualsLedger } from '../../load/support/verify.ts';
 import { integrationConfig } from './env.ts';
 
 export interface TestDatabase {
@@ -17,13 +18,23 @@ export interface TestDatabase {
    * strings because MikroORM leaves them unparsed for raw queries.
    */
   sql<T = Record<string, unknown>>(query: string, params?: readonly unknown[]): Promise<T[]>;
-  /** Closes the ORM and drops the database. */
+  /**
+   * Checks the section 13 invariant on every wallet of the database (stored balance equal to the
+   * sum of its ledger), unless it was created with walletsDivergeOnPurpose; then closes the ORM
+   * and drops the database, whatever the check found, and fails with the count and the first ids
+   * of the wallets that differ.
+   */
   drop(): Promise<void>;
 }
 
 export interface CreateTestDatabaseOptions {
   /** Apply every migration after creating the database. Defaults to true. */
   readonly migrate?: boolean;
+  /**
+   * The file leaves wallets that differ from their ledger, or a schema without the tables of the
+   * check, on purpose, so drop() does not check the section 13 invariant. Defaults to false.
+   */
+  readonly walletsDivergeOnPurpose?: boolean;
 }
 
 // CREATE DATABASE needs a connection to some other database; MikroORM uses this one by default.
@@ -46,7 +57,7 @@ export async function createTestDatabase(
   // Runs CREATE DATABASE on the management database, then reconnects the ORM to the new one.
   await orm.schema.createDatabase(name);
 
-  const drop = async (): Promise<void> => {
+  const dropDatabase = async (): Promise<void> => {
     try {
       await orm.schema.dropDatabase(name);
     } finally {
@@ -59,17 +70,44 @@ export async function createTestDatabase(
       await orm.migrator.up();
     }
   } catch (error) {
-    await drop();
+    await dropDatabase();
     throw error;
   }
 
-  return {
+  const database: TestDatabase = {
     name,
     config,
     orm,
     runner: new MikroOrmTransactionRunner(orm),
     sql: <T>(query: string, params: readonly unknown[] = []) =>
       orm.em.fork().execute<T[]>(query, [...params]),
-    drop,
+    drop: async () => {
+      const failures: unknown[] = [];
+      if (!(options.walletsDivergeOnPurpose ?? false)) {
+        try {
+          const check = await balanceEqualsLedger(database, 'all');
+          if (!check.passed) {
+            failures.push(
+              new Error(`wallet balance differs from its ledger (section 13): ${check.detail}`),
+            );
+          }
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      try {
+        await dropDatabase();
+      } catch (error) {
+        failures.push(error);
+      }
+      // A failed drop does not hide what the check found, nor the other way round.
+      if (failures.length > 1) {
+        throw new AggregateError(failures, 'the ledger check and the drop of the database failed');
+      }
+      if (failures.length === 1) {
+        throw failures[0];
+      }
+    },
   };
+  return database;
 }

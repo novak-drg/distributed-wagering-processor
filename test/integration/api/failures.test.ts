@@ -211,7 +211,8 @@ describe('an unexpected database error', () => {
   const logs = new LogCapture();
 
   beforeAll(async () => {
-    broken = await createTestDatabase();
+    // The test renames the ledger table away, so there is no ledger to check on drop.
+    broken = await createTestDatabase({ walletsDivergeOnPurpose: true });
     app = await startApp(broken.config, { logs });
     api = new ApiClient(app.baseUrl);
   });

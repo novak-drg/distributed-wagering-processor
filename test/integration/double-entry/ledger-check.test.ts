@@ -61,7 +61,8 @@ describe('stored balances off by +10.00 in one wallet and -10.00 in another', ()
   };
 
   beforeAll(async () => {
-    db = await createTestDatabase();
+    // Two stored balances are forged off their ledger: what ledger:check must find.
+    db = await createTestDatabase({ walletsDivergeOnPurpose: true });
     forged = await forgeCompensatingBalances(db);
   });
 
@@ -185,7 +186,8 @@ describe('three wallets at the maximum, one stored balance a cent below its ledg
   let db: TestDatabase;
 
   beforeAll(async () => {
-    db = await createTestDatabase();
+    // One stored balance is forged a cent below its ledger: what ledger:check must find.
+    db = await createTestDatabase({ walletsDivergeOnPurpose: true });
     const [first] = await openThreeAtTheMaximum(db);
     await db.runner.run(async () => {
       const sql = sqlOf(db.runner.transactionalEntityManager());

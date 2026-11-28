@@ -392,7 +392,8 @@ describe('migrations', () => {
   let db: TestDatabase;
 
   beforeAll(async () => {
-    db = await createTestDatabase({ migrate: false });
+    // Migrations go down and up here, so the tables of the ledger check may not exist at drop.
+    db = await createTestDatabase({ migrate: false, walletsDivergeOnPurpose: true });
   });
 
   afterAll(async () => {

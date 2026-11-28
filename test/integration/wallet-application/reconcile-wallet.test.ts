@@ -66,7 +66,8 @@ const DIVERGENCES = seriesKey('wallet_reconciliation_divergences_total');
 let db: TestDatabase;
 
 beforeAll(async () => {
-  db = await createTestDatabase();
+  // Divergent wallets are forged by SQL: what the reconciliation must report.
+  db = await createTestDatabase({ walletsDivergeOnPurpose: true });
 });
 
 afterAll(async () => {

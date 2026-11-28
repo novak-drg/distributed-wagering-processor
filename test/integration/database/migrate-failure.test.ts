@@ -13,7 +13,8 @@ const HASH_CHECK = 'Migration20261128013000_constrain_inbox_payload_hash';
 let db: TestDatabase;
 
 beforeAll(async () => {
-  db = await createTestDatabase({ migrate: false });
+  // Migrations stop part way here, so the tables of the ledger check may not exist at drop.
+  db = await createTestDatabase({ migrate: false, walletsDivergeOnPurpose: true });
 });
 
 afterAll(async () => {
