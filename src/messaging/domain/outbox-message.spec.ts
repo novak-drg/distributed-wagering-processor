@@ -46,11 +46,12 @@ const now = new Date('2026-11-26T13:00:00.000Z');
 const later = new Date('2026-11-26T13:30:00.000Z');
 
 describe('OutboxMessage construction', () => {
-  it('is built only through its factories, because the constructor is private', () => {
+  it('is built only through its factories: the private constructor is checked by the compiler, not at run time', () => {
+    // Never called: `bun run typecheck` fails when the constructor stops being private.
     const construct = () =>
       // @ts-expect-error the constructor is private, so only enqueue and rehydrate build one
       new OutboxMessage('event-1', 'wallet-1', 'SampleHappened', {}, now, 0);
-    expect(construct).toBeInstanceOf(Function);
+    void construct;
   });
 });
 
