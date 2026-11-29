@@ -28,6 +28,10 @@ function fakeRequest(
   return { calls, request };
 }
 
+// The loop reads its own clock after the request resolves, a moment later than the fake request
+// reads its own, so a call that ends within this margin of an edge can fall on either side of it.
+const EDGE_MS = 5;
+
 describe('runClosedLoop', () => {
   test('throughput counts the requests that finished inside the window, whenever they started', async () => {
     // The first request starts in the warm-up and finishes inside the window.
@@ -36,12 +40,18 @@ describe('runClosedLoop', () => {
 
     expect(result.windowMs).toBe(600);
     expect(result.windowEndMs - result.windowStartMs).toBeCloseTo(600, 6);
-    const finishedInside = calls.filter(
-      (call) => (call.end ?? 0) >= result.windowStartMs && (call.end ?? 0) <= result.windowEndMs,
+    const endedBetween = (from: number, to: number) =>
+      calls.filter((call) => (call.end ?? 0) >= from && (call.end ?? 0) <= to);
+    const surelyInside = endedBetween(result.windowStartMs + EDGE_MS, result.windowEndMs - EDGE_MS);
+    const possiblyInside = endedBetween(
+      result.windowStartMs - EDGE_MS,
+      result.windowEndMs + EDGE_MS,
     );
-    expect(finishedInside[0]?.iteration).toBe(0);
-    expect(result.completedInWindow).toBe(finishedInside.length);
-    expect(result.httpRequestsCompletedInWindow).toBe(finishedInside.length);
+    expect(surelyInside[0]?.iteration).toBe(0);
+    expect(result.completedInWindow).toBeGreaterThanOrEqual(surelyInside.length);
+    expect(result.completedInWindow).toBeLessThanOrEqual(possiblyInside.length);
+    expect(result.httpRequestsCompletedInWindow).toBeGreaterThanOrEqual(surelyInside.length);
+    expect(result.httpRequestsCompletedInWindow).toBeLessThanOrEqual(possiblyInside.length);
     // Its latency is not a sample: it started before the window.
     expect(Math.max(...result.samplesMs)).toBeLessThan(250);
     expect(result.samplesMs.length).toBe(calls.length - 1);
@@ -77,10 +87,17 @@ describe('runClosedLoop', () => {
     const { calls, request } = fakeRequest(() => 50);
     const result = await runClosedLoop({ concurrency: 4, warmupMs: 0, durationMs: 120, request });
 
-    // Each client has one request in flight at any moment, so four are running at the end.
-    expect(result.inFlightAtEnd).toBe(4);
+    // Each client has one request in flight at any moment, so four are running at the end, unless
+    // a timer fires early enough for a call to end right at the edge.
+    const endedAfter = (from: number) => calls.filter((call) => (call.end ?? 0) > from);
+    expect(result.inFlightAtEnd).toBeGreaterThanOrEqual(
+      endedAfter(result.windowEndMs + EDGE_MS).length,
+    );
+    expect(result.inFlightAtEnd).toBeLessThanOrEqual(
+      endedAfter(result.windowEndMs - EDGE_MS).length,
+    );
+    expect(result.inFlightAtEnd).toBeLessThanOrEqual(4);
     expect(calls.every((call) => call.end !== undefined)).toBe(true);
-    expect(calls.filter((call) => (call.end ?? 0) > result.windowEndMs)).toHaveLength(4);
     expect(new Set(calls.map((call) => call.worker))).toEqual(new Set([0, 1, 2, 3]));
     // Iterations of each client are consecutive from 0.
     for (const worker of [0, 1, 2, 3]) {
